@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass
 import requests
 from .jda_form import JDAForm
-from .config import today
+from .config import PROFILES, today
 from .parser import parse_html, choose_invoice, mapping_success, approval_success, eligibility, invoice_from_filename
 
 
@@ -66,6 +66,22 @@ def encode_password(password, script):
 logger = logging.getLogger(__name__)
 
 
+_LOGIN_PATH_SEGMENTS = frozenset({
+    'tm', 'admin', 'framework', 'includes', 'entry', 'base',
+    'LoginView.jsp', 'LoginViewController.jsp', 'i2tmgenerated.js', 'main.gsm', 'start.x2ps',
+})
+
+
+def _login_log_path(url, base=''):
+    try:
+        path = urlsplit(urljoin(base, url)).path
+    except ValueError:
+        return '[oculto]'
+    # Um caminho também pode conter um ID de sessão ou outro segredo.
+    segments = (part.split(';', 1)[0] for part in path.split('/'))
+    return '/'.join(part if part in _LOGIN_PATH_SEGMENTS or not part else '[oculto]' for part in segments) or '/'
+
+
 @dataclass
 class HTTPResult:
     status: int
@@ -90,6 +106,7 @@ class Portal:
         self.mutation_attempted = None
         self._sleep = sleep_fn or time.sleep
         self.on_retry = None
+        self._login_trace = None
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -164,6 +181,9 @@ class Portal:
                 self.failed = False
 
     def _http_once(self, method, url, *, data=None, headers=None, follow=False, label='requisição'):
+        trace = self._login_trace
+        if trace is not None:
+            trace.update(stage=label, status=None, path=None)
         if self.failed or self.session is None:
             raise PortalError('Sessão HTTP encerrada após falha; inicie uma nova execução.')
         base = self.settings.base_url.rstrip('/')
@@ -173,6 +193,8 @@ class Portal:
                 self.failed = True
                 raise PortalError('O portal tentou redirecionar a sessão para outro servidor.')
             try:
+                if trace is not None:
+                    trace.update(status=None, path=None)
                 if method == 'POST' and label in {'Map', 'btnApprove'}:
                     # Marcar antes da chamada: um timeout não prova que o servidor não recebeu.
                     self.mutation_attempted = True
@@ -182,8 +204,15 @@ class Portal:
                     allow_redirects=False,stream=True)
                 try:
                     status = response.status_code
+                    if trace is not None:
+                        trace.update(status=status, path=_login_log_path(url))
                     response_headers = dict(response.headers)
                     if status in {301,302,303,307,308}:
+                        if trace is not None:
+                            destination = response.headers.get('Location')
+                            trace['redirects'].append(
+                                (status, trace['path'], _login_log_path(destination, url) if destination else None)
+                            )
                         if not follow or (method=='POST' and status in {307,308}):
                             self.failed = True
                             raise PortalError('Redirecionamento inesperado em '+label+'; nenhum POST será repetido.')
@@ -226,10 +255,14 @@ class Portal:
                     return HTTPResult(status,url,text,response_headers)
                 finally:
                     response.close()
-            except requests.exceptions.SSLError:
+            except requests.exceptions.SSLError as exc:
+                if trace is not None:
+                    trace['transport_error'] = type(exc).__name__
                 self.failed = True
                 raise PortalError('Falha no certificado HTTPS da LG/proxy. Configure LG_POD_CA_BUNDLE se houver certificado corporativo.') from None
             except requests.exceptions.RequestException as exc:
+                if trace is not None:
+                    trace['transport_error'] = type(exc).__name__
                 self.failed = True
                 reason, transient = transport_reason(exc)
                 if transient and isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
@@ -257,21 +290,37 @@ class Portal:
             raise PortalError('Resposta JDA não reconhecida ou sessão expirada; execução interrompida.') from None
 
     def login(self):
-        base = self.settings.base_url.rstrip('/')
-        self._http('GET',base+'/tm/admin/LoginView.jsp',follow=True,label='abertura do login')
-        script = self._http('GET',base+'/tm/framework/includes/i2tmgenerated.js',follow=True,label='parâmetros do login')
-        encrypted,disguised = encode_password(self.settings.password,script.text)
-        response = self._http('POST',base+'/tm/admin/LoginViewController.jsp',data={
-            'ControllerAction':'Login','newPassword':'','loginPassword':encrypted,
-            'loginUser':self.settings.user,'dspLoginPassword':disguised,
-        },headers={'Origin':base,'Referer':base+'/tm/admin/LoginView.jsp'},follow=True,label='login LG')
-        if urlsplit(response.url).path != '/tm/entry/main.gsm':
-            self.failed = True
-            raise PortalError('O portal não confirmou o login. Verifique usuário e senha LG.')
-        self.workflow_url = base+'/base/start.x2ps?'+urlencode({
-            'SERVICE_NAME':'tms_load','START_WORKFLOW':'tiWPodMap','userID':self.settings.user})
-        response = self._http('GET',self.workflow_url,follow=True,label='abertura do mapeamento')
-        self._consume(response.text)
+        started = time.monotonic()
+        trace = {'stage': None, 'status': None, 'path': None, 'redirects': [], 'transport_error': None}
+        self._login_trace = trace
+        try:
+            base = self.settings.base_url.rstrip('/')
+            self._http('GET',base+'/tm/admin/LoginView.jsp',follow=True,label='abertura do login')
+            script = self._http('GET',base+'/tm/framework/includes/i2tmgenerated.js',follow=True,label='parâmetros do login')
+            encrypted,disguised = encode_password(self.settings.password,script.text)
+            response = self._http('POST',base+'/tm/admin/LoginViewController.jsp',data={
+                'ControllerAction':'Login','newPassword':'','loginPassword':encrypted,
+                'loginUser':self.settings.user,'dspLoginPassword':disguised,
+            },headers={'Origin':base,'Referer':base+'/tm/admin/LoginView.jsp'},follow=True,label='login LG')
+            if urlsplit(response.url).path != '/tm/entry/main.gsm':
+                self.failed = True
+                raise PortalError('O portal não confirmou o login. Verifique usuário e senha LG.')
+            self.workflow_url = base+'/base/start.x2ps?'+urlencode({
+                'SERVICE_NAME':'tms_load','START_WORKFLOW':'tiWPodMap','userID':self.settings.user})
+            response = self._http('GET',self.workflow_url,follow=True,label='abertura do mapeamento')
+            self._consume(response.text)
+        except Exception as exc:
+            profile = getattr(self.settings, 'operation', None)
+            logger.warning(
+                'LG POD: falha de autenticação perfil=%s etapa=%r status_final=%s caminho_final=%r '
+                'redirecionamentos=%r duracao_ms=%.0f excecao=%s excecao_transporte=%s',
+                profile if profile in PROFILES else 'desconhecido', trace['stage'], trace['status'],
+                trace['path'], trace['redirects'], (time.monotonic() - started) * 1000,
+                type(exc).__name__, trace['transport_error'],
+            )
+            raise
+        finally:
+            self._login_trace = None
 
     def action(self, action, *, offset=None, selected_left=None, selected_right=None):
         if action not in self.ACTIONS or self.form is None:

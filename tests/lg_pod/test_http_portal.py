@@ -137,7 +137,9 @@ class HttpPortalTests(unittest.TestCase):
 
     def test_login_uses_encrypted_password_cookie_and_runtime_workflow(self):
         session=ReplaySession()
-        with self.portal(session) as portal:portal.login()
+        with self.assertNoLogs('modules.lg_pod.portal', level='WARNING'):
+            with self.portal(session) as portal:
+                portal.login()
         request=next(r for r,k in session.calls if r.url.endswith('LoginViewController.jsp'))
         form=dict(parse_qsl(request.body))
         self.assertEqual(form['loginPassword'],encode_password(SETTINGS.password,SCRIPT)[0])
@@ -145,6 +147,75 @@ class HttpPortalTests(unittest.TestCase):
         self.assertNotIn(SETTINGS.password,request.body)
         self.assertTrue(all(k['verify'] is True for r,k in session.calls))
         self.assertTrue(all(k['allow_redirects'] is False for r,k in session.calls))
+
+    def test_login_failure_logs_redirects_and_redacts_sensitive_values(self):
+        session = ReplaySession()
+
+        def hook(request):
+            path = urlsplit(request.url).path
+            if path == '/tm/admin/LoginViewController.jsp':
+                return response(request, status=302, headers={
+                    'Location': '/tm/entry/secret-path-token?token=secret-query#secret-fragment',
+                    'Set-Cookie': 'JSESSIONID=secret-cookie',
+                })
+            if path == '/tm/entry/secret-path-token':
+                return response(request, status=303, headers={
+                    'Location': '/tm/admin/LoginView.jsp;jsessionid=secret-matrix?user=secret-user',
+                })
+            if path.startswith('/tm/admin/LoginView.jsp;'):
+                return response(request, '<html>secret-html</html>')
+
+        session.hook = hook
+        with self.assertLogs('modules.lg_pod.portal', level='WARNING') as logs:
+            with self.portal(session, replace(SETTINGS, operation='SP')) as portal:
+                with self.assertRaisesRegex(PortalError, 'O portal não confirmou o login'):
+                    portal.login()
+                self.assertTrue(portal.failed)
+                self.assertIsNone(portal._login_trace)
+        self.assertEqual(len(logs.output), 1)
+        message = logs.output[0]
+        self.assertIn('perfil=SP', message)
+        self.assertIn("status_final=200 caminho_final='/tm/admin/LoginView.jsp'", message)
+        self.assertIn(
+            "[(302, '/tm/admin/LoginViewController.jsp', '/tm/entry/[oculto]'), "
+            "(303, '/tm/entry/[oculto]', '/tm/admin/LoginView.jsp')]",
+            message,
+        )
+        self.assertRegex(message, r'duracao_ms=\d+ excecao=PortalError')
+        for secret in ('secret-', 'JSESSIONID', SETTINGS.user, SETTINGS.password):
+            self.assertNotIn(secret, message)
+
+    def test_login_timeout_logs_exception_type_without_message_or_http_status(self):
+        session = ReplaySession()
+
+        def hook(request):
+            if request.method == 'POST':
+                raise requests.exceptions.ReadTimeout('secret-timeout-argument')
+
+        session.hook = hook
+        with self.assertLogs('modules.lg_pod.portal', level='WARNING') as logs:
+            with self.portal(session, replace(SETTINGS, operation='PR')) as portal:
+                with self.assertRaisesRegex(PortalError, 'Não houve repetição automática'):
+                    portal.login()
+        message = logs.output[0]
+        self.assertIn('perfil=PR', message)
+        self.assertIn('status_final=None caminho_final=None redirecionamentos=[]', message)
+        self.assertIn('excecao=PortalError excecao_transporte=ReadTimeout', message)
+        self.assertNotIn('secret-timeout-argument', message)
+        self.assertEqual(sum(request.method == 'POST' for request, _ in session.calls), 1)
+
+    def test_login_http_error_logs_final_status_before_reading_body(self):
+        session = ReplaySession()
+        session.hook = lambda request: (
+            response(request, '<html>secret-error</html>', status=403) if request.method == 'POST' else None
+        )
+        with self.assertLogs('modules.lg_pod.portal', level='WARNING') as logs:
+            with self.portal(session) as portal:
+                with self.assertRaisesRegex(PortalError, 'Falha HTTP 403 em login LG'):
+                    portal.login()
+        self.assertIn("perfil=SC etapa='login LG' status_final=403 caminho_final='/tm/admin/LoginViewController.jsp'",
+                      logs.output[0])
+        self.assertNotIn('secret-error', logs.output[0])
 
     def test_consult_has_no_write_actions_and_keeps_nf_identity(self):
         session=ReplaySession()
