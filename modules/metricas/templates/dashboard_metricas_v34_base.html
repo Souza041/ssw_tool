@@ -25,7 +25,7 @@
         <span class="dot"></span> Carregando...
       </span>
 
-      <button class="btn" id="btn-refresh" onclick="atualizarMetricas()">
+      <button class="btn" id="btn-refresh" data-csrf="{{ csrf_token }}" onclick="atualizarMetricas()">
         Atualizar agora
       </button>
     </div>

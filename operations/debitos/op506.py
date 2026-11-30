@@ -288,6 +288,10 @@ class OP506Indenizacao:
         ) and str(lancamento) in mensagem
 
         if not confirmou:
+            if getattr(self.client, "auth_mode", None) == "browser":
+                from ssw.browser_transport import SSWUncertainResultError
+
+                raise SSWUncertainResultError("O SSW não confirmou a indenização OP506.")
             raise RuntimeError(
                 f"Não foi possível confirmar a indenização "
                 f"do CTRC {ctrc}. "

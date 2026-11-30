@@ -90,3 +90,58 @@ class OP488Report:
             timeout_seconds=timeout_seconds,
             intervalo=5,
         )
+
+
+def executar_op488_job(
+    job,
+    client: SSWClient,
+    unidade: str,
+    cod_evento: str,
+    evento: str,
+    mes_comp: str,
+    sit_desp: str,
+    sit_arq: str,
+    timeout: int,
+    *,
+    output_dir: Path = Path("downloads"),
+) -> list[dict]:
+    from web.jobs import add_log, set_progress
+
+    set_progress(job, 0, 1)
+
+    add_log(job, "Sessão SSW carregada.")
+
+    add_log(job, "Abrindo OP488...")
+    op488 = OP488Report(client)
+
+    add_log(
+        job,
+        f"Gerando relatório OP488 | evento={cod_evento} | competência={mes_comp}",
+    )
+
+    arquivo = op488.gerar_e_baixar(
+        output_dir=output_dir,
+        unidade=unidade,
+        cod_evento=cod_evento,
+        evento=evento,
+        mes_comp=mes_comp,
+        sit_desp=sit_desp,
+        sit_arq=sit_arq,
+        timeout_seconds=timeout,
+    )
+
+    set_progress(job, 1, 1)
+
+    add_log(job, f"Arquivo gerado: {arquivo.name}")
+
+    arquivos = [
+        {
+            "name": arquivo.name,
+            "url": f"/downloads/{arquivo.name}",
+            "periodo": f"OP488 - {cod_evento} / {mes_comp}",
+        }
+    ]
+
+    job.result_files = arquivos
+
+    return arquivos

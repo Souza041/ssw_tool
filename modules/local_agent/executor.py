@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 import requests
 
-from modules.local_agent.config import ExecutorSettings, GCE_MAX_REPORT_BYTES, GCE_QUERY_TASK
+from modules.local_agent.config import ExecutorSettings, GCE_MAX_REPORT_BYTES, GCE_QUERY_TASK, MANUAL_SSW_TASKS
 from modules.local_agent.contracts import checked_log_message, checked_task, permission_revision
 from modules.local_agent.remote_auth import response_proof
 
@@ -301,7 +301,9 @@ class LocalAgentExecutor:
         def upload(kind: str, content: bytes) -> None:
             self.client.upload_gce_report(job_id, lease_token, kind, content)
 
-        context = ExecutionContext(log_callback, gce_upload=upload if task == GCE_QUERY_TASK else None)
+        context = ExecutionContext(
+            log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_TASKS else None,
+        )
         heartbeat = _Heartbeat(
             self.client,
             job_id,

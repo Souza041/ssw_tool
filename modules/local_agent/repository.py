@@ -21,7 +21,8 @@ from modules.local_agent.contracts import (
     permission_revision,
 )
 from modules.local_agent.config import (
-    GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS, individual_task_grants,
+    GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS,
+    MANUAL_ARTIFACT_KIND, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
 )
 
 
@@ -494,6 +495,8 @@ class LocalAgentRepository:
             raise ValueError("Número máximo de tentativas inválido.")
         if task == GCE_QUERY_TASK and (not target_agent_id or max_attempts != 1):
             raise ValueError("Consulta GCE exige agente de destino e tentativa única.")
+        if task in MANUAL_SSW_TASKS and (not target_agent_id or max_attempts != 1):
+            raise ValueError("Automação manual exige agente de destino e tentativa única.")
         for label, value in (
             ("Chave de idempotência", idempotency_key),
             ("Chave de concorrência", concurrency_key),
@@ -519,6 +522,11 @@ class LocalAgentRepository:
                 if row is None or task not in self._effective_tasks(row, paired_ceiling):
                     raise RuntimeError("O agente não tem permissão para esta tarefa.")
             self._recover_expired(db, timestamp)
+            if task in MANUAL_SSW_TASKS and concurrency_key and db.execute("""
+                SELECT 1 FROM local_agent_jobs WHERE concurrency_key=? AND status IN ('QUEUED','LEASED')
+                LIMIT 1
+            """, (concurrency_key,)).fetchone():
+                raise RuntimeError("Já existe uma operação pendente ou em andamento nesta sessão SSW.")
             if idempotency_key:
                 existing = db.execute(
                     "SELECT id FROM local_agent_jobs WHERE idempotency_key=?", (idempotency_key,)
@@ -576,6 +584,13 @@ class LocalAgentRepository:
                 error_message='Consulta GCE expirou na fila.'
             WHERE task=? AND status='QUEUED' AND created_at < ?
         """, (now_text, now_text, GCE_QUERY_TASK, queue_cutoff))
+        manual_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=MANUAL_SSW_QUEUE_SECONDS))
+        db.execute("""
+            UPDATE local_agent_jobs
+            SET status='CANCELLED', payload_json='{}', cancellation_requested=1, finished_at=?, updated_at=?,
+                error_message='Automação manual expirou na fila.'
+            WHERE task GLOB 'ssw.manual.*' AND status='QUEUED' AND created_at < ?
+        """, (now_text, now_text, manual_cutoff))
         db.execute("""
             UPDATE local_agent_agents SET current_job_id=NULL
             WHERE current_job_id IN (
@@ -846,12 +861,26 @@ class LocalAgentRepository:
                             for report in reports
                         },
                     }, maximum_bytes=self.max_result_bytes, label="Auditoria GCE")
+            if status == "SUCCEEDED" and row["task"] in MANUAL_SSW_TASKS:
+                artifact = db.execute(
+                    """SELECT digest, length(content) AS size FROM local_agent_gce_reports
+                       WHERE job_id=? AND kind=? AND expires_at>=?""",
+                    (job_id, "op455", timestamp),
+                ).fetchone()
+                if artifact is None:
+                    status, safe_error, result_json = "FAILED", "Transferência incompleta.", "{}"
+                else:
+                    result_json = checked_json_object({
+                        **(result or {}),
+                        "artifact": {"sha256": artifact["digest"], "bytes": artifact["size"]},
+                    }, maximum_bytes=self.max_result_bytes, label="Resultado remoto")
             db.execute("""
                 UPDATE local_agent_jobs
                 SET status=?, result_json=?, error_message=?, finished_at=?, updated_at=?,
-                    lease_token=NULL, lease_expires_at=NULL
+                    lease_token=NULL, lease_expires_at=NULL,
+                    payload_json=CASE WHEN ? THEN '{}' ELSE payload_json END
                 WHERE id=?
-            """, (status, result_json, safe_error, timestamp, timestamp, job_id))
+            """, (status, result_json, safe_error, timestamp, timestamp, row["task"] in MANUAL_SSW_TASKS, job_id))
             db.execute(
                 "UPDATE local_agent_agents SET current_job_id=NULL, last_seen_at=? WHERE agent_id=?",
                 (timestamp, agent_id),
@@ -872,22 +901,36 @@ class LocalAgentRepository:
             ).fetchone()
         return row is not None and task in json.loads(row["capabilities_json"])
 
+    @staticmethod
+    def _report_lease_task(db, job_id: str, agent_id: str, lease_token: str, current: datetime) -> str | None:
+        row = db.execute("""
+            SELECT task FROM local_agent_jobs
+            WHERE id=? AND agent_id=? AND target_agent_id=? AND lease_token=?
+              AND status='LEASED' AND lease_expires_at>=?
+              AND cancellation_requested=0
+        """, (job_id, agent_id, agent_id, lease_token, utc_text(current))).fetchone()
+        return row["task"] if row is not None else None
+
+    def check_manual_artifact_lease(self, *, job_id: str, agent_id: str, lease_token: str) -> None:
+        with self._connect() as db:
+            if self._report_lease_task(db, job_id, agent_id, lease_token, utc_now()) not in MANUAL_SSW_TASKS:
+                raise LookupError("Lease inválido para transferência.")
+
     def store_gce_report(self, *, job_id: str, agent_id: str, lease_token: str,
                          kind: str, digest: str, content: bytes) -> None:
-        if kind not in GCE_REPORTS or not 0 < len(content) <= GCE_MAX_REPORT_BYTES:
+        if kind not in (*GCE_REPORTS, MANUAL_ARTIFACT_KIND) or not 0 < len(content) <= GCE_MAX_REPORT_BYTES:
             raise ValueError("Relatório GCE vazio ou acima do limite permitido.")
         if not secrets.compare_digest(hashlib.sha256(content).hexdigest(), digest):
             raise ValueError("Integridade do relatório GCE inválida.")
         current = utc_now()
         with self._transaction(immediate=True) as db:
-            row = db.execute("""
-                SELECT 1 FROM local_agent_jobs
-                WHERE id=? AND agent_id=? AND target_agent_id=? AND lease_token=?
-                  AND task=? AND status='LEASED' AND lease_expires_at>=?
-                  AND cancellation_requested=0
-            """, (job_id, agent_id, agent_id, lease_token, GCE_QUERY_TASK, utc_text(current))).fetchone()
-            if row is None:
+            eligible_tasks = MANUAL_SSW_TASKS if kind == MANUAL_ARTIFACT_KIND else {GCE_QUERY_TASK}
+            if self._report_lease_task(db, job_id, agent_id, lease_token, current) not in eligible_tasks:
                 raise LookupError("Lease inválido para transferência GCE.")
+            # A tabela existente tem dois slots fixos. O resultado manual usa um
+            # deles somente após validar a tarefa e o lease do job.
+            if kind == MANUAL_ARTIFACT_KIND:
+                kind = "op455"
             existing = db.execute(
                 "SELECT digest FROM local_agent_gce_reports WHERE job_id=? AND kind=?",
                 (job_id, kind),
@@ -901,17 +944,23 @@ class LocalAgentRepository:
                 (job_id, kind, digest, content, utc_text(current + timedelta(hours=2))),
             )
 
-    def take_gce_reports(self, *, job_id: str, agent_id: str) -> dict[str, tuple[str, bytes]]:
+    def take_gce_reports(self, *, job_id: str, agent_id: str,
+                         task: str = GCE_QUERY_TASK) -> dict[str, tuple[str, bytes]]:
+        if task != GCE_QUERY_TASK and task not in MANUAL_SSW_TASKS:
+            raise ValueError("Tarefa sem transferência de arquivos.")
+        expected = {"op455"} if task in MANUAL_SSW_TASKS else set(GCE_REPORTS)
         with self._transaction(immediate=True) as db:
             rows = db.execute("""
                 SELECT r.kind, r.digest, r.content FROM local_agent_gce_reports r
                 JOIN local_agent_jobs j ON j.id=r.job_id
                 WHERE r.job_id=? AND j.agent_id=? AND j.target_agent_id=?
                   AND j.task=? AND j.status='SUCCEEDED' AND r.expires_at>=?
-            """, (job_id, agent_id, agent_id, GCE_QUERY_TASK, utc_text(utc_now()))).fetchall()
-            if {row["kind"] for row in rows} != set(GCE_REPORTS):
+            """, (job_id, agent_id, agent_id, task, utc_text(utc_now()))).fetchall()
+            if {row["kind"] for row in rows} != expected:
                 raise LookupError("Relatórios GCE indisponíveis ou já consumidos.")
             db.execute("DELETE FROM local_agent_gce_reports WHERE job_id=?", (job_id,))
+        if task in MANUAL_SSW_TASKS:
+            return {MANUAL_ARTIFACT_KIND: (rows[0]["digest"], rows[0]["content"])}
         return {row["kind"]: (row["digest"], row["content"]) for row in rows}
 
     def request_cancel(self, job_id: str, *, now: datetime | None = None) -> str:
@@ -937,7 +986,7 @@ class LocalAgentRepository:
                 return "CANCELLATION_REQUESTED"
             return str(row["status"])
 
-    def get_job(self, job_id: str, *, log_limit: int = 200) -> dict[str, Any] | None:
+    def get_job(self, job_id: str, *, log_limit: int = 200, include_log_ids: bool = False) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute(
                 "SELECT * FROM local_agent_jobs WHERE id=?", (job_id,)
@@ -945,13 +994,16 @@ class LocalAgentRepository:
             if row is None:
                 return None
             logs = db.execute("""
-                SELECT created_at, level, message FROM local_agent_logs
+                SELECT id, created_at, level, message FROM local_agent_logs
                 WHERE job_id=? ORDER BY id DESC LIMIT ?
             """, (job_id, max(1, min(log_limit, 1000)))).fetchall()
         result = dict(row)
         result["payload"] = decoded_object(result.pop("payload_json"))
         result["result"] = decoded_object(result.pop("result_json")) if result["result_json"] else None
         result["logs"] = [dict(item) for item in reversed(logs)]
+        if not include_log_ids:
+            for entry in result["logs"]:
+                entry.pop("id")
         result.pop("lease_token", None)
         return result
 
@@ -1302,11 +1354,11 @@ class LocalAgentRepository:
             db.execute("DELETE FROM local_agent_sessions WHERE agent_id=?", (agent_id,))
             db.execute("""
                 UPDATE local_agent_jobs SET cancellation_requested=1, updated_at=?
-                WHERE target_agent_id=? AND task=? AND status='LEASED'
+                WHERE target_agent_id=? AND (task=? OR task GLOB 'ssw.manual.*') AND status='LEASED'
             """, (timestamp, agent_id, GCE_QUERY_TASK))
             db.execute("""
                 DELETE FROM local_agent_gce_reports WHERE job_id IN (
-                    SELECT id FROM local_agent_jobs WHERE target_agent_id=? AND task=?
+                    SELECT id FROM local_agent_jobs WHERE target_agent_id=? AND (task=? OR task GLOB 'ssw.manual.*')
                 )
             """, (agent_id, GCE_QUERY_TASK))
         return True

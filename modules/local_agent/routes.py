@@ -26,6 +26,8 @@ from modules.local_agent.config import (
     GCE_PIPELINE_TASK,
     GCE_QUERY_TASK,
     INDIVIDUAL_TASKS,
+    MANUAL_ARTIFACT_KIND,
+    MANUAL_SSW_TASKS,
     individual_task_grants,
     LocalAgentConfigurationError,
     ServerSettings,
@@ -154,7 +156,7 @@ def _agent(
         tasks = settings.agent_tasks.get(agent_id, frozenset())
         central_only = agent_id == settings.remote_auth_agent_id
         tasks = tasks - {GCE_QUERY_TASK if central_only else GCE_PIPELINE_TASK}
-        return agent_id, tasks
+        return agent_id, tasks - MANUAL_SSW_TASKS
     dynamic_tasks = repository.authenticate_dynamic_agent(agent_id=agent_id, token=token)
     if not token or dynamic_tasks is None:
         raise HTTPException(status_code=401, detail="Credenciais do agente inválidas ou revogadas.")
@@ -320,7 +322,7 @@ def claim(
 async def upload_gce_report(
     request: Request,
     job_id: str = ApiPath(pattern=r"^[0-9a-f-]{36}$"),
-    kind: str = ApiPath(pattern=r"^(op455|op930)$"),
+    kind: str = ApiPath(pattern=r"^(op455|op930|resultado)$"),
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
     lease: str = Header(alias="X-Nexus-Lease", min_length=32, max_length=128),
@@ -329,6 +331,10 @@ async def upload_gce_report(
     _, repository, agent_id, _ = await run_in_threadpool(
         _agent_context, x_nexus_agent_id, authorization
     )
+    if kind == MANUAL_ARTIFACT_KIND:
+        await run_in_threadpool(lambda: _lease_error(lambda: repository.check_manual_artifact_lease(
+            job_id=job_id, agent_id=agent_id, lease_token=lease,
+        )))
     # O lease já emitido autoriza o upload mesmo após remoção do grant.
     # O repositório ainda exige tarefa GCE, destino, token de lease e estado válidos.
     size = request.headers.get("content-length", "")
@@ -627,6 +633,8 @@ def admin_enqueue(
     _csrf(request, x_csrf_token)
     if body.task not in settings.allowed_tasks:
         raise HTTPException(status_code=422, detail="Tarefa fora da allowlist do servidor.")
+    if body.task in MANUAL_SSW_TASKS:
+        raise HTTPException(422, "Use a interface da automação com uma sessão SSW vinculada.")
     if body.task in {GCE_PIPELINE_TASK, GCE_QUERY_TASK}:
         raise HTTPException(422, "Use a interface Documentos GCE ou o agendamento autorizado.")
     try:
@@ -652,6 +660,8 @@ def admin_job(
     job = repository.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+    if job["task"] in MANUAL_SSW_TASKS:
+        job.pop("payload", None)
     return job
 
 

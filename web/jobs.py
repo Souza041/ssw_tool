@@ -6,6 +6,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 import logging
+import hashlib
+import secrets
+import shutil
+import time
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_STORED, ZipFile
 from web import automation_metrics
 logger = logging.getLogger(__name__)
 
@@ -21,6 +27,10 @@ class Job:
     progress: int = 0
     total: int = 0
     error: str | None = None
+    owner: str | None = None
+    private_results: TemporaryDirectory | None = field(default=None, repr=False)
+    results_expire_at: float = 0
+    triggered_user_id: int | None = None
 
 
 JOBS: dict[str, Job] = {}
@@ -103,3 +113,233 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
         for lease in reversed(leases):
             lease.release()
         raise
+
+
+def enqueue_manual_ssw(request, task, params):
+    from fastapi import HTTPException
+    from modules.local_agent.delegation import enqueue_ssw_task
+    from web.session_store import RemoteAuthenticatedClient, obter_client
+
+    client = obter_client(request)
+    if not isinstance(client, RemoteAuthenticatedClient):
+        raise HTTPException(409, "Entre no Nexus com a sessão SSW do agente individual.")
+    owner = request.session.get("ssw_session_id")
+    if not owner:
+        raise HTTPException(409, "Sessão Nexus ausente.")
+    try:
+        remote_id = enqueue_ssw_task(
+            task, {**params, **client.identity_payload()},
+            idempotency_key=None, concurrency_key=f"ssw.session:{client.session_binding}",
+            target_agent_id=client.agent_id, priority=40,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return remote_id, client.agent_id, owner
+
+
+def start_manual_ssw(request, task, params, label):
+    from fastapi.responses import RedirectResponse
+
+    remote_id, agent_id, owner = enqueue_manual_ssw(request, task, params)
+    job = criar_job(label)
+    job.owner = owner
+    executar_job(job, await_manual_ssw, task, remote_id, agent_id)
+    return RedirectResponse(f"/jobs/{job.id}", status_code=303)
+
+
+async def manual_workbook(upload):
+    import base64
+    from fastapi import HTTPException
+    from modules.local_agent.config import MANUAL_WORKBOOK_MAX_BYTES
+
+    content = await upload.read(MANUAL_WORKBOOK_MAX_BYTES + 1)
+    if not content or len(content) > MANUAL_WORKBOOK_MAX_BYTES:
+        raise HTTPException(422, "Envie uma planilha de até 1 MiB.")
+    return {
+        "filename": str(upload.filename or "").replace("\\", "/").rsplit("/", 1)[-1],
+        "workbook_base64": base64.b64encode(content).decode("ascii"),
+    }
+
+
+def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
+    from datetime import datetime
+    import sqlite3
+    from modules.local_agent.config import MANUAL_SSW_QUEUE_SECONDS, load_server_settings
+    from modules.local_agent.repository import LocalAgentRepository, utc_now
+
+    settings = load_server_settings()
+    repo = LocalAgentRepository(settings.database_path)
+    deadline = time.monotonic() + 7200
+    queue_deadline = time.monotonic() + MANUAL_SSW_QUEUE_SECONDS
+    finished = False
+    seen = 0
+    try:
+        while time.monotonic() < deadline:
+            remote = repo.get_job(remote_id, include_log_ids=True)
+            if not remote or remote["target_agent_id"] != agent_id or remote["task"] != task:
+                raise RuntimeError("Execução remota indisponível.")
+            for entry in remote["logs"]:
+                if entry["id"] > seen:
+                    add_log(job, entry["message"])
+                    seen = entry["id"]
+            set_progress(job, remote["progress_current"], remote["progress_total"])
+            status = remote["status"]
+            if status == "SUCCEEDED":
+                finished = True
+                return _receive_manual_result(job, repo, remote, agent_id, lg=lg)
+            if status in {"FAILED", "CANCELLED"}:
+                finished = True
+                if (remote["error_message"] or "").startswith("SSWBrowserAuthenticationError:"):
+                    raise RuntimeError("Sessão SSW expirada. Entre novamente no Nexus.")
+                raise RuntimeError("A execução falhou ou foi cancelada no agente. Verifique o resultado antes de repetir.")
+            if status == "LEASED" and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now():
+                raise RuntimeError("O agente perdeu a conexão. O resultado pode ser incerto. Verifique o SSW antes de repetir.")
+            if status == "QUEUED" and time.monotonic() >= queue_deadline:
+                raise RuntimeError("O agente não iniciou a tarefa. Confira a conexão e as permissões.")
+            time.sleep(1)
+        raise RuntimeError("Prazo da execução excedido. Verifique o resultado antes de repetir.")
+    finally:
+        if not finished:
+            try:
+                repo.request_cancel(remote_id)
+            except (LookupError, sqlite3.Error):
+                logger.warning("Cancelamento de automação manual indisponível.")
+
+
+def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
+    from modules.local_agent.config import GCE_MAX_REPORT_BYTES, MANUAL_ARTIFACT_KIND
+    from modules.local_agent.ssw_tasks import _manual_filename
+
+    task = remote["task"]
+    result = remote["result"]
+    manifest = result.get("files")
+    if not isinstance(manifest, list) or not 1 <= len(manifest) <= 64 or any(
+        not isinstance(row, dict) or not isinstance(row.get("name"), str) or not _manual_filename(row["name"])
+        or not isinstance(row.get("periodo"), str) or len(row["periodo"]) > 240
+        for row in manifest
+    ):
+        raise RuntimeError("Manifesto de arquivos inválido.")
+    digest, content = repo.take_gce_reports(job_id=remote["id"], agent_id=agent_id, task=task)[MANUAL_ARTIFACT_KIND]
+    if not 0 < len(content) <= GCE_MAX_REPORT_BYTES or not secrets.compare_digest(
+        digest, hashlib.sha256(content).hexdigest()
+    ) or result["artifact"] != {"bytes": len(content), "sha256": digest}:
+        raise RuntimeError("Integridade do resultado remoto inválida.")
+    _expire_manual_results()
+    directory = TemporaryDirectory(prefix="nexus-manual-resultado-")
+    root = Path(directory.name)
+    try:
+        archive = root / "resultado.zip"
+        archive.write_bytes(content)
+        del content
+        with ZipFile(archive) as bundle:
+            entries = bundle.infolist()
+            if [entry.filename for entry in entries] != [str(i) for i in range(len(manifest))] or any(
+                entry.compress_type != ZIP_STORED or entry.file_size <= 0 for entry in entries
+            ) or sum(entry.file_size for entry in entries) > GCE_MAX_REPORT_BYTES:
+                raise RuntimeError("Conteúdo do resultado remoto inválido.")
+            for entry in entries:
+                with bundle.open(entry) as source, (root / entry.filename).open("xb") as target:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+        archive.unlink()
+        files = _finish_manual_result(job, task, result, root, manifest)
+        base = "/documentos-lg/jobs" if lg else "/jobs"
+        job.result_files = [
+            {**row, "url": f"{base}/{job.id}/arquivos/{index}"}
+            for index, row in enumerate(files)
+        ]
+        job.private_results = directory
+        job.results_expire_at = time.monotonic() + 7200
+    except BaseException:
+        directory.cleanup()
+        raise
+    if result.get("interrupted") is True and not job.error:
+        job.error = (
+            "Lote interrompido. Baixe a planilha parcial e concilie o lançamento incerto antes de repetir."
+            if task == "ssw.manual.debitos"
+            else "Coleta interrompida. Os relatórios já concluídos estão disponíveis."
+        )
+    return job.result_files
+
+
+def _finish_manual_result(job, task, result, root, files):
+    from datetime import date
+
+    if task == "ssw.manual.op535":
+        from operations.op535.workflow import processar_relatorio_op535
+
+        original = (root / "0").rename((root / "0").with_suffix(Path(files[0]["name"]).suffix))
+        generated = processar_relatorio_op535(original, root, job)
+        original.unlink()
+        generated.replace(root / "0")
+        return [{"name": generated.name, "periodo": "OP535 - Regime Tributário"}]
+    if task == "ssw.manual.metricas_op455":
+        from modules.metricas.service import MetricasService
+
+        original = (root / "0").rename((root / "0").with_suffix(Path(files[0]["name"]).suffix))
+        result = MetricasService().atualizar_op455(
+            triggered_by="manual", triggered_user_id=job.triggered_user_id,
+            arquivo_coletado=original, nome_coletado=files[0]["name"],
+        )
+        if result.get("success") is not True:
+            raise RuntimeError("Falha ao atualizar o snapshot de métricas.")
+        original.unlink()
+        return []
+    if task == "ssw.manual.incidentes_op930":
+        from operations.incidentes.workflow import publicar_incidentes
+
+        if len(files) != 2:
+            raise RuntimeError("Arquivos de publicação OP930 incompletos.")
+        # Os publishers usam nomes com extensão. A exposição web continua por índice.
+        audit, volume = (root / "auditoria.xlsx", root / "volume.xlsx")
+        (root / "0").rename(audit)
+        (root / "1").rename(volume)
+        publicar_incidentes(
+            arquivo_auditoria=audit, arquivo_volume=volume, importar_mysql=False,
+            total=0, extraidos=[], sem_dados=[], falhas_extracao=[], log=lambda msg: add_log(job, msg),
+        )
+        audit.rename(root / "0")
+        volume.unlink()
+        return files[:1]
+    if task == "ssw.manual.documentos_lg":
+        from modules.documentos_lg.service import importar_com_log
+
+        by_name = {row["name"]: root / str(index) for index, row in enumerate(files)}
+        for entry in result.get("imports", []):
+            path = by_name[entry["name"]]
+            report = entry["report"]
+            if report not in {"OP435", "OP455", "OP930"}:
+                raise RuntimeError("Relatório LG inválido.")
+            # O importador identifica o formato pela extensão.
+            named = path.with_suffix(Path(entry["name"]).suffix)
+            path.rename(named)
+            try:
+                importar_com_log(job, report, named, date.fromisoformat(entry["start"]), date.fromisoformat(entry["end"]))
+            except Exception:
+                job.error = "Falha na importação central. Os relatórios coletados estão disponíveis."
+                break
+            finally:
+                named.rename(path)
+    return files
+
+
+def _expire_manual_results():
+    now = time.monotonic()
+    for job in tuple(JOBS.values()):
+        if job.private_results is not None and now >= job.results_expire_at:
+            job.private_results.cleanup()
+            job.private_results = None
+
+
+def manual_result_file(job, index):
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    _expire_manual_results()
+    if job.private_results is None or not 0 <= index < len(job.result_files):
+        raise HTTPException(404, "Arquivo não encontrado ou expirado.")
+    path = Path(job.private_results.name) / str(index)
+    if not path.is_file():
+        raise HTTPException(404, "Arquivo não encontrado.")
+    return FileResponse(path, filename=job.result_files[index]["name"], headers={"Cache-Control": "private, no-store"})

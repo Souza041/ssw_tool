@@ -10,11 +10,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 import re
+from zipfile import ZIP_STORED, ZipFile
 
 from modules.local_agent.executor import ExecutionContext, HandlerRegistry
 
 
-from modules.local_agent.config import GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK
+from modules.local_agent.config import (
+    GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, MANUAL_ARTIFACT_KIND,
+    MANUAL_SSW_TASKS, MANUAL_WORKBOOK_MAX_BYTES,
+)
 
 TASK_DOCUMENTOS = GCE_PIPELINE_TASK
 TASK_METRICAS = "ssw.metricas_op455"
@@ -26,6 +30,18 @@ TASK_SESSION_CLOSE = "ssw.session.close"
 
 
 _IDENTITY_FIELDS = {"dominio", "usuario", "unidade", "session_binding"}
+_MANUAL_FIELDS = {
+    "ssw.manual.debitos": "filename workbook_base64 modo",
+    "ssw.manual.op103": "data_inicial data_final unidade_base unidade_coleta unidade_destinataria tipo_consulta",
+    "ssw.manual.op150": "data_inicial data_final unidade_relatorio nome_unidade",
+    "ssw.manual.op455": "periodos timeout",
+    "ssw.manual.op488": "unidade_relatorio cod_evento evento mes_comp sit_desp sit_arq timeout",
+    "ssw.manual.op535": "timeout",
+    "ssw.manual.op101_comprovantes": "filename workbook_base64 data_ini data_fin",
+    "ssw.manual.incidentes_op930": "data_inicial data_final timeout",
+    "ssw.manual.documentos_lg": "modo unidade_relatorio data_final inicio455 fim455 inicio930 fim930 timeout",
+    "ssw.manual.metricas_op455": "",
+}
 
 
 def _identity(payload: dict[str, Any]) -> dict[str, str]:
@@ -64,6 +80,43 @@ def _iso_date(value: object, label: str, *, optional: bool = True) -> str | None
 
 
 def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if task in MANUAL_SSW_TASKS:
+        fields = _MANUAL_FIELDS[task].split()
+        _exact(payload, _IDENTITY_FIELDS | set(fields))
+        if not set(fields) <= payload.keys():
+            raise ValueError("Preencha os parâmetros da automação.")
+        params = {key: payload[key] for key in fields}
+        for key, value in params.items():
+            if key == "timeout":
+                if type(value) is not int or not 1 <= value <= 1800:
+                    raise ValueError("Tempo limite inválido.")
+            elif not isinstance(value, str) or len(value) > {
+                "periodos": 1024, "workbook_base64": 4 * ((MANUAL_WORKBOOK_MAX_BYTES + 2) // 3),
+            }.get(key, 200):
+                raise ValueError("Parâmetro da automação inválido.")
+        if "unidade_relatorio" in params and not re.fullmatch(r"[A-Za-z0-9]{3}", params["unidade_relatorio"]):
+            raise ValueError("Informe uma unidade de três caracteres.")
+        if any(not value.strip() for key, value in params.items() if key.startswith("data_")):
+            raise ValueError("Informe as datas da consulta.")
+        if task == "ssw.manual.op103" and params["tipo_consulta"] not in {"coleta", "destinataria"}:
+            raise ValueError("Tipo de consulta OP103 inválido.")
+        if task == "ssw.manual.op455" and not 1 <= len(params["periodos"].split()) <= 64:
+            raise ValueError("Informe os períodos do relatório.")
+        if task == "ssw.manual.debitos" and params["modo"] not in {"completo", "op475", "op506"}:
+            raise ValueError("Modo de processamento inválido.")
+        if "filename" in params:
+            name = params["filename"]
+            extensions = {".xlsx", ".xlsm"}
+            if task == "ssw.manual.debitos":
+                from utils.excel import EXTENSOES_SUPORTADAS
+
+                extensions = EXTENSOES_SUPORTADAS
+            if not _manual_filename(name) or Path(name).suffix.lower() not in extensions:
+                raise ValueError("Formato de planilha não suportado para esta automação.")
+            content = base64.b64decode(params["workbook_base64"], validate=True)
+            if not 0 < len(content) <= MANUAL_WORKBOOK_MAX_BYTES:
+                raise ValueError("Planilha vazia ou acima de 1 MiB.")
+        return {**_identity(payload), **params}
     if task == TASK_OC73:
         _exact(payload, {"flow", "reference_date"})
         flow = str(payload.get("flow") or "").strip().upper()
@@ -166,6 +219,11 @@ def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
         _exact(payload, _IDENTITY_FIELDS)
         return _identity(payload)
     raise ValueError("Tarefa SSW não reconhecida.")
+
+
+def _manual_filename(name: str) -> bool:
+    return bool(name and len(name) <= 180 and name == name.rstrip(" .")
+                and not re.search(r'[/\\:<>|?*"\x00-\x1f]', name))
 
 
 def _date(value: str | None) -> date | None:
@@ -470,6 +528,139 @@ def selected_ssw_tasks() -> frozenset[str]:
     return selected
 
 
+def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContext) -> dict[str, Any]:
+    from ssw.browser_transport import SSWBrowserAuthenticationError, require_browser_session
+    from ssw.client import SSWClient
+
+    clean = validate_ssw_payload(task, payload)
+    transport = require_browser_session(
+        domain=clean["dominio"], user=clean["usuario"], session_binding=clean["session_binding"],
+    )
+    if transport.observed_unit != clean["unidade"]:
+        raise SSWBrowserAuthenticationError("A unidade da sessão SSW mudou.")
+    client = SSWClient(
+        dominio=clean["dominio"], usuario=clean["usuario"], unidade=clean["unidade"],
+        auth_mode="browser", session_binding=clean["session_binding"],
+    )
+    client.session = transport
+    params = {key: clean[key] for key in _MANUAL_FIELDS[task].split()}
+    if "unidade_relatorio" in params:
+        params["unidade"] = params.pop("unidade_relatorio")
+    lease = transport.acquire_operation(task)
+    try:
+        with TemporaryDirectory(prefix="nexus-manual-ssw-") as temporary:
+            root = Path(temporary)
+            job = _RemoteJobProgress(context)
+            job.id = root.name
+            job.result_files = []
+            options = _collect_manual_ssw(task, client, params, root, job)
+            context.raise_if_cancelled()
+            archive = root / "resultado.zip"
+            manifest = []
+            total = 0
+            for row in job.result_files:
+                source = Path(row["path"] if "path" in row else root / row["name"]).resolve()
+                name = source.name
+                if not source.is_relative_to(root.resolve()) or source == archive or not source.is_file() or not _manual_filename(name):
+                    raise ValueError("Caminho de resultado inválido.")
+                size = source.stat().st_size
+                total += size
+                if not size or total > GCE_MAX_REPORT_BYTES or len(manifest) >= 64:
+                    raise ValueError("A saída da automação está vazia ou excede o limite de transferência.")
+                manifest.append((source, {"name": name, "periodo": row["periodo"]}))
+            if not manifest:
+                raise ValueError("A automação não produziu arquivos.")
+            with ZipFile(archive, "w", compression=ZIP_STORED) as bundle:
+                for index, (source, _) in enumerate(manifest):
+                    bundle.write(source, str(index))
+            with archive.open("rb") as stream:
+                context.upload_gce_report(MANUAL_ARTIFACT_KIND, stream.read(GCE_MAX_REPORT_BYTES + 1))
+            return {"files": [row for _, row in manifest], **options}
+    finally:
+        lease.release()
+
+
+def _collect_manual_ssw(task, client, params, root, job):
+    from operations.op150.report import executar_op150_job
+    from operations.op455.report import executar_op455_job
+    from operations.op488.report import executar_op488_job
+
+    report_jobs = {
+        "ssw.manual.op150": executar_op150_job,
+        "ssw.manual.op455": executar_op455_job,
+        "ssw.manual.op488": executar_op488_job,
+    }
+    if task in report_jobs:
+        report_jobs[task](job, client, output_dir=root, **params)
+        return {}
+    if task in {"ssw.manual.op103", "ssw.manual.op535", "ssw.manual.metricas_op455"}:
+        if task == "ssw.manual.op103":
+            from operations.op103.report import OP103Report
+
+            path = OP103Report(client).gerar_e_baixar_devolucao(output_dir=root, **params)
+        elif task == "ssw.manual.op535":
+            from operations.op535.report import OP535Report
+
+            path = OP535Report(client).gerar_e_baixar(output_dir=root, timeout_seconds=params["timeout"])
+        else:
+            from operations.op455.report import OP455Report
+
+            path = OP455Report(client).gerar_e_baixar(output_dir=root, dias_periodo=30, timeout_seconds=300)
+        job.result_files = [{"name": path.name, "periodo": task.removeprefix("ssw.manual.").upper()}]
+        job.total = job.progress = 1
+        return {}
+    if task in {"ssw.manual.debitos", "ssw.manual.op101_comprovantes"}:
+        filename = params.pop("filename")
+        source = root / f"entrada{Path(filename).suffix}"
+        source.write_bytes(base64.b64decode(params.pop("workbook_base64"), validate=True))
+        if source.suffix.lower() in {".xlsx", ".xlsm"}:
+            with ZipFile(source) as workbook:
+                entries = workbook.infolist()
+                if (len(entries) > 512 or sum(item.file_size for item in entries) > 64 * 1024 * 1024
+                        or "xl/workbook.xml" not in workbook.namelist()):
+                    raise ValueError("Estrutura ou tamanho descompactado da planilha inválido.")
+        output = root / ("debitos_processado.xlsx" if task == "ssw.manual.debitos" else f"comprovantes_processado_{Path(filename).stem[:130]}.xlsx")
+        if task == "ssw.manual.debitos":
+            from operations.debitos.batch import executar_debitos_job
+
+            executar_debitos_job(job, client, source, output, **params)
+        else:
+            from operations.op101.batch_comprovantes import executar_op101_comprovantes_job
+
+            executar_op101_comprovantes_job(job, client, source, output, **params)
+        return {"interrupted": getattr(job, "interrupted", False)}
+    if task == "ssw.manual.incidentes_op930":
+        from operations.incidentes.workflow import executar_incidentes_op930
+
+        def publicar(auditoria, volume):
+            job.result_files = [
+                {"path": auditoria, "periodo": f"{params['data_inicial']} até {params['data_final']}"},
+                {"path": volume, "periodo": "Volume OP930"},
+            ]
+
+        timeout = params.pop("timeout")
+        executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job, publicar=publicar, **params)
+        return {}
+
+    from web.documentos_lg import configurar
+    from modules.documentos_lg.service import executar
+
+    imports = []
+
+    def registrar_importacao(_job, relatorio, arquivo, inicio, fim):
+        imports.append({"report": relatorio, "name": arquivo.name, "start": inicio.isoformat(), "end": fim.isoformat()})
+
+    config = configurar(**params)
+    partial = False
+    try:
+        executar(job, client, config, root, import_report=registrar_importacao)
+    except RuntimeError:
+        if not job.result_files:
+            raise
+        partial = True
+    return {"imports": imports, "interrupted": partial}
+
+
 def register_ssw_handlers(registry: HandlerRegistry, *, supported_tasks: frozenset[str] | None = None) -> None:
     enabled = os.getenv(
         "NEXUS_LOCAL_AGENT_SSW_HANDLERS_ENABLED", "false"
@@ -484,6 +675,9 @@ def register_ssw_handlers(registry: HandlerRegistry, *, supported_tasks: frozens
         TASK_OP001_TRANSPORTE: lambda payload, context: _op001(payload, context, task=TASK_OP001_TRANSPORTE),
         TASK_SESSION_CLOSE: _close_session,
     }
+    from functools import partial
+
+    handlers.update({task: partial(_run_manual_ssw, task) for task in MANUAL_SSW_TASKS})
     tasks = selected_ssw_tasks() if supported_tasks is None else supported_tasks
     for task in sorted(tasks):
         registry.register(task, handlers[task])

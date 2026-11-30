@@ -82,7 +82,8 @@ class MetricasService:
                 "database_writes": 0,
             }
 
-    def atualizar_op455(self, triggered_by="manual", triggered_user_id=None, dias=7):
+    def atualizar_op455(self, triggered_by="manual", triggered_user_id=None, dias=7,
+                        *, arquivo_coletado=None, nome_coletado=None):
         run_id = repo.criar_execucao(
             source="OP455",
             triggered_by=triggered_by,
@@ -90,23 +91,26 @@ class MetricasService:
         )
 
         try:
-            arquivo, payload = self._coletar_op455(
-                dias=dias, output_dir=self.output_dir
-            )
+            if arquivo_coletado is None:
+                arquivo, payload = self._coletar_op455(dias=dias, output_dir=self.output_dir)
+                file_name = Path(arquivo).name
+            else:
+                payload = processar_op455_snapshot(arquivo_coletado)
+                file_name = nome_coletado
             total = payload["meta"]["total"]
 
             repo.salvar_snapshot(run_id, payload)
 
             repo.finalizar_execucao_sucesso(
                 run_id=run_id,
-                file_name=Path(arquivo).name,
+                file_name=file_name,
                 total_records=total,
             )
 
             return {
                 "success": True,
                 "run_id": run_id,
-                "file": Path(arquivo).name,
+                "file": file_name,
                 "total": total,
             }
 

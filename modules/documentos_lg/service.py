@@ -76,7 +76,7 @@ def importar_com_log(job, relatorio, arquivo, inicio, fim):
 
     return resultado
 
-def executar(job, client, config, pasta):
+def executar(job, client, config, pasta, *, import_report=importar_com_log):
     pasta = Path(pasta)
     pasta.mkdir(parents=True, exist_ok=True)
     original_headers = dict(client.session.headers)
@@ -106,7 +106,7 @@ def executar(job, client, config, pasta):
             "%d%m%y",
         ).date()
 
-        importar_com_log(
+        import_report(
             job,
             "OP435",
             csv_path,
@@ -123,7 +123,7 @@ def executar(job, client, config, pasta):
             data_final=config['fim455'].strftime('%d%m%y'), timeout_seconds=config['timeout'])
         publicar(path, 'OP455 · documentos, base bruta')
         set_progress(job, 2, total)
-        importar_com_log(
+        import_report(
             job,
             "OP455",
             path,
@@ -137,7 +137,7 @@ def executar(job, client, config, pasta):
             data_final=config['fim930'].strftime('%d%m%y'), cnpj=LG_CNPJ, grupo='LG',
             timeout_seconds=config['timeout'])
         publicar(path, 'OP930 · grupo LG, base bruta')
-        importar_com_log(
+        import_report(
             job,
             "OP930",
             path,

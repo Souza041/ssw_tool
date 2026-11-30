@@ -10,8 +10,10 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
-from web.jobs import Job, executar_job
-from web.session_store import obter_client
+from web.jobs import JOBS, Job, await_manual_ssw, enqueue_manual_ssw, executar_job, manual_result_file
+from web.session_store import RemoteAuthenticatedClient, obter_client
+from modules.local_agent.config import MANUAL_SSW_ROUTES
+from modules.local_agent.delegation import delegation_enabled
 from modules.documentos_lg.service import executar
 
 router = APIRouter(prefix='/documentos-lg')
@@ -89,12 +91,26 @@ def iniciar(request: Request, csrf_token: str = Form(...), modo: str = Form('op4
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     owner = request.session['ssw_session_id']
+    remote = isinstance(client, RemoteAuthenticatedClient) or delegation_enabled()
     with LOCK:
         if any(r['owner'] == owner and r['job'].status == 'running' for r in RUNS.values()):
             raise HTTPException(409, 'Já existe uma execução LG em andamento nesta sessão.')
-        job = Job(id=str(uuid.uuid4()))
+        if remote:
+            task = MANUAL_SSW_ROUTES["/documentos-lg/executar"]
+            params = {key: value.isoformat() if isinstance(value, date) else value
+                      for key, value in config.items() if key != "unidade"}
+            params["unidade_relatorio"] = config["unidade"]
+            for key in ("inicio455", "fim455", "inicio930", "fim930"):
+                params.setdefault(key, "")
+            remote_id, agent_id, _ = enqueue_manual_ssw(request, task, params)
+        job = Job(id=str(uuid.uuid4()), owner=owner if remote else None)
         RUNS[job.id] = {'owner': owner, 'job': job}
-    executar_job(job, executar, client, config, PASTA / job.id)
+        if remote:
+            JOBS[job.id] = job
+    if remote:
+        executar_job(job, await_manual_ssw, task, remote_id, agent_id, lg=True)
+    else:
+        executar_job(job, executar, client, config, PASTA / job.id)
     return RedirectResponse(f'/documentos-lg/jobs/{job.id}', status_code=303)
 
 
@@ -116,6 +132,8 @@ def estado(request: Request, job_id: str):
 @router.get('/jobs/{job_id}/arquivos/{indice}')
 def baixar(request: Request, job_id: str, indice: int):
     job = dono(request, job_id)['job']
+    if job.owner is not None:
+        return manual_result_file(job, indice)
     if indice < 0 or indice >= len(job.result_files):
         raise HTTPException(404, 'Arquivo não encontrado.')
     name = job.result_files[indice]['name']

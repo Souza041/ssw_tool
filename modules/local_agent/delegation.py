@@ -7,7 +7,8 @@ import os
 from typing import Any
 
 from modules.local_agent.config import (
-    GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, individual_task_grants, load_server_settings,
+    GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, MANUAL_SSW_TASKS, TRUE_VALUES,
+    individual_task_grants, load_server_settings,
     remote_auth_agent_for,
 )
 from modules.local_agent.repository import LocalAgentRepository
@@ -21,7 +22,7 @@ SSW_TASKS = frozenset({
     "ssw.op001.nfd",
     "ssw.op001.transporte",
     "ssw.session.close",
-})
+}) | MANUAL_SSW_TASKS
 
 
 def delegated_tasks() -> frozenset[str]:
@@ -41,6 +42,8 @@ def delegation_enabled(task: str | None = None) -> bool:
     }
     if not global_enabled or task is None:
         return global_enabled
+    if task == "ssw.manual.debitos" and os.getenv("NEXUS_SSW_DEBITOS_ENABLED", "").strip().lower() not in TRUE_VALUES:
+        return False
     return task in delegated_tasks()
 
 
@@ -48,12 +51,13 @@ def individual_permission_ceiling(settings) -> frozenset[str]:
     """As allowlists são tetos de concessão para agentes individuais."""
     if not settings.pairing_enabled:
         return frozenset()
-    available = (delegated_tasks() if delegation_enabled() else frozenset()) | {"system.ping"}
+    available = {task for task in delegated_tasks() if delegation_enabled(task)} if delegation_enabled() else set()
+    available.add("system.ping")
     return INDIVIDUAL_TASKS & settings.allowed_tasks & settings.paired_tasks & available
 
 
 def initial_individual_grants(settings) -> frozenset[str]:
-    return (INDIVIDUAL_TASKS & settings.allowed_tasks & settings.paired_tasks) - {GCE_QUERY_TASK}
+    return (INDIVIDUAL_TASKS & settings.allowed_tasks & settings.paired_tasks) - ({GCE_QUERY_TASK} | MANUAL_SSW_TASKS)
 
 
 def gce_central_agent() -> str:
@@ -98,6 +102,18 @@ def enqueue_ssw_task(
         max_result_bytes=settings.max_result_bytes,
         max_log_bytes=settings.max_log_bytes,
     )
+    if task in MANUAL_SSW_TASKS:
+        identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
+        if not target_agent_id or target_agent_id in settings.tokens or repository.bound_agent(**identity) != target_agent_id:
+            raise RuntimeError("A tarefa exige o agente individual vinculado à sessão SSW.")
+        state = repository.session_status(
+            agent_id=target_agent_id, session_binding=clean_payload["session_binding"],
+            offline_seconds=settings.agent_offline_seconds,
+        )
+        if state["state"] != "authenticated":
+            raise RuntimeError(state["message"])
+        if not repository.agent_has_capability(target_agent_id, task):
+            raise RuntimeError("O agente não anunciou suporte para esta automação. Verifique a versão instalada.")
     if task == GCE_QUERY_TASK:
         identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
         bound_agent = repository.bound_agent(**identity)

@@ -1137,13 +1137,32 @@ async function atualizarMetricas() {
   btn.textContent = "Atualizando...";
 
   try {
-    const res = await fetch("/api/metricas/refresh", { method: "POST" });
+    const res = await fetch("/api/metricas/refresh", {
+      method: "POST",
+      headers: { "X-CSRF-Token": btn.dataset.csrf },
+    });
     const data = await res.json();
 
     if (!res.ok || !data.success) {
-      showToast(data.error || "Erro ao atualizar métricas.");
+      showToast(data.detail || "Erro ao atualizar métricas.");
       return;
     }
+
+    await new Promise((resolve, reject) => {
+      const stream = new EventSource(`/jobs/${data.job_id}/stream`);
+      stream.onmessage = (event) => {
+        const state = JSON.parse(event.data);
+        if (state.type === "done" || state.type === "error") {
+          stream.close();
+          if (state.type === "error") reject(new Error(state.message));
+          else resolve();
+        }
+      };
+      stream.onerror = () => {
+        stream.close();
+        reject(new Error("Conexão com a execução perdida."));
+      };
+    });
 
     showToast("Métricas atualizadas com sucesso.");
     await carregarDados();

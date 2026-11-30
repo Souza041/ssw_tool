@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.2.1",
+    [string]$Version = "",
     [string]$Python = "py",
     [string]$Iscc = ""
 )
@@ -12,6 +12,14 @@ $pythonExe = Join-Path $buildVenv "Scripts\python.exe"
 if (-not (Test-Path $pythonExe)) {
     & $Python -3 -m venv $buildVenv
 }
+$protocolVersion = & $pythonExe -c "import runpy,sys; print(runpy.run_path(sys.argv[1])['INDIVIDUAL_AGENT_VERSION'])" (Join-Path $root "modules\local_agent\config.py")
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($protocolVersion)) {
+    throw "Não foi possível ler a versão do agente."
+}
+if ($Version -and $Version -ne $protocolVersion) {
+    throw "A versão do instalador deve corresponder à versão anunciada pelo agente ($protocolVersion)."
+}
+$Version = $protocolVersion
 & $pythonExe -m pip install --disable-pip-version-check -r (Join-Path $root "requirements.txt") -r (Join-Path $root "requirements-agent.txt")
 $env:PLAYWRIGHT_BROWSERS_PATH = $browserRoot
 & $pythonExe -m playwright install chromium

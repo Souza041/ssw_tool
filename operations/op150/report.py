@@ -148,3 +148,46 @@ class OP150Report:
             info=info,
             output_dir=output_dir,
         )
+
+
+def executar_op150_job(
+    job,
+    client: SSWClient,
+    data_inicial: str,
+    data_final: str,
+    unidade: str,
+    nome_unidade: str,
+    *,
+    output_dir: Path = Path("downloads"),
+) -> list[dict]:
+    from web.jobs import add_log, set_progress
+
+    set_progress(job, 0, 1)
+
+    add_log(job, "Sessão SSW carregada.")
+
+    add_log(job, "Abrindo OP150...")
+    op150 = OP150Report(client)
+
+    add_log(job, f"Gerando relatório OP150 | {data_inicial} até {data_final}")
+
+    arquivo = op150.gerar_e_baixar(
+        output_dir=output_dir,
+        data_inicial=data_inicial,
+        data_final=data_final,
+        unidade=unidade,
+        nome_unidade=nome_unidade,
+    )
+
+    set_progress(job, 1, 1)
+
+    add_log(job, f"Arquivo gerado: {arquivo.name}")
+
+    arquivos = [{
+        "name": arquivo.name,
+        "url": f"/downloads/{arquivo.name}",
+        "periodo": f"{data_inicial} até {data_final}",
+    }]
+
+    job.result_files = arquivos
+    return arquivos

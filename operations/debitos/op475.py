@@ -1058,6 +1058,10 @@ class OP475Despesas:
                 lancamento = matches[-1]
 
         if not lancamento:
+            if getattr(self.client, "auth_mode", None) == "browser":
+                from ssw.browser_transport import SSWUncertainResultError
+
+                raise SSWUncertainResultError("O SSW não confirmou o lançamento OP475.")
             raise RuntimeError(
                 "Não foi possível confirmar "
                 "o número do lançamento OP475. "

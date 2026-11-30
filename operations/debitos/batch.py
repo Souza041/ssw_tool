@@ -10,6 +10,8 @@ from web.jobs import add_log, set_progress
 from .common import competencia_ssw, data_ssw, somente_digitos, valor_ssw
 from .op475 import OP475Despesas
 from .op506 import OP506Indenizacao
+from ssw.browser_transport import SSWBrowserAuthenticationError, SSWUncertainResultError
+from requests import HTTPError
 
 CNPJS_HISTORICO_CONCATENADO = {
     "05117268000806",
@@ -245,6 +247,12 @@ def processar_planilha_debitos(
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
+    if any(
+        df[column].astype(str).str.strip().str.upper().eq("INCERTO").any()
+        for column in (RESULTADO_OP475, RESULTADO_OP506)
+    ):
+        raise ValueError("Concilie os lançamentos incertos antes de reenviar a planilha.")
+
     for posicao, (index, row) in enumerate(df.iterrows(), start=1):
         nf = _nf_limpa(
             _valor_coluna(
@@ -301,6 +309,13 @@ def processar_planilha_debitos(
         etapa = "VALIDAÇÃO"
 
         try:
+            if ((not executar_475 or status_475_anterior == "OK")
+                    and (not executar_506 or status_506_anterior == "OK")):
+                if job:
+                    add_log(job, f"Linha {posicao} já concluída para o modo solicitado.")
+                continue
+            if modo == MODO_COMPLETO and status_475_anterior == "OK" and not lancamento_previo:
+                raise ValueError("Informe o número do lançamento OP475 confirmado antes de retomar a OP506.")
 
             if not unidade:
                 raise ValueError(
@@ -658,6 +673,14 @@ def processar_planilha_debitos(
                         "OP506 concluída com sucesso.",
                     )
 
+        except (SSWUncertainResultError, SSWBrowserAuthenticationError, HTTPError):
+            df.at[index, RESULTADO_OP506 if etapa == "OP506" else RESULTADO_OP475] = "INCERTO"
+            df.at[index, RESULTADO_BOT] = "INCERTO"
+            df.at[index, RESULTADO_MSG] = "Concilie o lançamento no SSW antes de repetir."
+            if job:
+                job.interrupted = True
+                add_log(job, "Lançamento com resultado incerto. Lote interrompido para conciliação.")
+            break
         except Exception as exc:
             if etapa == "OP506":
                 df.at[
@@ -724,9 +747,70 @@ def processar_planilha_debitos(
                 )
 
         finally:
+            df.to_excel(output_file, index=False)
             if job:
                 set_progress(job, posicao, total)
                 add_log(job, f"Progresso: {posicao}/{total}")
-            df.to_excel(output_file, index=False)
 
     return output_file
+
+
+def executar_debitos_job(
+    job,
+    client,
+    input_file: Path,
+    output_file: Path,
+    modo: str,
+) -> list[dict]:
+    nomes_modo = {
+        "completo": "OP475 + OP506",
+        "op475": "Somente OP475",
+        "op506": "Somente OP506",
+    }
+
+    descricao_modo = nomes_modo.get(
+        modo,
+        modo,
+    )
+
+    add_log(
+        job,
+        "Sessão SSW carregada."
+    )
+
+    add_log(
+        job,
+        f"Iniciando fluxo: {descricao_modo}."
+    )
+
+    arquivo_saida = processar_planilha_debitos(
+        client=client,
+        input_file=input_file,
+        output_file=output_file,
+        modo=modo,
+        job=job,
+    )
+
+    add_log(
+        job,
+        (
+            "Planilha final gerada: "
+            f"{arquivo_saida.name}"
+        ),
+    )
+
+    arquivos = [{
+        "name": arquivo_saida.name,
+        "url": (
+            f"/downloads/"
+            f"{arquivo_saida.name}"
+        ),
+        "periodo": (
+            "Lançamento de Débitos - "
+            f"{descricao_modo}"
+        ),
+    }]
+
+    job.result_files = arquivos
+
+    return arquivos

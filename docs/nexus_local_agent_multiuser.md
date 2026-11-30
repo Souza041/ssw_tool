@@ -35,11 +35,16 @@ configurado pelo Windows; credenciais compartilhadas não devem ser colocadas no
 
 ## 1. Gerar e assinar o instalador
 
+Para o conjunto de automações manuais, use o checkout aprovado com agente
+`0.2.4`. O script lê a mesma versão que o executável anuncia no protocolo e
+recusa `-Version` divergente. Os exemplos históricos de rollback abaixo
+continuam vinculados às versões que descrevem.
+
 Em uma máquina Windows de build com Python 3.11+ e Inno Setup 6:
 
 ```powershell
 Set-Location C:\fontes\ssw_tool_multiuser
-powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_agent.ps1 -Version 0.2.1
+powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_agent.ps1 -Version 0.2.4
 Get-Content .\dist\installer\SHA256SUMS.txt
 ```
 
@@ -146,6 +151,96 @@ sudo systemctl reload nginx
 sudo supervisorctl restart ssw_web
 sudo supervisorctl status ssw_web
 ```
+
+### Atualização coordenada das automações manuais
+
+1. Homologue o mesmo código no backend e no instalador individual 0.2.4.
+   Drene os jobs em andamento. Atualize a VPS primeiro e reinicie apenas
+   `ssw_web` com `sudo supervisorctl restart ssw_web`. Preserve a configuração
+   do agente corporativo, GCE, OP001 e os agendamentos.
+2. Preserve os itens atuais de `NEXUS_SSW_DELEGATED_TASKS`,
+   `NEXUS_LOCAL_AGENT_ALLOWED_TASKS` e `NEXUS_LOCAL_AGENT_PAIRED_TASKS`.
+   Acrescente às três listas somente as tarefas que serão homologadas.
+   No Agent Manager, confira a identidade, conceda por agente e aguarde
+   capacidade anunciada e permissões sincronizadas. Pareamentos novos e
+   existentes não ganham essas permissões automaticamente.
+3. Em cada estação aprovada, atualize sobre a instalação atual com
+   `dist\installer\NexusAgentSetup.exe`. Valide o SHA-256 do artefato
+   aprovado antes de instalar. Faça autenticação normal no Nexus e teste
+   a tarefa com a sessão vinculada. Para retirar uma liberação, remova o
+   grant e as entradas específicas das três listas. Antes de reverter
+   o backend ou o executável, drene também os jobs manuais pendentes.
+
+| Automação | Tarefa a conceder |
+| --- | --- |
+| OP103 | `ssw.manual.op103` |
+| OP150 | `ssw.manual.op150` |
+| OP455 | `ssw.manual.op455` |
+| OP488 | `ssw.manual.op488` |
+| OP535 | `ssw.manual.op535` |
+| OP101 comprovantes | `ssw.manual.op101_comprovantes` |
+| Incidentes OP930 | `ssw.manual.incidentes_op930` |
+| Documentos LG | `ssw.manual.documentos_lg` |
+| Métricas OP455 manual | `ssw.manual.metricas_op455` |
+| Débitos | `ssw.manual.debitos` — após autorização de homologação |
+
+**Débitos.** Mantenha `NEXUS_SSW_DEBITOS_ENABLED=false` na VPS e a tarefa fora
+das três listas em produção até aprovação explícita. Durante a homologação
+autorizada, use um agente individual específico, confira os modos completo,
+OP475 e OP506 e a retomada da planilha. Se o transporte sinalizar resultado
+incerto, concilie os lançamentos no SSW antes de qualquer reenvio. Quando o
+lease ainda estiver válido e o upload concluir, a tela disponibiliza a planilha
+parcial. Uma perda de lease também exige conciliação e pode impedir a entrega
+da planilha. O job tem uma tentativa e não é repetido automaticamente.
+
+**Arquivos.** As planilhas de entrada de Débitos e Comprovantes têm limite de
+1 MiB, sujeito também ao limite JSON da fila com a expansão do base64.
+Para XLSX e XLSM, o limite descompactado é de 64 MiB. Débitos aceita CSV e
+XLSX. XLS continua condicionado à disponibilidade do leitor `xlrd` no ambiente.
+As saídas
+das automações são binárias, até 128 MiB no total por execução, incluindo o ZIP
+sem compressão. O endpoint HTTPS existente usa um slot separado por tarefa,
+autenticação do agente, lease e SHA-256. Mantenha `client_max_body_size 128m`
+para o prefixo existente. Confirme memória para o corpo e a cópia do upload,
+espaço para os temporários e SQLite/WAL e o tempo de transferência na rede
+corporativa. Um job manual pode aguardar até dois minutos para ser iniciado
+e tem prazo web de duas horas. As saídas ficam disponíveis por até duas horas
+na mesma sessão Nexus. Um relatório individual pode caber no limite, mas o
+conjunto de relatórios de um lote pode ultrapassá-lo. Valide os volumes usuais
+de OP455, Incidentes e LG na homologação.
+
+### Verificar o impacto da OC73 sem alterar a VPS
+
+Confira o histórico do processo e a existência de disparadores externos. Os
+comandos abaixo apenas consultam informações. Compare as datas que tinham
+execução esperada no calendário CWB/BIG com os bloqueios e com as últimas
+execuções registradas. Rechecagem BIG depende do seu gate e de pendências.
+
+```bash
+sudo supervisorctl status ssw_web
+sudo grep -hE 'Bloqueada durante a fase de delegação SSW|Rechecagem bloqueada durante a delegação SSW|Scheduler iniciado' /var/log/nexus/ssw_web.log
+sudo journalctl -u supervisor --since '30 days ago' --no-pager
+systemctl list-timers --all --no-pager
+sudo crontab -u automacao -l
+```
+
+Com o perfil de MySQL de leitura já autorizado e a base operacional
+identificada no ambiente, substitua `PERFIL_LEITURA` e `BASE_OC73`:
+
+```bash
+mysql --login-path=PERFIL_LEITURA --database=BASE_OC73 --execute="
+SELECT id, data_referencia, triggered_by, status, dry_run, iniciado_em,
+       finalizado_em, total_lancado, total_erros
+FROM oc73_execucoes
+WHERE iniciado_em >= CURRENT_DATE - INTERVAL 30 DAY
+ORDER BY iniciado_em DESC;
+SELECT status, COUNT(*) AS total, MAX(atualizado_em) AS ultima_atualizacao
+FROM oc73_rechecagens_big
+GROUP BY status;"
+```
+
+Se a VPS usa outro caminho de log, consulte o arquivo do programa `ssw_web`
+configurado no Supervisor, inclusive os logs rotacionados do período.
 
 ## 3. Coordenar agente central e computadores individuais
 

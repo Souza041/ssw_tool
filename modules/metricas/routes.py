@@ -1,10 +1,14 @@
-from fastapi import APIRouter, Request
+import secrets
+
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
-from modules.metricas.auth import usuario_e_admin, usuario_logado_id
+from modules.metricas.auth import usuario_logado_id
 from modules.metricas.service import MetricasService
+from modules.local_agent.config import MANUAL_SSW_ROUTES
+from web.jobs import await_manual_ssw, criar_job, enqueue_manual_ssw, executar_job
 
 router = APIRouter()
 
@@ -13,10 +17,11 @@ templates = Jinja2Templates(directory="modules/metricas/templates")
 
 @router.get("/metricas", response_class=HTMLResponse)
 def metricas_page(request: Request):
+    csrf = request.session.setdefault("metricas_csrf", secrets.token_urlsafe(32))
     return templates.TemplateResponse(
         request=request,
         name="dashboard_metricas_v34_base.html",
-        context={}
+        context={"csrf_token": csrf}
     )
 
 
@@ -28,38 +33,14 @@ def metricas_dashboard():
 
 
 @router.post("/api/metricas/refresh")
-def metricas_refresh(request: Request):
-    try:
-        from modules.local_agent.delegation import delegation_enabled, enqueue_ssw_task
-        if delegation_enabled("ssw.metricas_op455"):
-            job_id = enqueue_ssw_task(
-                "ssw.metricas_op455",
-                {"origin": "manual", "days": 30},
-                idempotency_key=None,
-                concurrency_key="ssw.metricas_op455",
-                priority=70,
-                coalesce_active=True,
-            )
-            return JSONResponse(
-                status_code=202,
-                content={"success": True, "delegated": True, "job_id": job_id},
-            )
-        service = MetricasService()
-
-        result = service.atualizar_op455(
-            triggered_by="manual",
-            triggered_user_id=usuario_logado_id(request),
-            dias=30,
-        )
-
-        status_code = 200 if result.get("success") else 500
-        return JSONResponse(content=jsonable_encoder(result), status_code=status_code)
-
-    except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={
-                "success": False,
-                "error": str(e)
-            }
-        )
+def metricas_refresh(request: Request, csrf_token: str = Header("", alias="X-CSRF-Token")):
+    expected = request.session.get("metricas_csrf")
+    if not expected or not secrets.compare_digest(csrf_token, expected):
+        raise HTTPException(403, "Reabra o painel antes de atualizar.")
+    task = MANUAL_SSW_ROUTES["/api/metricas/refresh"]
+    remote_id, agent_id, owner = enqueue_manual_ssw(request, task, {})
+    job = criar_job("Métricas OP455")
+    job.owner = owner
+    job.triggered_user_id = usuario_logado_id(request)
+    executar_job(job, await_manual_ssw, task, remote_id, agent_id)
+    return JSONResponse(status_code=202, content={"success": True, "delegated": True, "job_id": job.id})

@@ -77,7 +77,7 @@
                 progressBar.style.width = `${percent}%`;
             }
 
-            logbox.textContent += "\nFinalizado.\n";
+            logbox.textContent += data.warning ? "\n" + data.warning + "\n" : "\nFinalizado.\n";
 
             if (data.files && data.files.length > 0) {
                 downloadArea.style.display = "block";

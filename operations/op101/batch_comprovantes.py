@@ -92,3 +92,40 @@ def processar_planilha_comprovantes(
 
     wb.save(output_file)
     return output_file
+
+
+def executar_op101_comprovantes_job(
+    job,
+    client,
+    input_file: Path,
+    output_file: Path,
+    data_ini: str,
+    data_fin: str,
+) -> list[dict]:
+    from operations.op101.comprovantes import OP101Comprovantes
+    from web.jobs import add_log
+
+    add_log(job, "Sessão SSW carregada.")
+    add_log(job, "Iniciando validação de comprovantes OP101.")
+
+    op101 = OP101Comprovantes(client)
+
+    arquivo_saida = processar_planilha_comprovantes(
+        op101=op101,
+        input_file=input_file,
+        output_file=output_file,
+        data_ini=data_ini,
+        data_fin=data_fin,
+        job=job,
+    )
+
+    add_log(job, f"Planilha final gerada: {arquivo_saida.name}")
+
+    arquivos = [{
+        "name": arquivo_saida.name,
+        "url": f"/downloads/{arquivo_saida.name}",
+        "periodo": "OP101 - Validação de Comprovantes",
+    }]
+
+    job.result_files = arquivos
+    return arquivos

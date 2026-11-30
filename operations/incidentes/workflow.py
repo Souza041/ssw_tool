@@ -47,6 +47,7 @@ def executar_incidentes_op930(
     job=None,
     log_func=None,
     importar_mysql: bool = False,
+    publicar=None,
 ) -> Path:
     def log(msg: str):
         if log_func:
@@ -512,9 +513,11 @@ def executar_incidentes_op930(
     # Sprint 3.4 - Finalizacao integrada e auditavel
     # ---------------------------------------------------------
 
-    from modules.incidentes.persistence import importar_auditoria
+    if publicar is not None:
+        publicar(arquivo_auditoria, arquivo_volume)
+        return arquivo_auditoria
 
-    resultado_publicacao = finalizar_publicacao_incidentes(
+    resultado_publicacao = publicar_incidentes(
         arquivo_auditoria=arquivo_auditoria,
         arquivo_volume=arquivo_volume,
         importar_mysql=importar_mysql,
@@ -522,10 +525,6 @@ def executar_incidentes_op930(
         extraidos=extraidos,
         sem_dados=sem_dados,
         falhas_extracao=falhas_extracao,
-        importar_auditoria=importar_auditoria,
-        importar_snapshot_validado=importar_snapshot_validado,
-        incident_publisher_factory=IncidentPublisher,
-        volume_publisher_factory=VolumePublisher,
         log=log,
     )
 
@@ -535,3 +534,16 @@ def executar_incidentes_op930(
     )
 
     return arquivo_auditoria
+
+
+def publicar_incidentes(*, log, **dados):
+    from modules.incidentes.persistence import importar_auditoria
+
+    return finalizar_publicacao_incidentes(
+        importar_auditoria=importar_auditoria,
+        importar_snapshot_validado=importar_snapshot_validado,
+        incident_publisher_factory=IncidentPublisher,
+        volume_publisher_factory=VolumePublisher,
+        log=log,
+        **dados,
+    )

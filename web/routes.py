@@ -18,9 +18,9 @@ from fastapi.templating import Jinja2Templates
 from fastapi import UploadFile, File
 
 from operations.op103.report import OP103Report
-from operations.op150.report import OP150Report
-from operations.op455.report import OP455Report
-from operations.op488.report import OP488Report
+from operations.op150.report import executar_op150_job
+from operations.op455.report import executar_op455_job
+from operations.op488.report import executar_op488_job
 from operations.op001.coleta import OP001Coleta
 from operations.op001.batch import processar_planilha_nfd
 from operations.op535.workflow import executar_op535
@@ -29,7 +29,8 @@ from ssw.settings import settings as ssw_settings
 
 from operations.op001.batch_transporte import processar_planilha_transporte
 
-from web.jobs import JOBS, add_log, criar_job, executar_job, set_progress
+from web.jobs import JOBS, add_log, criar_job, executar_job, set_progress, manual_result_file, manual_workbook, start_manual_ssw
+from modules.local_agent.config import MANUAL_SSW_ROUTES
 from web.automation_metrics import snapshot
 from modules.health_center.routes import dashboard_context, dependency_dashboard_context
 from web.admin_access import is_admin
@@ -43,11 +44,9 @@ from web.session_store import (
     obter_client,
 )
 
-from operations.op101.comprovantes import OP101Comprovantes
-from operations.op101.batch_comprovantes import processar_planilha_comprovantes
+from operations.op101.batch_comprovantes import executar_op101_comprovantes_job
 
 from operations.incidentes.workflow import executar_incidentes_op930
-from operations.debitos.batch import processar_planilha_debitos
 from modules.ocorrencia_73.observabilidade import usuario_pode_observar
 
 router = APIRouter()
@@ -59,6 +58,12 @@ def _remote_auth_enabled() -> bool:
     return os.getenv("NEXUS_SSW_REMOTE_AUTH_ENABLED", "false").strip().casefold() in {
         "1", "true", "yes", "sim", "on",
     }
+
+
+def _use_manual_agent() -> bool:
+    from modules.local_agent.delegation import delegation_enabled
+
+    return _remote_auth_enabled() or delegation_enabled()
 
 def validar_login(request: Request):
     if not request.session.get("ssw_session_id"):
@@ -75,113 +80,6 @@ def criar_client_logado() -> SSWClient:
     client.login()
     client.open_menu()
     return client
-
-def executar_op455_job(job, client: SSWClient, periodos: str, timeout: int) -> list[dict]:
-    add_log(job, "Sessão SSW carregada.")
-
-    op455 = OP455Report(client)
-
-    arquivos = []
-
-    linhas = [
-        linha.strip()
-        for linha in periodos.splitlines()
-        if linha.strip()
-    ]
-
-    total = len(linhas)
-    set_progress(job, 0, total)
-
-    add_log(job, f"{len(linhas)} período(s) informado(s).")
-
-    for idx, linha in enumerate(linhas, start=1):
-        partes = [
-            parte.strip()
-            for parte in linha.replace(",", ";").split(";")
-            if parte.strip()
-        ]
-
-        if len(partes) != 2:
-            raise ValueError(
-                f"Período inválido: {linha}. Use o formato: 010526;010626"
-            )
-
-        data_inicial, data_final = partes
-
-        add_log(
-            job,
-            f"Gerando relatório {idx}/{len(linhas)}: {data_inicial} até {data_final}",
-        )
-
-        arquivo = op455.gerar_e_baixar_por_datas(
-            output_dir=Path("downloads"),
-            data_inicial=data_inicial,
-            data_final=data_final,
-            timeout_seconds=timeout,
-        )
-
-        add_log(job, f"Arquivo gerado: {arquivo.name}")
-
-        arquivos.append({
-            "name": arquivo.name,
-            "url": f"/downloads/{arquivo.name}",
-            "periodo": f"{data_inicial} até {data_final}",
-        })
-
-    job.result_file = None
-    job.result_files = arquivos
-
-    return arquivos
-
-def executar_op488_job(
-    job,
-    client: SSWClient,
-    unidade: str,
-    cod_evento: str,
-    evento: str,
-    mes_comp: str,
-    sit_desp: str,
-    sit_arq: str,
-    timeout: int,
-) -> list[dict]:
-    set_progress(job, 0, 1)
-
-    add_log(job, "Sessão SSW carregada.")
-
-    add_log(job, "Abrindo OP488...")
-    op488 = OP488Report(client)
-
-    add_log(
-        job,
-        f"Gerando relatório OP488 | evento={cod_evento} | competência={mes_comp}",
-    )
-
-    arquivo = op488.gerar_e_baixar(
-        output_dir=Path("downloads"),
-        unidade=unidade,
-        cod_evento=cod_evento,
-        evento=evento,
-        mes_comp=mes_comp,
-        sit_desp=sit_desp,
-        sit_arq=sit_arq,
-        timeout_seconds=timeout,
-    )
-
-    set_progress(job, 1, 1)
-
-    add_log(job, f"Arquivo gerado: {arquivo.name}")
-
-    arquivos = [
-        {
-            "name": arquivo.name,
-            "url": f"/downloads/{arquivo.name}",
-            "periodo": f"OP488 - {cod_evento} / {mes_comp}",
-        }
-    ]
-
-    job.result_files = arquivos
-
-    return arquivos
 
 @router.get("/login", response_class=HTMLResponse)
 def login_form(request: Request):
@@ -378,6 +276,9 @@ def op455_run(
     periodos: str = Form(...),
     timeout: int = Form(300),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'periodos': periodos, 'timeout': timeout}, "OP455")
 
     try:
         client = exigir_client(request)
@@ -418,6 +319,10 @@ def op150_run(
     unidade: str = Form("CWB"),
     nome_unidade: str = Form("RODOBRAS TRANSP RODOVIARIOS"),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'data_inicial': data_inicial, 'data_final': data_final,
+                                       'unidade_relatorio': unidade, 'nome_unidade': nome_unidade}, "OP150")
     try:
         client = exigir_client(request)
     except RuntimeError:
@@ -457,6 +362,11 @@ def op103_run(
     unidade_destinataria: str = Form("CWB"),
     tipo_consulta: str = Form("coleta"),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'data_inicial': data_inicial, 'data_final': data_final, 'unidade_base': unidade_base,
+                                       'unidade_coleta': unidade_coleta, 'unidade_destinataria': unidade_destinataria,
+                                       'tipo_consulta': tipo_consulta}, "OP103")
     try:
         client = exigir_client(request)
     except RuntimeError:
@@ -505,6 +415,10 @@ def op488_run(
     sit_arq: str = Form("T"),
     timeout: int = Form(300),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'unidade_relatorio': unidade, 'cod_evento': cod_evento, 'evento': evento,
+                                       'mes_comp': mes_comp, 'sit_desp': sit_desp, 'sit_arq': sit_arq, 'timeout': timeout}, "OP488")
     try:
         client = exigir_client(request)
     except RuntimeError:
@@ -551,6 +465,9 @@ def op535_run(
     request: Request,
     timeout: int = Form(300),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'timeout': timeout}, "OP535")
     try:
         client = exigir_client(request)
 
@@ -621,7 +538,8 @@ def debitos_form(request: Request):
     if redirect:
         return redirect
 
-    return templates.TemplateResponse("debitos.html", {"request": request})
+    csrf = request.session.setdefault("debitos_csrf", secrets.token_urlsafe(32))
+    return templates.TemplateResponse("debitos.html", {"request": request, "csrf_token": csrf})
 
 
 @router.post("/debitos")
@@ -629,160 +547,18 @@ async def debitos_run(
     request: Request,
     arquivo_excel: UploadFile = File(...),
     modo: str = Form("completo"),
+    csrf_token: str = Form(...),
 ):
-    try:
-        client = exigir_client(request)
-    except RuntimeError:
-        return RedirectResponse(
-            "/login",
-            status_code=303,
-        )
+    from modules.local_agent.delegation import delegation_enabled
 
-    modo = str(modo or "").strip().lower()
+    task = MANUAL_SSW_ROUTES["/debitos"]
+    if not delegation_enabled(task):
+        raise HTTPException(503, "Débitos aguarda homologação e habilitação explícita.")
+    expected = request.session.get("debitos_csrf")
+    if not expected or not secrets.compare_digest(csrf_token, expected):
+        raise HTTPException(403, "Reabra a tela antes de executar.")
+    return start_manual_ssw(request, task, {**await manual_workbook(arquivo_excel), "modo": modo}, "Débitos")
 
-    modos_validos = {
-        "completo",
-        "op475",
-        "op506",
-    }
-
-    if modo not in modos_validos:
-        return templates.TemplateResponse(
-            "debitos.html",
-            {
-                "request": request,
-                "error": (
-                    "Modo de processamento inválido."
-                ),
-            },
-            status_code=400,
-        )
-
-    uploads_dir = Path("uploads")
-    uploads_dir.mkdir(exist_ok=True)
-
-    nome_seguro = Path(
-        arquivo_excel.filename or "debitos.xlsx"
-    ).name
-
-    input_file = (
-        uploads_dir
-        / (
-            f"debitos_"
-            f"{uuid.uuid4().hex[:8]}_"
-            f"{nome_seguro}"
-        )
-    )
-
-    with input_file.open("wb") as f:
-        f.write(
-            await arquivo_excel.read()
-        )
-
-    output_file = (
-        Path("downloads")
-        / (
-            f"debitos_processado_"
-            f"{uuid.uuid4().hex[:8]}.xlsx"
-        )
-    )
-
-    job = criar_job('Débitos')
-
-    nomes_modo = {
-        "completo": "OP475 + OP506",
-        "op475": "Somente OP475",
-        "op506": "Somente OP506",
-    }
-
-    add_log(
-        job,
-        "Job de lançamento de débitos criado."
-    )
-
-    add_log(
-        job,
-        (
-            "Modo selecionado: "
-            f"{nomes_modo[modo]}."
-        ),
-    )
-
-    executar_job(
-        job,
-        executar_debitos_job,
-        client,
-        input_file,
-        output_file,
-        modo,
-    )
-
-    return RedirectResponse(
-        url=f"/jobs/{job.id}",
-        status_code=303,
-    )
-
-
-def executar_debitos_job(
-    job,
-    client: SSWClient,
-    input_file: Path,
-    output_file: Path,
-    modo: str,
-) -> list[dict]:
-
-    nomes_modo = {
-        "completo": "OP475 + OP506",
-        "op475": "Somente OP475",
-        "op506": "Somente OP506",
-    }
-
-    descricao_modo = nomes_modo.get(
-        modo,
-        modo,
-    )
-
-    add_log(
-        job,
-        "Sessão SSW carregada."
-    )
-
-    add_log(
-        job,
-        f"Iniciando fluxo: {descricao_modo}."
-    )
-
-    arquivo_saida = processar_planilha_debitos(
-        client=client,
-        input_file=input_file,
-        output_file=output_file,
-        modo=modo,
-        job=job,
-    )
-
-    add_log(
-        job,
-        (
-            "Planilha final gerada: "
-            f"{arquivo_saida.name}"
-        ),
-    )
-
-    arquivos = [{
-        "name": arquivo_saida.name,
-        "url": (
-            f"/downloads/"
-            f"{arquivo_saida.name}"
-        ),
-        "periodo": (
-            "Lançamento de Débitos - "
-            f"{descricao_modo}"
-        ),
-    }]
-
-    job.result_files = arquivos
-
-    return arquivos
 
 @router.get("/op001", response_class=HTMLResponse)
 def op001_form(request: Request):
@@ -933,6 +709,7 @@ async def op001_transporte_run(
 
 @router.get("/jobs/{job_id}", response_class=HTMLResponse)
 def job_status(request: Request, job_id: str):
+    _visible_web_job(request, job_id)
     return templates.TemplateResponse(
         "job_status.html",
         {
@@ -942,7 +719,9 @@ def job_status(request: Request, job_id: str):
     )
 
 @router.get("/jobs/{job_id}/stream")
-def job_stream(job_id: str):
+def job_stream(request: Request, job_id: str):
+    _visible_web_job(request, job_id)
+
     def event_generator():
         job = JOBS.get(job_id)
 
@@ -966,6 +745,8 @@ def job_stream(job_id: str):
                     "progress": job.progress,
                     "total": job.total,
                 }
+                if job.owner and job.error:
+                    payload["warning"] = job.error
 
                 yield f"data: {json.dumps(payload)}\n\n"
                 return
@@ -987,43 +768,21 @@ def job_stream(job_id: str):
     )
 
 
-def executar_op150_job(
-    job,
-    client: SSWClient,
-    data_inicial: str,
-    data_final: str,
-    unidade: str,
-    nome_unidade: str,
-) -> list[dict]:
-    set_progress(job, 0, 1)
+def _visible_web_job(request: Request, job_id: str):
+    job = JOBS.get(job_id)
+    if job is not None and job.owner is not None:
+        if not obter_client(request) or request.session.get("ssw_session_id") != job.owner:
+            raise HTTPException(404, "Execução não encontrada.")
+    return job
 
-    add_log(job, "Sessão SSW carregada.")
 
-    add_log(job, "Abrindo OP150...")
-    op150 = OP150Report(client)
+@router.get("/jobs/{job_id}/arquivos/{index}")
+def job_download(request: Request, job_id: str, index: int):
+    job = _visible_web_job(request, job_id)
+    if job is None or job.owner is None:
+        raise HTTPException(404, "Execução não encontrada.")
+    return manual_result_file(job, index)
 
-    add_log(job, f"Gerando relatório OP150 | {data_inicial} até {data_final}")
-
-    arquivo = op150.gerar_e_baixar(
-        output_dir=Path("downloads"),
-        data_inicial=data_inicial,
-        data_final=data_final,
-        unidade=unidade,
-        nome_unidade=nome_unidade,
-    )
-
-    set_progress(job, 1, 1)
-
-    add_log(job, f"Arquivo gerado: {arquivo.name}")
-
-    arquivos = [{
-        "name": arquivo.name,
-        "url": f"/downloads/{arquivo.name}",
-        "periodo": f"{data_inicial} até {data_final}",
-    }]
-
-    job.result_files = arquivos
-    return arquivos
 
 def executar_op001_nfd_job(
     job,
@@ -1172,6 +931,9 @@ async def op101_comprovantes_run(
     data_ini: str = Form(...),
     data_fin: str = Form(...),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {**await manual_workbook(arquivo_excel), 'data_ini': data_ini, 'data_fin': data_fin}, "OP101")
     try:
         client = exigir_client(request)
     except RuntimeError:
@@ -1204,39 +966,6 @@ async def op101_comprovantes_run(
         url=f"/jobs/{job.id}",
         status_code=303,
     )
-
-def executar_op101_comprovantes_job(
-    job,
-    client: SSWClient,
-    input_file: Path,
-    output_file: Path,
-    data_ini: str,
-    data_fin: str,
-) -> list[dict]:
-    add_log(job, "Sessão SSW carregada.")
-    add_log(job, "Iniciando validação de comprovantes OP101.")
-
-    op101 = OP101Comprovantes(client)
-
-    arquivo_saida = processar_planilha_comprovantes(
-        op101=op101,
-        input_file=input_file,
-        output_file=output_file,
-        data_ini=data_ini,
-        data_fin=data_fin,
-        job=job,
-    )
-
-    add_log(job, f"Planilha final gerada: {arquivo_saida.name}")
-
-    arquivos = [{
-        "name": arquivo_saida.name,
-        "url": f"/downloads/{arquivo_saida.name}",
-        "periodo": "OP101 - Validação de Comprovantes",
-    }]
-
-    job.result_files = arquivos
-    return arquivos
 
 def executar_incidentes_op930_job(
     job,
@@ -1410,6 +1139,9 @@ def incidentes_op930_run(
     data_final: str = Form(...),
     timeout: int = Form(300),
 ):
+    if _use_manual_agent():
+        return start_manual_ssw(request, MANUAL_SSW_ROUTES[request.url.path],
+                                {'data_inicial': data_inicial, 'data_final': data_final, 'timeout': timeout}, "OP930")
     redirect = validar_login(request)
     if redirect:
         return redirect

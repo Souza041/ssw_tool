@@ -18,6 +18,7 @@ from operations.op535.parser import (
 )
 from operations.op535.report import OP535Report
 from ssw.client import SSWClient
+from web.jobs import add_log, set_progress
 
 
 def executar_op535(
@@ -32,8 +33,6 @@ def executar_op535(
     )
 
     if job:
-        from web.jobs import add_log, set_progress
-
         add_log(
             job,
             "Abrindo OP535 e solicitando relatório.",
@@ -53,6 +52,11 @@ def executar_op535(
             f"{arquivo_origem.name}",
         )
 
+    return processar_relatorio_op535(arquivo_origem, output_dir, job)
+
+
+def processar_relatorio_op535(arquivo_origem: Path, output_dir: Path, job=None) -> Path:
+    if job:
         add_log(
             job,
             "Lendo fornecedores e separando "

@@ -13,10 +13,26 @@ GCE_PIPELINE_TASK = "ssw.documentos_gce"
 GCE_QUERY_TASK = "ssw.documentos_gce.collect_ssw"
 GCE_REPORTS = ("op455", "op930")
 GCE_MAX_REPORT_BYTES = 128 * 1024 * 1024
+MANUAL_SSW_ROUTES = {
+    "/debitos": "ssw.manual.debitos",
+    "/op103": "ssw.manual.op103",
+    "/op150": "ssw.manual.op150",
+    "/op455": "ssw.manual.op455",
+    "/op488": "ssw.manual.op488",
+    "/op535": "ssw.manual.op535",
+    "/op101-comprovantes": "ssw.manual.op101_comprovantes",
+    "/incidentes-op930": "ssw.manual.incidentes_op930",
+    "/documentos-lg/executar": "ssw.manual.documentos_lg",
+    "/api/metricas/refresh": "ssw.manual.metricas_op455",
+}
+MANUAL_SSW_TASKS = frozenset(MANUAL_SSW_ROUTES.values())
+MANUAL_ARTIFACT_KIND = "resultado"
+MANUAL_WORKBOOK_MAX_BYTES = 1024 * 1024
+MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
-})
-INDIVIDUAL_AGENT_VERSION = "0.2.1"
+}) | MANUAL_SSW_TASKS
+INDIVIDUAL_AGENT_VERSION = "0.2.4"
 TASK_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,99}$")
 TRUE_VALUES = {"1", "true", "yes", "sim", "on"}
 

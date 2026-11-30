@@ -136,13 +136,18 @@ class Extrator:
         total = 0
         LOG.info('Baixando arquivo bruto')
         try:
-            with self.session.get(self.base_url + '/bin/ssw0424', params=params, stream=True,
-                                  timeout=(30, self.timeout), allow_redirects=False) as r:
+            from contextlib import nullcontext
+            from ssw.browser_transport import BrowserSessionTransport
+
+            buffered = isinstance(self.session, BrowserSessionTransport)
+            response = self.session.get(self.base_url + '/bin/ssw0424', params=params, stream=True,
+                                        timeout=(30, self.timeout), allow_redirects=False)
+            with (nullcontext(response) if buffered else response) as r:
                 r.raise_for_status()
                 if r.status_code != 200:
                     raise ErroSSW('Download não retornou HTTP 200.')
                 with part.open('xb') as f:
-                    for chunk in r.iter_content(1024 * 1024):
+                    for chunk in ((r.content,) if buffered else r.iter_content(1024 * 1024)):
                         if chunk:
                             f.write(chunk)
                             sha.update(chunk)

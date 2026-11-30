@@ -1321,3 +1321,64 @@ class OP455Report:
             f"{arquivo.name} | "
             f"{len(cabecalho)} colunas"
         )
+
+
+def executar_op455_job(job, client: SSWClient, periodos: str, timeout: int,
+                      *, output_dir: Path = Path("downloads")) -> list[dict]:
+    from web.jobs import add_log, set_progress
+
+    add_log(job, "Sessão SSW carregada.")
+
+    op455 = OP455Report(client)
+
+    arquivos = []
+
+    linhas = [
+        linha.strip()
+        for linha in periodos.splitlines()
+        if linha.strip()
+    ]
+
+    total = len(linhas)
+    set_progress(job, 0, total)
+
+    add_log(job, f"{len(linhas)} período(s) informado(s).")
+
+    for idx, linha in enumerate(linhas, start=1):
+        partes = [
+            parte.strip()
+            for parte in linha.replace(",", ";").split(";")
+            if parte.strip()
+        ]
+
+        if len(partes) != 2:
+            raise ValueError(
+                f"Período inválido: {linha}. Use o formato: 010526;010626"
+            )
+
+        data_inicial, data_final = partes
+
+        add_log(
+            job,
+            f"Gerando relatório {idx}/{len(linhas)}: {data_inicial} até {data_final}",
+        )
+
+        arquivo = op455.gerar_e_baixar_por_datas(
+            output_dir=output_dir,
+            data_inicial=data_inicial,
+            data_final=data_final,
+            timeout_seconds=timeout,
+        )
+
+        add_log(job, f"Arquivo gerado: {arquivo.name}")
+
+        arquivos.append({
+            "name": arquivo.name,
+            "url": f"/downloads/{arquivo.name}",
+            "periodo": f"{data_inicial} até {data_final}",
+        })
+
+    job.result_file = None
+    job.result_files = arquivos
+
+    return arquivos
