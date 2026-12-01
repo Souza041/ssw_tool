@@ -4,6 +4,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+from pymysql.err import OperationalError
 
 from modules.lg_pod.repository import Repository
 from modules.lg_pod.service import execute
@@ -11,7 +12,6 @@ from modules.lg_pod import service
 from datetime import date
 
 
-class OperationalError(Exception): pass
 class InterfaceError(Exception): pass
 
 
@@ -27,6 +27,9 @@ class Server:
         self.verify_failed = threading.Event()
         self.release_error = False
         self.mutex = threading.Lock()
+        self.fail_queries = {}
+        self.run_active = True
+        self.on_close = None
 
     def connect(self):
         conn = Connection(self, len(self.connections)+1)
@@ -51,6 +54,8 @@ class Connection:
         self.closed = True
         if self.server.owner == self.identifier:
             self.server.owner = None
+        if self.server.on_close:
+            self.server.on_close(self)
 
 
 class Cursor:
@@ -91,6 +96,13 @@ class Cursor:
                 raise OperationalError(2013, 'release failed')
             s.owner = None
             self.result = {'ok':1}
+        elif s.fail_queries.get(' '.join(sql.split()[:5]), 0):
+            prefix = ' '.join(sql.split()[:5])
+            s.fail_queries[prefix] -= 1
+            c.closed = True
+            raise OperationalError(2013, 'simulated sensitive parameter')
+        elif "status='EXECUTANDO'" in sql:
+            self.result = {'ok': 1} if s.run_active else None
         elif sql == 'BROKEN':
             c.closed = True
             raise OperationalError(2013, 'Lost connection to MySQL server during query')
@@ -102,6 +114,78 @@ class Cursor:
 
 
 class DatabaseLifecycleTests(unittest.TestCase):
+    def test_history_read_reconnects_and_reacquires_before_replaying(self):
+        for name in ('unresolved', 'previous'):
+            with self.subTest(name=name):
+                server = Server()
+                server.fail_queries['SELECT i.* FROM lg_pod_itens i'] = 1
+                with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+                    self.assertTrue(repo.lock())
+                    with self.assertLogs('modules.lg_pod.db_worker', level='WARNING') as logs:
+                        args = ('user', 'ROBR_SC', 'run') if name == 'unresolved' else ('user', 'ROBR_SC', 'pod', 'run')
+                        self.assertEqual(getattr(repo, name)(*args), [{'value': 42}] if name == 'unresolved' else {'value': 42})
+                    self.assertIn(f'operacao={name}', logs.output[0])
+                    self.assertNotIn('sensitive parameter', '\n'.join(logs.output))
+                    self.assertEqual(server.owner, 2)
+                    repo.assert_lock()
+                    old, replacement = server.connections
+                    self.assertTrue(old.closed)
+                    self.assertEqual(old.thread, replacement.thread)
+                    self.assertIn('GET_LOCK', replacement.sql[0])
+                    self.assertIn('IS_USED_LOCK', replacement.sql[2])
+                    self.assertIn("status='EXECUTANDO'", replacement.sql[3])
+                    self.assertEqual(old.sql[-1], replacement.sql[4])
+                self.assertIsNone(server.owner)
+
+    def test_history_does_not_replay_if_account_lock_is_occupied(self):
+        server = Server()
+        server.fail_queries['SELECT i.* FROM lg_pod_itens i'] = 1
+        def other_owner(connection):
+            if connection.identifier == 1:
+                server.owner = 999
+        server.on_close = other_owner
+        with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+            self.assertTrue(repo.lock())
+            with self.assertRaisesRegex(RuntimeError, 'readquirir o bloqueio'):
+                repo.unresolved('user', 'ROBR_SC', 'run')
+        self.assertEqual(len(server.connections), 2)
+        self.assertEqual(len(server.connections[1].sql), 1)
+        self.assertEqual(server.owner, 999)
+
+    def test_history_does_not_replay_if_run_was_interrupted(self):
+        server = Server()
+        server.fail_queries['SELECT i.* FROM lg_pod_itens i'] = 1
+        server.run_active = False
+        with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+            self.assertTrue(repo.lock())
+            with self.assertRaisesRegex(RuntimeError, 'deixou de estar ativa'):
+                repo.unresolved('user', 'ROBR_SC', 'run')
+        self.assertEqual(len(server.connections), 2)
+        self.assertFalse(any('SELECT i.*' in sql for sql in server.connections[1].sql))
+
+    def test_persistent_2013_stops_after_one_replay(self):
+        server = Server()
+        server.fail_queries['SELECT i.* FROM lg_pod_itens i'] = 2
+        with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+            self.assertTrue(repo.lock())
+            with self.assertRaises(OperationalError) as first:
+                repo.unresolved('user', 'ROBR_SC', 'run')
+            with self.assertRaises(OperationalError) as later:
+                repo.assert_lock()
+            self.assertIs(first.exception, later.exception)
+        self.assertEqual(len(server.connections), 2)
+        self.assertEqual(sum(sql.startswith('SELECT i.*') for conn in server.connections for sql in conn.sql), 2)
+
+    def test_failed_write_with_2013_does_not_reconnect_or_repeat(self):
+        server = Server()
+        server.fail_queries['UPDATE lg_pod_execucoes SET status=%s,mensagem=%s,finalizado_em=%s WHERE'] = 1
+        with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+            self.assertTrue(repo.lock())
+            with self.assertRaises(OperationalError):
+                repo.run_status('run', 'EXECUTANDO')
+        self.assertEqual(len(server.connections), 1)
+        self.assertEqual(sum(sql.startswith('UPDATE') for sql in server.connections[0].sql), 1)
+
     def test_keepalive_survives_idle_period_without_sharing_connection(self):
         clock = [0.0]
         server = Server(idle=15.0, clock=lambda: clock[0])
@@ -233,7 +317,8 @@ class HistoricalQueryTests(unittest.TestCase):
             conn.execute('INSERT INTO lg_pod_itens VALUES (?,?,?,?,?,?)',
                          (identifier,pod,run,'user','ROBR_SC',stage))
         repo = Repository.__new__(Repository)
-        repo.query = lambda sql,params: [dict(r) for r in conn.execute(sql.replace('%s','?'),params).fetchall()]
+        repo.account = ('user', 'ROBR_SC')
+        repo.query = lambda sql,params,**kwargs: [dict(r) for r in conn.execute(sql.replace('%s','?'),params).fetchall()]
         result = repo.unresolved('user','ROBR_SC','current')
         self.assertEqual({row['id'] for row in result}, {1,5,7})
         conn.close()

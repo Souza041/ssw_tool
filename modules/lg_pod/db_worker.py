@@ -1,5 +1,5 @@
 """Uma única thread possui a conexão e executa consultas e keepalive em série.
-Nunca reconecta nem repete SQL: perder a conexão também perde GET_LOCK.
+Somente as leituras de histórico autorizadas podem reconectar e repetir após GET_LOCK.
 """
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 import logging
@@ -8,6 +8,7 @@ import re
 import queue
 import threading
 import time
+from pymysql.err import OperationalError
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class DatabaseWorker:
             self.close()
             raise
 
-    def _sql(self, conn, sql, params=(), one=False):
+    def _sql(self, conn, sql, params=(), one=False, *, operation=None):
         started = time.monotonic()
         idle = 0.0 if self.last_success is None else started-self.last_success
         try:
@@ -62,11 +63,21 @@ class DatabaseWorker:
             self.last_success = time.monotonic()
             return result
         except Exception as exc:
-            logger.error('LG POD MySQL: %s; codigo=%s; consulta=%.1fs; desde_ultimo_sucesso=%.1fs; '
-                         'operacao=%s; detalhe=%s', type(exc).__name__, error_code(exc),
-                         time.monotonic()-started, idle, ' '.join(sql.split()[:5]),
-                         safe_error_message(exc))
+            logger.error('LG POD MySQL: %s; codigo=%s; consulta=%.1fs; desde_ultimo_sucesso=%.1fs; operacao=%s',
+                         type(exc).__name__, error_code(exc), time.monotonic()-started, idle,
+                         operation or ' '.join(sql.split()[:5]))
             raise
+
+    def _acquire_lock(self, conn):
+        row = self._sql(conn, 'SELECT GET_LOCK(%s,0) AS ok', (self.lock_name,), True)
+        if not row or row['ok'] != 1:
+            return False
+        wait = self._sql(conn, 'SELECT @@SESSION.wait_timeout AS seconds', one=True)
+        seconds = float(wait['seconds'])
+        self.interval = min(self.interval, max(0.05, seconds / 3))
+        logger.info('LG POD: bloqueio adquirido; wait_timeout efetivo=%.0fs; keepalive a cada %.2fs.',
+                    seconds, self.interval)
+        return True
 
     def _verify(self, conn):
         row = self._sql(conn, 'SELECT IS_USED_LOCK(%s) = CONNECTION_ID() AS ok',
@@ -88,16 +99,9 @@ class DatabaseWorker:
                     continue
                 if job is None:
                     break
-                kind, sql, params, one, pending = job
+                kind, sql, params, one, operation, active_run, pending = job
                 if kind == 'lock':
-                    row = self._sql(conn, 'SELECT GET_LOCK(%s,0) AS ok', (self.lock_name,), True)
-                    locked = bool(row and row['ok'] == 1)
-                    if locked:
-                        wait = self._sql(conn, 'SELECT @@SESSION.wait_timeout AS seconds', one=True)
-                        seconds = float(wait['seconds'])
-                        self.interval = min(self.interval, max(0.05, seconds / 3))
-                        logger.info('LG POD: bloqueio adquirido; wait_timeout efetivo=%.0fs; keepalive a cada %.2fs.',
-                                    seconds, self.interval)
+                    locked = self._acquire_lock(conn)
                     result = locked
                 elif kind == 'assert':
                     if not locked:
@@ -105,7 +109,33 @@ class DatabaseWorker:
                     self._verify(conn)
                     result = None
                 else:
-                    result = self._sql(conn, sql, params, one)
+                    try:
+                        result = self._sql(conn, sql, params, one, operation=operation)
+                    except OperationalError as exc:
+                        if (not locked or not active_run or operation not in {'unresolved', 'previous'}
+                                or error_code(exc) != 2013 or self.stopping.is_set()):
+                            raise
+                        # PyMySQL pode já ter fechado o socket ao reportar o erro 2013.
+                        if getattr(conn, 'open', True):
+                            conn.close()
+                        conn, locked = None, False
+                        self.last_success = None
+                        conn = self.factory()
+                        if self.stopping.is_set():
+                            raise
+                        locked = self._acquire_lock(conn)
+                        if not locked:
+                            raise RuntimeError('Não foi possível readquirir o bloqueio MySQL da conta.') from None
+                        self._verify(conn)
+                        # Outra execução pode ter adquirido e liberado o bloqueio nesse intervalo.
+                        active = self._sql(conn, "SELECT 1 AS ok FROM lg_pod_execucoes WHERE id=%s AND status='EXECUTANDO'",
+                                           (active_run,), one=True, operation='verificar_execucao_ativa')
+                        if not active or active['ok'] != 1:
+                            raise RuntimeError('A execução LG POD deixou de estar ativa durante a reconexão.') from None
+                        if self.stopping.is_set():
+                            raise
+                        logger.warning('LG POD MySQL: bloqueio restabelecido; repetindo leitura %s uma vez.', operation)
+                        result = self._sql(conn, sql, params, one, operation=operation)
                 pending.set_result(result)
                 pending = None
         except BaseException as exc:
@@ -137,14 +167,14 @@ class DatabaseWorker:
                 if job is not None and not job[-1].done():
                     job[-1].set_exception(self.failure or RuntimeError('Conexão LG POD encerrada.'))
 
-    def request(self, kind, sql='', params=(), one=False):
+    def request(self, kind, sql='', params=(), one=False, *, operation=None, active_run=None):
         future = Future()
         with self.submission_lock:
             if self.failure is not None:
                 raise self.failure
             if self.stopping.is_set():
                 raise RuntimeError('Conexão LG POD encerrada.')
-            self.jobs.put((kind, sql, params, one, future))
+            self.jobs.put((kind, sql, params, one, operation, active_run, future))
         try:
             return future.result(timeout=self.timeout)
         except FutureTimeout:

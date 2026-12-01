@@ -33,8 +33,8 @@ class Repository:
     def __exit__(self, *args):
         self.worker.close()
 
-    def query(self, sql, params=(), *, one=False):
-        return self.worker.request('query', sql, params, one)
+    def query(self, sql, params=(), *, one=False, operation=None, active_run=None):
+        return self.worker.request('query', sql, params, one, operation=operation, active_run=active_run)
 
     def lock(self):
         self.locked = self.worker.request('lock')
@@ -68,7 +68,8 @@ class Repository:
             WHERE i.portal_user=%s AND i.transportador=%s AND i.pod_id=%s
               AND i.execucao_id<>%s AND e.simulacao=0
               AND i.etapa NOT IN ('IGNORADO','ERRO_CONSULTA','CONSULTANDO')
-            ORDER BY i.id DESC LIMIT 1''', (user, carrier, pod_id, run_id), one=True)
+            ORDER BY i.id DESC LIMIT 1''', (user, carrier, pod_id, run_id), one=True,
+            operation='previous', active_run=run_id if self.account == (user, carrier) else None)
 
     def item(self, run_id, settings, row, nf, stage, message='', invoice=None):
         if self.account and self.account != (settings.user, settings.carrier):
@@ -100,7 +101,8 @@ class Repository:
                 GROUP BY n.pod_id
             ) latest ON latest.latest_id=i.id
             WHERE i.etapa IN ('MAPEADO','MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO','CONFERIR')""",
-            (user, carrier, run_id))
+            (user, carrier, run_id), operation='unresolved',
+            active_run=run_id if self.account == (user, carrier) else None)
 
     def history(self, user=None, carrier=None):
         if user is not None:

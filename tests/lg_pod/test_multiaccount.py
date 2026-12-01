@@ -123,6 +123,7 @@ class ScopeTests(TestCase):
         r.query.assert_not_called()
     def test_history_and_duplicate_lookup_include_both_account_fields(self):
         r=Repository.__new__(Repository);r.query=mock.Mock(return_value=[])
+        r.account=(PR.user,PR.carrier)
         r.history(PR.user,PR.carrier)
         self.assertEqual(r.query.call_args.args[1],(PR.user,PR.carrier))
         r.previous(PR.user,PR.carrier,'same-pod','run')
