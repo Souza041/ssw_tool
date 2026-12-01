@@ -1,61 +1,285 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="topbar"><h1>Nexus Agent Manager</h1><p>Confira a identidade e o código exibido no computador antes de autorizar. <a href="/admin/agent-manager">Atualizar</a></p></div>
-<h2>Solicitações de autorização</h2>
-<table><thead><tr><th>Referência</th><th>Usuário</th><th>Computador</th><th>Estado</th><th>Decisão</th></tr></thead><tbody>
-{% for r in requests %}<tr><td>{{ r.id }}</td><td>{{ r.identity_key }}</td><td>{{ r.machine_name }}</td><td>{{ 'EXPIRED' if r.expires_at < now and r.state in ['PENDING','APPROVED'] else r.state }}</td><td>{{ r.decided_by or '' }} {% if r.state == 'PENDING' and r.expires_at >= now %}<form method="post" action="/admin/agent-manager/decision"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="ref" value="{{ r.id }}"><button name="action" value="approve">Aprovar</button> <button name="action" value="reject">Recusar</button></form>{% endif %}</td></tr>{% endfor %}
-</tbody></table>
-<h2>Computadores pareados</h2>
-<table>
-  <thead><tr><th>Computador</th><th>Usuário</th><th>Versão</th><th>Sincronização</th><th>Capacidades anunciadas</th><th>Permissões efetivas</th><th>Ações</th></tr></thead>
-  <tbody>
-  {% for a in agents %}
-    <tr>
-      <td>{{ a.machine_name }}<br><small>{{ a.agent_id }}</small></td>
-      <td>{{ a.identity_key or '—' }}</td>
-      <td>{{ a.agent_version or 'Não informada' }}</td>
-      <td>{{ a.sync }}<br><small title="Último contato UTC">{{ a.last_seen_at or '—' }}</small></td>
-      <td>{% for task in a.capabilities %}<div><code>{{ task }}</code></div>{% else %}—{% endfor %}</td>
-      <td>{% for task in a.permissions %}<div><code>{{ task }}</code></div>{% else %}—{% endfor %}</td>
-      <td>
-        {% if a.identity_key and not a.revoked_at %}
-          {% for action, label, tasks in [('grant', 'Conceder', a.grantable), ('remove', 'Remover', a.removable)] %}
-            {% if tasks %}
-              <form method="post" action="/admin/agent-manager/permissions">
-                <input type="hidden" name="csrf" value="{{ csrf }}">
-                <input type="hidden" name="agent_id" value="{{ a.agent_id }}">
-                <input type="hidden" name="identity" value="{{ a.identity_key }}">
-                <input type="hidden" name="action" value="{{ action }}">
-                <label>{{ label }} permissão
-                  <select name="task" required>
-                    <option value="">Selecione a tarefa</option>
-                    {% for task in tasks %}<option value="{{ task }}">{{ task }}</option>{% endfor %}
-                  </select>
-                </label>
-                <button type="submit">{{ label }}</button>
-              </form>
+<link rel="stylesheet" href="/static/agent-manager.css">
+{% set labels = {
+  'system.ping': 'Teste de conexão',
+  'ssw.session.close': 'Encerrar sessão SSW',
+  'ssw.documentos_gce': 'Documentos GCE · pipeline corporativo',
+  'ssw.documentos_gce.collect_ssw': 'Documentos GCE · coleta individual',
+  'ssw.metricas_op455': 'Métricas OP455 · corporativo',
+  'ssw.op001.nfd': 'OP001 · Coletas NFD',
+  'ssw.op001.transporte': 'OP001 · Transporte',
+  'ssw.manual.debitos': 'Débitos · OP475 e OP506',
+  'ssw.manual.op103': 'OP103 · Devolução',
+  'ssw.manual.op150': 'OP150 · Relatório',
+  'ssw.manual.op455': 'OP455 · CTRCs',
+  'ssw.manual.op488': 'OP488 · Despesas',
+  'ssw.manual.op535': 'OP535 · Tributário',
+  'ssw.manual.op101_comprovantes': 'OP101 · Comprovantes',
+  'ssw.manual.incidentes_op930': 'OP930 · Incidentes',
+  'ssw.manual.documentos_lg': 'Documentos LG',
+  'ssw.manual.metricas_op455': 'Métricas OP455 · atualização manual'
+} %}
+{% set request_states = {
+  'PENDING': 'Pendente', 'APPROVED': 'Aprovada', 'REJECTED': 'Recusada',
+  'ISSUED': 'Pareada', 'EXPIRED': 'Expirada'
+} %}
+{% set state_classes = {
+  'Sincronizado': 'good', 'Sincronização pendente': 'pending', 'Agente legado': 'pending',
+  'Offline': 'neutral', 'Revogado': 'danger'
+} %}
+{% set active = agents | rejectattr('revoked_at') | list %}
+{% set revoked = agents | selectattr('revoked_at') | list %}
+{% set online = active | selectattr('online') | list %}
+{% set synchronized = online | selectattr('sync', 'equalto', 'Sincronizado') | list %}
+
+{% macro timestamp(value) -%}
+  {% if value %}<time datetime="{{ value }}" data-brasilia>{{ value }}</time>{% else %}—{% endif %}
+{%- endmacro %}
+{% macro task_name(task) -%}
+  <span>{{ labels.get(task, 'Tarefa') }}</span><code>{{ task }}</code>
+{%- endmacro %}
+{% macro task_list(title, tasks) -%}
+  <details class="am-disclosure">
+    <summary>{{ title }} <span class="am-count">{{ tasks|length }}</span></summary>
+    <ul class="am-task-list">
+      {% for task in tasks %}<li>{{ task_name(task) }}</li>
+      {% else %}<li class="am-muted">Nenhuma tarefa.</li>{% endfor %}
+    </ul>
+  </details>
+{%- endmacro %}
+{% macro agent_card(a) -%}
+  <article class="am-agent" data-agent="{{ a.agent_id }}">
+    <header class="am-agent-head">
+      <div>
+        <h3>{{ a.machine_name }}</h3>
+        <p class="am-muted">{{ a.identity_key or 'Identidade indisponível' }}</p>
+        <code>{{ a.agent_id }}</code>
+      </div>
+      <span class="am-badge am-{{ state_classes.get(a.sync, 'neutral') }}">{{ a.sync }}</span>
+    </header>
+    <dl class="am-meta">
+      <div><dt>Versão</dt><dd>{{ a.agent_version or 'Não informada' }}</dd></div>
+      <div><dt>Último contato</dt><dd>{{ timestamp(a.last_seen_at) }}</dd></div>
+      {% if a.revoked_at %}<div><dt>Revogado em</dt><dd>{{ timestamp(a.revoked_at) }}</dd></div>{% endif %}
+    </dl>
+    <div class="am-agent-details">
+      {{ task_list('Capacidades anunciadas', a.capabilities) }}
+      {{ task_list('Permissões efetivas', a.permissions) }}
+      {% if a.identity_key and not a.revoked_at %}
+        <details class="am-disclosure">
+          <summary>Gerenciar permissões</summary>
+          <div class="am-permission-grid">
+            {% for action, label, tasks in [('grant', 'Conceder', a.grantable), ('remove', 'Remover', a.removable)] %}
+              {% if tasks %}
+                <form method="post" action="/admin/agent-manager/permissions" data-permission-form>
+                  <input type="hidden" name="csrf" value="{{ csrf }}">
+                  <input type="hidden" name="agent_id" value="{{ a.agent_id }}">
+                  <input type="hidden" name="identity" value="{{ a.identity_key }}">
+                  <input type="hidden" name="action" value="{{ action }}">
+                  <label data-task-fallback>{{ label }} permissões
+                    <select name="task" required>
+                      <option value="">Selecione uma tarefa</option>
+                      {% for task in tasks %}<option value="{{ task }}">{{ labels.get(task, task) }}</option>{% endfor %}
+                    </select>
+                  </label>
+                  <fieldset class="am-picker" data-task-picker hidden>
+                    <legend>{{ label }} permissões</legend>
+                    <div class="am-picker-options">
+                      {% for task in tasks %}
+                        <label><input type="checkbox" value="{{ task }}"><span>{{ task_name(task) }}</span></label>
+                      {% endfor %}
+                    </div>
+                  </fieldset>
+                  <button type="submit" class="am-button{% if action == 'grant' %} am-primary{% endif %}">{{ label }}</button>
+                  <p class="am-feedback" role="status" hidden></p>
+                </form>
+              {% endif %}
+            {% endfor %}
+            {% if not a.grantable and not a.removable %}
+              <p class="am-muted">Nenhuma alteração disponível.</p>
             {% endif %}
-          {% endfor %}
+          </div>
+        </details>
+        <details class="am-disclosure am-revoke">
+          <summary>Revogar pareamento</summary>
           <form method="post" action="/admin/agent-manager/decision">
             <input type="hidden" name="csrf" value="{{ csrf }}">
             <input type="hidden" name="ref" value="{{ a.agent_id }}">
-            <button name="action" value="revoke">Revogar pareamento</button>
+            <p>Este computador perderá o acesso como agente pareado.</p>
+            <button class="am-button am-destructive" name="action" value="revoke">Confirmar revogação</button>
           </form>
-        {% endif %}
-      </td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
-<h2>Alterações de permissões</h2>
-<table>
-  <thead><tr><th>Data UTC</th><th>Administrador</th><th>Usuário e agente</th><th>Tarefa</th><th>Alteração</th></tr></thead>
-  <tbody>
-  {% for e in permission_audit %}
-    <tr><td>{{ e.occurred_at }}</td><td>{{ e.actor }}</td><td>{{ e.identity_key }}<br><small>{{ e.agent_id }}</small></td><td><code>{{ e.task }}</code></td><td>{{ 'Concedida' if e.action == 'grant' else 'Removida' }}</td></tr>
-  {% else %}
-    <tr><td colspan="5">Nenhuma alteração registrada.</td></tr>
-  {% endfor %}
-  </tbody>
-</table>
+        </details>
+      {% endif %}
+    </div>
+  </article>
+{%- endmacro %}
+
+<div class="am-page">
+  <header class="am-title">
+    <h1>Nexus Agent Manager</h1>
+    <a class="am-button" href="/admin/agent-manager">Atualizar</a>
+  </header>
+
+  <dl class="am-stats" aria-label="Resumo dos agentes">
+    <div><dt>Pareados</dt><dd>{{ active|length }}</dd></div>
+    <div><dt>Online</dt><dd>{{ online|length }}</dd></div>
+    <div><dt>Sincronizados</dt><dd>{{ synchronized|length }}</dd></div>
+    <div><dt>Revogados</dt><dd>{{ revoked|length }}</dd></div>
+  </dl>
+
+  <section aria-labelledby="am-agents">
+    <h2 id="am-agents">Computadores pareados</h2>
+    {% if active %}
+      <div class="am-agent-grid">
+        {% for a in synchronized %}{{ agent_card(a) }}{% endfor %}
+        {% for a in online if a.sync != 'Sincronizado' %}{{ agent_card(a) }}{% endfor %}
+        {% for a in active if not a.online %}{{ agent_card(a) }}{% endfor %}
+      </div>
+    {% else %}<p class="am-empty">Nenhum computador com pareamento ativo.</p>{% endif %}
+    {% if revoked %}
+      <details class="am-panel am-revoked-group">
+        <summary>Computadores revogados <span class="am-count">{{ revoked|length }}</span></summary>
+        <div class="am-agent-grid">{% for a in revoked %}{{ agent_card(a) }}{% endfor %}</div>
+      </details>
+    {% endif %}
+  </section>
+
+  <section aria-labelledby="am-requests">
+    <h2 id="am-requests">Solicitações de autorização</h2>
+    <p class="am-muted">Confira a identidade e o código exibido no computador antes de autorizar.</p>
+    {% if requests %}
+      <div class="am-panel am-table-wrap" role="region" aria-labelledby="am-requests" tabindex="0">
+        <table class="am-table">
+          <thead><tr><th scope="col">Computador e usuário</th><th scope="col">Referência</th><th scope="col">Estado</th><th scope="col">Decisão</th></tr></thead>
+          <tbody>
+          {% for r in requests %}
+            {% set state = 'EXPIRED' if r.expires_at < now and r.state in ['PENDING', 'APPROVED'] else r.state %}
+            <tr>
+              <td><strong>{{ r.machine_name }}</strong><small>{{ r.identity_key }}</small></td>
+              <td><code>{{ r.id }}</code></td>
+              <td><span class="am-badge am-{{ {'PENDING': 'pending', 'APPROVED': 'good', 'ISSUED': 'good', 'REJECTED': 'danger'}.get(state, 'neutral') }}">{{ request_states.get(state, state) }}</span></td>
+              <td>
+                {% if r.decided_by %}<span>{{ r.decided_by }}</span>{% endif %}
+                {% if state == 'PENDING' %}
+                  <form class="am-inline-actions" method="post" action="/admin/agent-manager/decision">
+                    <input type="hidden" name="csrf" value="{{ csrf }}">
+                    <input type="hidden" name="ref" value="{{ r.id }}">
+                    <button class="am-button am-primary" name="action" value="approve">Aprovar</button>
+                    <button class="am-button" name="action" value="reject">Recusar</button>
+                  </form>
+                {% elif not r.decided_by %}—{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}<p class="am-empty">Nenhuma solicitação registrada.</p>{% endif %}
+  </section>
+
+  <section aria-labelledby="am-audit">
+    <h2 id="am-audit">Alterações de permissões</h2>
+    {% if permission_audit %}
+      <div class="am-panel am-table-wrap am-audit" role="region" aria-labelledby="am-audit" tabindex="0">
+        <table class="am-table">
+          <thead><tr><th scope="col">Data · Brasília</th><th scope="col">Administrador</th><th scope="col">Usuário e agente</th><th scope="col">Tarefa</th><th scope="col">Alteração</th></tr></thead>
+          <tbody>
+          {% for e in permission_audit %}
+            <tr>
+              <td>{{ timestamp(e.occurred_at) }}</td><td>{{ e.actor }}</td>
+              <td>{{ e.identity_key }}<small>{{ e.agent_id }}</small></td>
+              <td class="am-audit-task">{{ task_name(e.task) }}</td>
+              <td><span class="am-badge am-{{ 'good' if e.action == 'grant' else 'neutral' }}">{{ 'Concedida' if e.action == 'grant' else 'Removida' }}</span></td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}<p class="am-empty">Nenhuma alteração registrada.</p>{% endif %}
+  </section>
+</div>
+
+<script>
+(() => {
+  const page = document.querySelector(".am-page");
+  const breadcrumb = document.getElementById("nexus-current-page");
+  if (breadcrumb) breadcrumb.textContent = "Agent Manager";
+  const navLink = document.querySelector('.nexus-nav a[href="/admin/agent-manager"]');
+  if (navLink) {
+    navLink.classList.add("is-active");
+    navLink.setAttribute("aria-current", "page");
+  }
+  if (!document.querySelector('meta[name="viewport"]')) {
+    const viewport = document.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    document.head.append(viewport);
+  }
+
+  const formatter = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: "America/Sao_Paulo", dateStyle: "short", timeStyle: "short"
+  });
+  for (const time of page.querySelectorAll("time[data-brasilia]")) {
+    const date = new Date(time.dateTime);
+    if (!Number.isNaN(date.getTime())) {
+      time.textContent = formatter.format(date);
+      time.title = "Horário de Brasília";
+    }
+  }
+
+  let submitting = false;
+  for (const form of page.querySelectorAll("[data-permission-form]")) {
+    const picker = form.querySelector("[data-task-picker]");
+    const fallback = form.querySelector("[data-task-fallback]");
+    const submit = form.querySelector("button[type=submit]");
+    const feedback = form.querySelector("[role=status]");
+    const options = Array.from(picker.querySelectorAll('input[type="checkbox"]'));
+    fallback.querySelector("select").disabled = true;
+    fallback.hidden = true;
+    picker.hidden = false;
+
+    const renderSelection = () => {
+      const count = options.filter(option => option.checked).length;
+      submit.disabled = picker.disabled || count === 0;
+      submit.textContent = count ? submit.dataset.label + " (" + count + ")" : submit.dataset.label;
+    };
+    submit.dataset.label = submit.textContent;
+    picker.addEventListener("change", renderSelection);
+    renderSelection();
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const tasks = options.filter(option => option.checked).map(option => option.value);
+      if (submitting || !tasks.length || picker.disabled) return;
+      submitting = true;
+      picker.disabled = true;
+      renderSelection();
+      feedback.hidden = false;
+      const fields = new URLSearchParams(new FormData(form));
+      const endpoint = form.getAttribute("action");
+      let completed = 0;
+      try {
+        for (const task of tasks) {
+          feedback.textContent = "Enviando " + (completed + 1) + " de " + tasks.length + "…";
+          fields.set("task", task);
+          const response = await fetch(endpoint, { method: "POST", body: fields, credentials: "same-origin" });
+          const destination = new URL(response.url);
+          if (!response.ok || !response.redirected || destination.origin !== location.origin ||
+              destination.pathname !== "/admin/agent-manager") {
+            throw new Error("Permissão não confirmada");
+          }
+          completed += 1;
+        }
+        location.reload();
+      } catch {
+        feedback.textContent = completed + " de " + tasks.length +
+          " alterações confirmadas. Atualize a página para conferir o estado antes de tentar novamente.";
+      } finally {
+        submitting = false;
+      }
+    });
+  }
+})();
+</script>
 {% endblock %}
