@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -141,6 +142,48 @@ def test_proxy_refusal_refreshes_tray_guidance():
     agent.run(refresh)
     assert updated == [windows_app.PROXY_STATUS]
 
+
+def test_tray_defers_proxy_dialog_to_tk_and_allows_reopening(monkeypatch):
+    import tkinter as tk
+
+    callbacks = {}
+    scheduled = []
+    root = Mock()
+    root.after.side_effect = lambda _delay, callback: scheduled.append(callback)
+    icon = Mock()
+    icon.run_detached.side_effect = lambda setup: setup(icon)
+    runtime = SimpleNamespace(
+        status="Conectado", stop_event=Event(), remote_auth=SimpleNamespace(proxy_needs_configuration=True),
+        run=Mock(),
+    )
+    dialog = Mock(side_effect=[False, True])
+    monkeypatch.setattr(windows_app, "_proxy_configuration_dialog", dialog)
+    monkeypatch.setitem(sys.modules, "pystray", SimpleNamespace(
+        Icon=lambda *_args, **_kwargs: icon,
+        Menu=lambda *items: items,
+        MenuItem=lambda label, callback, **_kwargs: callbacks.update({label: callback}),
+    ))
+
+    def run_ui():
+        configure = callbacks["Configurar proxy"]
+        configure(icon, None)
+        configure(icon, None)
+        dialog.assert_not_called()
+        scheduled.pop(0)()
+        dialog.assert_called_once_with(updated=True, parent=root)
+        assert runtime.remote_auth.proxy_needs_configuration
+        configure(icon, None)
+        scheduled.pop(0)()
+        assert dialog.call_count == 2
+        assert not runtime.remote_auth.proxy_needs_configuration
+        callbacks["Sair"](icon, None)
+        scheduled.pop(0)()
+
+    monkeypatch.setattr(tk, "Tk", lambda: root)
+    root.mainloop.side_effect = run_ui
+    assert windows_app._run_tray(runtime) is False
+    root.quit.assert_called_once()
+    root.destroy.assert_called_once()
 
 @pytest.mark.parametrize('value,expected', [('proxy:3128','http://proxy:3128'), ('http=a:80;https=b:3128','http://b:3128')])
 def test_proxy_selection(value, expected):

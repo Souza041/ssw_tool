@@ -236,7 +236,7 @@ def _managed_ssw_proxy() -> dict[str, str]:
     raise SSWBrowserAuthenticationError("Credenciais do proxy indisponíveis. Use Configurar proxy.") from None
 
 
-def _proxy_configuration_dialog(*, updated: bool = False) -> bool:
+def _proxy_configuration_dialog(*, updated: bool = False, parent=None) -> bool:
     import tkinter as tk
     from tkinter import messagebox, simpledialog
 
@@ -262,8 +262,10 @@ def _proxy_configuration_dialog(*, updated: bool = False) -> bool:
         def apply(self):
             self.result = True
 
-    root = tk.Tk()
-    root.withdraw()
+    root = parent
+    if root is None:
+        root = tk.Tk()
+        root.withdraw()
     try:
         dialog = ProxyDialog(root, "Configurar proxy")
         if not dialog.result:
@@ -278,7 +280,8 @@ def _proxy_configuration_dialog(*, updated: bool = False) -> bool:
                                 parent=root)
         return True
     finally:
-        root.destroy()
+        if parent is None:
+            root.destroy()
 
 
 def _prepare_individual_proxy(*, interactive: bool) -> bool:
@@ -339,6 +342,7 @@ class AgentRuntime:
 
 def _run_tray(runtime: AgentRuntime) -> bool:
     import pystray
+    import tkinter as tk
     from PIL import Image, ImageDraw
 
     image = Image.new("RGB", (64, 64), "#07111f")
@@ -351,9 +355,8 @@ def _run_tray(runtime: AgentRuntime) -> bool:
 
     repair = False
 
-    def stop(icon, _item):
+    def stop(_icon, _item):
         runtime.stop_event.set()
-        icon.stop()
 
     def repair_pairing(icon, _item):
         nonlocal repair
@@ -364,9 +367,10 @@ def _run_tray(runtime: AgentRuntime) -> bool:
     def diagnostic(icon, _item):
         os.startfile(str(default_config_path().with_name("agent.log")))
 
+    proxy_requested = threading.Event()
+
     def configure_proxy(_icon, _item):
-        if _proxy_configuration_dialog(updated=True):
-            runtime.remote_auth.proxy_needs_configuration = False
+        proxy_requested.set()
 
     icon = pystray.Icon(
         "NexusLocalAgent", image, "Nexus Local Agent",
@@ -383,10 +387,30 @@ def _run_tray(runtime: AgentRuntime) -> bool:
         icon.visible = True
         worker.start()
 
+    root = tk.Tk()
+    root.withdraw()
+
+    def process_proxy_request():
+        if runtime.stop_event.is_set():
+            root.quit()
+            return
+        if proxy_requested.is_set():
+            # Keep the modal loop on Tk's thread.
+            try:
+                if _proxy_configuration_dialog(updated=True, parent=root):
+                    runtime.remote_auth.proxy_needs_configuration = False
+            finally:
+                proxy_requested.clear()
+        root.after(100, process_proxy_request)
+
     try:
-        icon.run(setup=start)
+        icon.run_detached(setup=start)
+        root.after(0, process_proxy_request)
+        root.mainloop()
     finally:
         runtime.stop_event.set()
+        icon.stop()
+        root.destroy()
         if worker.ident is not None:
             worker.join()
     return repair
