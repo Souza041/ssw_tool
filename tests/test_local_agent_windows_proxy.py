@@ -25,8 +25,8 @@ def proxy_vault(monkeypatch, tmp_path):
     return vault
 
 
-@pytest.mark.parametrize("previous_version", ["0.2.4", "0.2.5"])
-def test_upgrade_preserves_proxy_and_pairing(proxy_vault, monkeypatch, tmp_path, previous_version):
+@pytest.mark.parametrize("previous_version", ["0.2.4", "0.2.5", "0.2.6"])
+def test_027_upgrade_preserves_proxy_and_pairing(proxy_vault, monkeypatch, tmp_path, previous_version):
     server = "http://approved.invalid:3128"
     runtime = tmp_path / "runtime.env"
     preserved = b"\xef\xbb\xbf# existing settings\r\nPROXY_SERVER=http://approved.invalid:3128\r\nSSW_AUTH_MODE=browser\r\n"
@@ -54,7 +54,7 @@ def test_upgrade_preserves_proxy_and_pairing(proxy_vault, monkeypatch, tmp_path,
         agent = windows_app.AgentRuntime()
         assert agent.client.settings.agent_id == "paired-agent"
         assert agent.client.settings.token == "t" * 48
-        assert agent.client.agent_version == "0.2.4"
+        assert agent.client.agent_version == "0.2.7"
         assert agent.client.session.proxies["https"] == "http://pac.invalid:3128"
         assert "Proxy-Authorization" not in agent.client.headers
 
