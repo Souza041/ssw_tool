@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Callable
 
 from modules.whirlpool.config import WhirlpoolPortalSettings, WhirlpoolSettings
-from modules.whirlpool.excel import carregar_transportes_portal
 from modules.whirlpool.portal import (
     PortalTransportLocks,
     ResultadoTransportePortal,
@@ -12,6 +11,7 @@ from modules.whirlpool.portal import (
     WhirlpoolPortal,
 )
 from modules.whirlpool.repository import WhirlpoolRepository
+from modules.whirlpool.service import planejar_envio
 
 
 class HomologacaoPortalInvalida(RuntimeError):
@@ -60,7 +60,11 @@ class WhirlpoolPortalDryRunService:
         if private_files not in input_path.parents or not input_path.is_file():
             raise HomologacaoPortalInvalida("Planilha privada não encontrada.")
 
-        pairs = carregar_transportes_portal(input_path)
+        operations = record["resumo"]["operacoes"]
+        if any("campos_comerciais" not in item for item in operations):
+            raise HomologacaoPortalInvalida("Reenvie a planilha para consultar o portal nesta versão.")
+        drafts, _ = planejar_envio(operations, self.repository.chaves_bloqueadas())
+        pairs = dict.fromkeys((draft["planta"], draft["transporte"]) for draft in drafts)
         if len(pairs) > self.portal_settings.max_transports:
             raise HomologacaoPortalInvalida(
                 "A planilha excede o limite de transportes do portal."
@@ -86,7 +90,7 @@ class WhirlpoolPortalDryRunService:
             ) as temporary:
                 results = self.portal.baixar_documentos(
                     items, Path(temporary), logger, progress_callback,
-                )
+                ) if items else []
                 final_dir.mkdir(parents=True, exist_ok=False)
                 try:
                     final_dir.chmod(0o700)

@@ -1,6 +1,10 @@
 import hashlib
+import math
 import re
 from collections import defaultdict
+from datetime import date, datetime
+from email.errors import HeaderParseError
+from email.headerregistry import Address
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -18,6 +22,10 @@ COLUNAS_EMAIL = ("SIGLA", "E-MAIL")
 COLUNA_EMAIL_ENVIADO = "EMAIL ENVIADO"
 COLUNA_ESTADO = "STATUS WHIRLPOOL"
 COLUNA_IDEMPOTENCIA = "CHAVE IDEMPOTENCIA"
+CAMPOS_COMERCIAIS = {
+    "coletas": "COLETAS", "transporte": "Transportes", "oi": "OI",
+    "nf": "NF", "chave": "Chave", "prazo": "data de coleta", "planta": "plantas",
+}
 
 
 class PlanilhaWhirlpoolInvalida(ValueError):
@@ -25,11 +33,33 @@ class PlanilhaWhirlpoolInvalida(ValueError):
 
 
 def _normalizar(value) -> str:
-    return " ".join(str(value or "").strip().split())
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ""
+    text = str(value).strip()
+    return text[:-2] if re.fullmatch(r"[+-]?\d+\.0", text) else text
+
+
+def _texto_celula(cell) -> str:
+    value = cell.value
+    pattern = cell.number_format.split(";", 1)[0].lower()
+    if isinstance(value, date):
+        date_pattern = re.match(r"^(?:d{1,2}|m{1,2}|y{2,4})([-/.])(?:d{1,2}|m{1,2}|y{2,4})\1(?:d{1,2}|m{1,2}|y{2,4})", pattern)
+        if not date_pattern:
+            return value.strftime("%d/%m/%Y")
+        fmt = re.sub(r"d+|m+|y+", lambda match: {
+            "d": "%d", "m": "%m", "y": "%Y" if len(match[0]) == 4 else "%y",
+        }[match[0][0]], date_pattern[0])
+        if isinstance(value, datetime) and "h" in pattern[date_pattern.end():]:
+            fmt += " %H:%M" + (":%S" if "s" in pattern[date_pattern.end():] else "")
+        return value.strftime(fmt)
+    text = _normalizar(value)
+    if type(value) in (int, float) and text.isdecimal() and re.fullmatch(r"0+", pattern):
+        return text.zfill(len(pattern))
+    return text
 
 
 def _header_key(value) -> str:
-    return _normalizar(value).casefold()
+    return " ".join(_normalizar(value).split()).casefold()
 
 
 def _headers(sheet) -> dict[str, int]:
@@ -52,14 +82,18 @@ def _require_columns(headers: dict[str, int], required: tuple[str, ...], sheet: 
         )
 
 
-def _split_recipients(value) -> tuple[str, ...]:
+def separar_destinatarios(value) -> tuple[str, ...]:
     candidates = [item.strip() for item in re.split(r"[;,]", _normalizar(value))]
     valid = []
     for candidate in candidates:
         if not candidate:
             continue
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", candidate):
-            continue
+        try:
+            address = Address(addr_spec=candidate)
+            if not address.username or "." not in address.domain:
+                raise ValueError
+        except (ValueError, IndexError, HeaderParseError):
+            raise ValueError("Há destinatário inválido.") from None
         valid.append(candidate.casefold())
     return tuple(dict.fromkeys(valid))
 
@@ -73,7 +107,8 @@ def _operation_key(row: dict, recipients: tuple[str, ...]) -> str:
         row.get("Transportes"), row.get("OI"), row.get("NF"),
         row.get("Chave"), row.get("COLETAS"), *sorted(recipients),
     )
-    canonical = "\x1f".join(_normalizar(value).casefold() for value in fields)
+    # Preserve o cálculo usado pelos registros de deduplicação já gravados.
+    canonical = "\x1f".join(" ".join(str(value or "").strip().split()).casefold() for value in fields)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -98,13 +133,19 @@ def simular_planilha(input_path: Path, result_path: Path) -> dict:
         _require_columns(email_headers, COLUNAS_EMAIL, ABA_EMAIL)
 
         email_map: dict[str, tuple[str, ...]] = {}
+        email_errors = {}
         for row_number in range(2, email.max_row + 1):
             acronym = _header_key(email.cell(row_number, email_headers["sigla"]).value)
-            recipients = _split_recipients(
-                email.cell(row_number, email_headers["e-mail"]).value
-            )
-            if acronym and recipients:
-                email_map[acronym] = recipients
+            if not acronym:
+                continue
+            try:
+                recipients = separar_destinatarios(email.cell(row_number, email_headers["e-mail"]).value)
+            except ValueError:
+                email_errors[acronym] = "Destinatário inválido na aba email."
+                continue
+            if acronym in email_map and set(email_map[acronym]) != set(recipients):
+                email_errors[acronym] = "SIGLA duplicada com destinatários conflitantes."
+            email_map.setdefault(acronym, recipients)
 
         for name in (COLUNA_ESTADO, COLUNA_IDEMPOTENCIA):
             key = _header_key(name)
@@ -126,14 +167,28 @@ def simular_planilha(input_path: Path, result_path: Path) -> dict:
             if not any(_normalizar(value) for value in row.values()):
                 continue
 
-            transport = _normalizar(row["Transportes"]) or "(sem transporte)"
-            recipients = email_map.get(_header_key(row["SIGLA"]), ())
+            cells = {key: base.cell(row_number, base_headers[_header_key(name)])
+                     for key, name in CAMPOS_COMERCIAIS.items()}
+            commercial = {key: _texto_celula(cell) for key, cell in cells.items()}
+            transport = commercial["transporte"] or "(sem transporte)"
+            acronym = _header_key(row["SIGLA"])
+            recipients = email_map.get(acronym, ()) if acronym not in email_errors else ()
             already_sent = bool(
                 sent_column and _sent(base.cell(row_number, sent_column).value)
             )
             if already_sent:
                 state = EstadoEnvio.ENVIADO
                 message = "Transporte já marcado como enviado na planilha de origem."
+            elif not commercial["planta"] or not commercial["transporte"]:
+                state = EstadoEnvio.ERRO
+                message = "Planta e transporte são obrigatórios."
+            elif any(type(cell.value) in (int, float) and abs(cell.value) >= 10**15
+                     for key, cell in cells.items() if key != "prazo"):
+                state = EstadoEnvio.ERRO
+                message = "Identificador numérico sem precisão garantida. Informe-o como texto."
+            elif acronym in email_errors:
+                state = EstadoEnvio.ERRO
+                message = email_errors[acronym]
             elif not recipients:
                 state = EstadoEnvio.ERRO
                 message = "Destinatário não encontrado para a SIGLA informada."
@@ -157,7 +212,10 @@ def simular_planilha(input_path: Path, result_path: Path) -> dict:
             operations.append({
                 "linha": row_number,
                 "transporte": transport,
-                "planta": _normalizar(row["plantas"]),
+                "planta": commercial["planta"],
+                "campos_comerciais": commercial,
+                "par_anterior": [" ".join(str(row[name] or "").strip().split()).casefold()
+                                 for name in ("plantas", "Transportes")],
                 "destinatarios": list(recipients),
                 "estado": state.value,
                 "mensagem": message,
@@ -230,9 +288,7 @@ def carregar_transportes_portal(input_path: Path) -> list[tuple[str, str]]:
             if not transporte and not planta:
                 continue
             if not transporte or not planta:
-                raise PlanilhaWhirlpoolInvalida(
-                    f"Linha {row_number}: transporte e planta são obrigatórios."
-                )
+                continue
             key = (planta.casefold(), transporte.casefold())
             if key not in seen:
                 seen.add(key)

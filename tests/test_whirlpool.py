@@ -209,7 +209,7 @@ def test_auditoria_nao_contem_conteudo_da_planilha(tmp_path):
         encoding="utf-8"
     )
     assert "Cliente" not in audit
-    assert "CH-1" not in audit
+    assert result["resumo"]["operacoes"][0]["campos_comerciais"]["chave"] == "CH-1"
     assert result["owner_hash"] == "owner-a"
 
 

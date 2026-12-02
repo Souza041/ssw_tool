@@ -110,15 +110,16 @@
     </form>
     {% endif %}
 
-    {% if execucao.previa and not execucao.envio %}
+    {% if execucao.previa and not execucao.envio and execucao.previa.modelo == "COMERCIAL_V1" %}
     <section aria-label="Prévia dos e-mails">
         <h3>Prévia dos e-mails</h3>
         {% for mensagem in execucao.previa.mensagens %}
         {% set message_index = loop.index0 %}
         <details>
             <summary>{{ mensagem.planta }} / {{ mensagem.transporte }} · {{ mensagem.assunto }}</summary>
-            <p>Para: {{ mensagem.destinatarios | join(", ") }}</p>
-            <pre style="white-space:pre-wrap">{{ mensagem.corpo }}</pre>
+            <p>De: {{ mensagem.nome_remetente }} &lt;{{ mensagem.remetente }}&gt;</p>
+            <p>Para: {{ mensagem.destinatarios | join(", ") }}<br>CC: {{ mensagem.cc | join(", ") or "—" }}</p>
+            <div class="whp-mail-preview">{{ mensagem.corpo_html | safe }}</div>
             <ul>{% for anexo in mensagem.anexos %}
                 <li><a href="/whirlpool/emails/{{ execucao.id }}/previa/{{ execucao.previa.id }}/anexos/{{ message_index }}/{{ loop.index0 }}">{{ anexo.nome }}</a> · {{ anexo.bytes }} bytes</li>
             {% endfor %}</ul>
@@ -141,6 +142,8 @@
         <p>Envio SMTP desabilitado.</p>
         {% endif %}
     </section>
+    {% elif execucao.previa and not execucao.envio %}
+    <p>Prepare uma nova prévia com o modelo comercial atualizado.</p>
     {% endif %}
 
     {% if portal_available and execucao.status == "SIMULADO" %}

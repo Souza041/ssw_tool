@@ -10,7 +10,7 @@ from modules.whirlpool.config import WhirlpoolSettings
 from modules.whirlpool.excel import PlanilhaWhirlpoolInvalida, salvar_relatorio_envio, simular_planilha
 from modules.whirlpool.portal import LINK_DOCUMENTOS
 from modules.whirlpool.repository import WhirlpoolRepository
-from modules.whirlpool.schemas import EstadoEnvio, EstadoExecucao
+from modules.whirlpool.schemas import MODELO_COMERCIAL, EstadoEnvio, EstadoExecucao
 from modules.whirlpool.smtp import WhirlpoolSMTP
 
 
@@ -22,6 +22,45 @@ class UploadWhirlpoolInvalido(ValueError):
 
 def owner_hash(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+
+
+def _chave_transporte(pair) -> str:
+    return hashlib.sha256(("whirlpool:transporte:" + "\x1f".join(pair)).encode("utf-8")).hexdigest()
+
+
+def planejar_envio(operations: list[dict], blocked: set[str]) -> tuple[list[dict], list[dict]]:
+    groups = defaultdict(list)
+    pending_messages, skipped = [], []
+    for item in operations:
+        fields = item["campos_comerciais"]
+        if not fields["planta"] or not fields["transporte"]:
+            skipped.append({**{key: item[key] for key in ("planta", "transporte")},
+                            "linhas": [item["linha"]], "estado": item["estado"], "mensagem": item["mensagem"]})
+            continue
+        pair = (item["planta"].casefold(), item["transporte"].casefold())
+        groups[pair].append(item)
+    for pair, rows in groups.items():
+        label = {"planta": rows[0]["planta"], "transporte": rows[0]["transporte"],
+                 "linhas": [row["linha"] for row in rows]}
+        fields = rows[0]["campos_comerciais"]
+        recipients = tuple(rows[0]["destinatarios"])
+        keys = {_chave_transporte(pair)}
+        keys.update(_chave_transporte(row["par_anterior"]) for row in rows)
+        keys.update(row["chave_idempotencia"] for row in rows)
+        if all(row["estado"] == EstadoEnvio.ENVIADO.value for row in rows):
+            status, reason = "IGNORADO", "Já informado como enviado na planilha."
+        elif blocked.intersection(keys):
+            status, reason = "BLOQUEADO", "Já enviado, em andamento ou sem confirmação anterior."
+        elif any(row["estado"] != EstadoEnvio.PENDENTE.value for row in rows):
+            status, reason = "ERRO", next(row["mensagem"] for row in rows if row["estado"] != EstadoEnvio.PENDENTE.value)
+        elif any(row["campos_comerciais"] != fields or set(row["destinatarios"]) != set(recipients) for row in rows):
+            status, reason = "ERRO", "Campos comerciais ou destinatários divergentes no mesmo transporte. Confira as linhas."
+        else:
+            pending_messages.append({**label, "campos_comerciais": fields,
+                                     "destinatarios": list(recipients), "chaves": sorted(keys)})
+            continue
+        skipped.append({**label, "estado": status, "mensagem": reason})
+    return pending_messages, skipped
 
 
 class WhirlpoolService:
@@ -145,32 +184,22 @@ class WhirlpoolService:
         record = self.obter_do_usuario(run_id, owner)
         if not record or not record.get("resumo"):
             raise ValueError("Simulação indisponível.")
-        operations = record["resumo"]["operacoes"]
-        if any("planta" not in operation for operation in operations):
-            raise ValueError("Reenvie a planilha para preparar a prévia nesta versão.")
-        groups = defaultdict(list)
-        for item in operations:
-            groups[(item["planta"].casefold(), item["transporte"].casefold())].append(item)
-        portal = {(item.planta.casefold(), item.transporte.casefold()): item for item in resultados}
+        drafts, skipped = planejar_envio(record["resumo"]["operacoes"], self.repository.chaves_bloqueadas())
+        portal = defaultdict(list)
+        for item in resultados:
+            portal[(item.planta.casefold(), item.transporte.casefold())].append(item)
         folder = self._pasta_previa(run_id, job_id)
-        messages, skipped = [], []
-        for pair, rows in groups.items():
-            label = {"planta": rows[0]["planta"], "transporte": rows[0]["transporte"],
-                     "linhas": [row["linha"] for row in rows]}
-            pending = [row for row in rows if row["estado"] == EstadoEnvio.PENDENTE.value]
-            recipients = {tuple(sorted(row["destinatarios"])) for row in pending}
-            result = portal.get(pair)
-            if not pending and all(row["estado"] == EstadoEnvio.ENVIADO.value for row in rows):
-                skipped.append({**label, "estado": "IGNORADO", "mensagem": "Já informado como enviado na planilha."})
-                continue
-            if len(pending) != len(rows) or len(recipients) != 1:
-                skipped.append({**label, "estado": "ERRO", "mensagem": "Transporte com destinatários ou estados divergentes."})
-                continue
+        messages = []
+        smtp = WhirlpoolSMTP(self.settings)
+        for draft in drafts:
+            label = {key: draft[key] for key in ("planta", "transporte", "linhas")}
+            pair = (draft["planta"].casefold(), draft["transporte"].casefold())
+            found = portal[pair]
+            result = found[0] if len(found) == 1 else None
             if (not result or result.status != "DOCUMENTOS_BAIXADOS"
                     or len(result.documentos) != len(LINK_DOCUMENTOS)):
                 skipped.append({**label, "estado": "ERRO", "mensagem": "Documentos obrigatórios indisponíveis no portal."})
                 continue
-            subject, body = WhirlpoolSMTP.modelo(label["planta"], label["transporte"])
             docs = []
             try:
                 for document in result.documentos:
@@ -186,10 +215,16 @@ class WhirlpoolService:
             except (OSError, ValueError):
                 skipped.append({**label, "estado": "ERRO", "mensagem": "Documentos do portal inválidos ou indisponíveis."})
                 continue
-            group_key = hashlib.sha256(("whirlpool:transporte:" + "\x1f".join(pair)).encode("utf-8")).hexdigest()
-            messages.append({**label, "destinatarios": list(recipients.pop()), "assunto": subject, "corpo": body,
-                             "anexos": docs, "chaves": [group_key, *sorted({row["chave_idempotencia"] for row in pending})]})
-        self.repository.registrar_previa(run_id, owner, {"id": job_id, "mensagens": messages, "impedimentos": skipped})
+            try:
+                rendered = smtp.modelo(draft["campos_comerciais"])
+            except ValueError:
+                skipped.append({**label, "estado": "ERRO", "mensagem": "Modelo comercial não pôde ser aplicado à linha."})
+                continue
+            messages.append({**label, **rendered, "destinatarios": draft["destinatarios"],
+                             "anexos": docs, "chaves": draft["chaves"]})
+        self.repository.registrar_previa(run_id, owner, {
+            "id": job_id, "modelo": MODELO_COMERCIAL, "mensagens": messages, "impedimentos": skipped,
+        })
 
     def anexo_da_previa(self, run_id: str, preview_id: str, document: dict) -> Path:
         folder = self._pasta_previa(run_id, preview_id)

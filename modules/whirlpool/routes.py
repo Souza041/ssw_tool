@@ -11,6 +11,7 @@ from modules.whirlpool.service import (
     owner_hash,
 )
 from modules.whirlpool.config import WhirlpoolPortalSettings, usuarios_autorizados
+from modules.whirlpool.excel import CAMPOS_COMERCIAIS
 from modules.whirlpool.smtp import EnvioWhirlpoolDesabilitado, WhirlpoolSMTP
 from modules.whirlpool.portal_jobs import (
     PORTAL_JOBS,
@@ -190,12 +191,12 @@ def iniciar_previa(request: Request, run_id: str, csrf_token: str = Form(...)):
         raise HTTPException(404, "Execução não encontrada.")
     if record["status"] != "SIMULADO" or record.get("envio"):
         raise HTTPException(409, "Execução indisponível para uma nova prévia.")
-    if any("planta" not in item for item in record["resumo"]["operacoes"]):
+    if any("campos_comerciais" not in item for item in record["resumo"]["operacoes"]):
         raise HTTPException(409, "Reenvie a planilha para preparar a prévia nesta versão.")
     usuario = _usuario(obter_client(request))
     try:
         WhirlpoolPortalSettings.from_env().validar_consulta(usuario, dry_run=False)
-        WhirlpoolSMTP.modelo("", "")
+        WhirlpoolSMTP(service.settings).modelo(dict.fromkeys(CAMPOS_COMERCIAIS, ""))
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     except PermissionError:

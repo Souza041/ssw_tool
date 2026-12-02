@@ -2,6 +2,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 
+MODELO_COMERCIAL = "COMERCIAL_V1"
+
+
 class EstadoEnvio(StrEnum):
     PENDENTE = "PENDENTE"
     PROCESSANDO = "PROCESSANDO"

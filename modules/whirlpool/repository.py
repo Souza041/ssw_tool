@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from modules.whirlpool.schemas import EstadoEnvio
+from modules.whirlpool.schemas import MODELO_COMERCIAL, EstadoEnvio
 
 
 _PROCESS_LOCK = threading.RLock()
@@ -119,6 +119,11 @@ class WhirlpoolRepository:
     def reservar_envio(self, chave: str, run_id: str) -> bool:
         return self.reservar_chaves((chave,), run_id)
 
+    def chaves_bloqueadas(self) -> set[str]:
+        with self._locked():
+            index = self._read_json(self._idempotency_path, {})
+            return {key for key, entry in index.items() if entry.get("estado") in _ESTADOS_BLOQUEADOS}
+
     def reservar_chaves(self, chaves: tuple[str, ...], run_id: str) -> bool:
         with self._locked():
             index = self._read_json(self._idempotency_path, {})
@@ -172,7 +177,8 @@ class WhirlpoolRepository:
             record = self._read_json(path, None)
             preview = record.get("previa", {}) if record else {}
             if (not record or record["owner_hash"] != owner or record.get("envio")
-                    or not preview_id or preview.get("id") != preview_id or not preview.get("mensagens")):
+                    or not preview_id or preview.get("id") != preview_id or not preview.get("mensagens")
+                    or preview.get("modelo") != MODELO_COMERCIAL):
                 raise ValueError("Prévia indisponível ou já confirmada.")
             record["envio"] = {"status": "PROCESSANDO", "resultados": [], "confirmado_em": self._now()}
             record["atualizado_em"] = self._now()
