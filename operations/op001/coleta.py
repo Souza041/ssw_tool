@@ -1,6 +1,8 @@
 import re
 import xml.etree.ElementTree as ET
 
+from requests import RequestException
+
 from ssw.client import SSWClient
 from ssw.settings import settings
 from ssw.utils import dummy
@@ -21,6 +23,25 @@ def normalizar_texto(texto: str) -> str:
 
     return texto
 
+class CadastroClienteNaoEncontrado(ValueError):
+    pass
+
+
+def normalizar_documento(documento: str) -> str:
+    documento = str(documento or "").strip()
+
+    if not documento:
+        return ""
+
+    documento = re.sub(r"[.\-/\s]", "", documento)
+
+    if not re.fullmatch(r"(?:[0-9]{11}|[0-9]{14})", documento):
+        raise ValueError(
+            "DOCUMENTO CLIENTE inválido. "
+            "Informe um CPF ou CNPJ completo."
+        )
+
+    return documento
 class OP001Coleta:
     def __init__(self, client: SSWClient) -> None:
         self.client = client
@@ -309,6 +330,8 @@ class OP001Coleta:
         cnpjs = re.findall(r"<cgc>(.*?)</cgc>", decoded, flags=re.I | re.S)
         nomes = re.findall(r"<nome>(.*?)</nome>", decoded, flags=re.I | re.S)
         cidades = re.findall(r"<cidade>(.*?)</cidade>", decoded, flags=re.I | re.S)
+        if not len(cnpjs) == len(nomes) == len(cidades):
+            raise ValueError("A busca por nome retornou uma lista de cadastros incompleta.")
 
         clientes = []
 
@@ -333,15 +356,19 @@ class OP001Coleta:
             f"{municipio_destino} / {uf_destino}"
         )
 
-        for cliente in clientes:
-            cidade_cliente = normalizar_texto(
-                cliente["cidade"]
+        correspondencias = [
+            cliente for cliente in clientes
+            if normalizar_texto(cliente["cidade"]) == alvo
+        ]
+        if len(correspondencias) == 1:
+            return correspondencias[0]
+        if correspondencias:
+            raise CadastroClienteNaoEncontrado(
+                "Mais de um cadastro encontrado pelo nome no município e UF. "
+                "Informe o CPF ou CNPJ completo do cliente."
             )
 
-            if cidade_cliente == alvo:
-                return cliente
-
-        raise ValueError(
+        raise CadastroClienteNaoEncontrado(
             f"Nenhum cadastro encontrado para {nome_cliente} em {alvo}. "
             f"Opções encontradas: {[c['cidade'] for c in clientes]}"
         )
@@ -384,6 +411,8 @@ class OP001Coleta:
         )
 
         root = ET.fromstring(response.text)
+        if any(len(root.findall(tag)) > 1 for tag in ("nome", "cid", "uf")):
+            raise ValueError("A consulta por documento retornou um cadastro ambíguo.")
 
         def get(tag: str) -> str:
             el = root.find(tag)
@@ -473,7 +502,7 @@ class OP001Coleta:
 
             payload["dummy"] = dummy()
 
-            response = self.client.post("/bin/ssw0017", payload)
+            response = self.client.post("/bin/ssw0017", payload, retries=1)
             html_atual = response.text
 
             if not payload:
@@ -495,19 +524,106 @@ class OP001Coleta:
         hora_limite: str = "1800",
         solicitante: str = "AutomacaoColeta",
         tipo_frete: str = "F",
+        documento_cliente: str = "",
+        progress=None
     ) -> dict:
         if data_programada is None:
             data_programada = datetime.now().strftime("%d%m%y")
 
-        cliente = self.selecionar_cliente_por_destino(
-            nome_cliente=nome_cliente,
-            municipio_destino=municipio_destino,
-            uf_destino=uf_destino,
-        )
+        documento = normalizar_documento(documento_cliente)
 
-        cnpj_remetente = cliente["cnpj"]
+        log = progress if progress is not None else print
 
-        remetente = self.consultar_cliente(cnpj_remetente)
+        try:
+            cliente = self.selecionar_cliente_por_destino(
+                nome_cliente=nome_cliente,
+                municipio_destino=municipio_destino,
+                uf_destino=uf_destino,
+            )
+
+        except CadastroClienteNaoEncontrado:
+            if not documento:
+                raise
+
+            cliente = None
+
+        if cliente is not None and documento:
+            try:
+                documento_encontrado = normalizar_documento(cliente["cnpj"])
+            except ValueError:
+                documento_encontrado = ""
+
+            if documento_encontrado != documento:
+                log(
+                    "[OP001] Documento divergente na busca "
+                    "por nome. Iniciando fallback."
+                )
+                cliente = None
+
+        if cliente is None:
+            tipo_documento = (
+                "CPF" if len(documento) == 11 else "CNPJ"
+            )
+
+            log(
+                f"[OP001] Consultando cadastro pelo {tipo_documento}."
+            )
+
+            remetente = self.consultar_cliente(documento)
+
+            if not remetente.get("nome"):
+                raise CadastroClienteNaoEncontrado(
+                    "Cadastro não localizado pelo documento."
+                )
+
+            cidade_esperada = normalizar_texto(
+                municipio_destino
+            )
+            uf_esperada = normalizar_texto(uf_destino)
+
+            cidade_encontrada = normalizar_texto(
+                remetente.get("cidade") or ""
+            )
+            uf_encontrada = normalizar_texto(
+                remetente.get("uf") or ""
+            )
+
+            if (
+                cidade_encontrada != cidade_esperada
+                or uf_encontrada != uf_esperada
+            ):
+                raise ValueError(
+                    "Cadastro localizado pelo documento, "
+                    "mas município ou UF divergente da planilha."
+                )
+
+            if not all(
+                remetente.get(campo)
+                for campo in ("endereco", "cep", "filial")
+            ):
+                raise ValueError(
+                    "Cadastro localizado pelo documento, "
+                    "mas possui dados insuficientes para coleta."
+                )
+
+            cnpj_remetente = documento
+
+            cliente = {
+                "cnpj": documento,
+                "nome": remetente["nome"],
+                "cidade": (
+                    f"{remetente['cidade']} / {remetente['uf']}"
+                ),
+            }
+
+            log(
+                "[OP001] Cadastro localizado pelo documento. "
+                "Município e UF confirmados."
+            )
+
+        else:
+            cnpj_remetente = cliente["cnpj"]
+            remetente = self.consultar_cliente(cnpj_remetente)
         destinatario = self.consultar_destinatario(cnpj_destinatario)
 
         print("[DESTINATARIO]", destinatario)
@@ -555,8 +671,6 @@ class OP001Coleta:
         observacao = f"{transporte} {ordem_inversa}".strip()
 
         print("[DEBUG OP001]")
-        print("cliente selecionado:", cliente)
-        print("cnpj_remetente:", cnpj_remetente)
         print("cnpj_destinatario:", cnpj_destinatario)
         print("destinatario:", destinatario)
         print("id_cidade_entrega:", id_cidade_entrega)
@@ -655,8 +769,14 @@ class OP001Coleta:
         print("fil_ent:", payload.get("fil_ent"))
         print("setor:", payload.get("setor"))
 
-        response = self.client.post("/bin/ssw0017", payload)
+        try:
+            response = self.client.post("/bin/ssw0017", payload, retries=1)
+            html_final = self.continuar_fluxo_coleta(response.text)
+        except RequestException:
+            from ssw.browser_transport import SSWUncertainResultError
 
-        html_final = self.continuar_fluxo_coleta(response.text)
+            raise SSWUncertainResultError(
+                "Resultado da coleta incerto. Confira o SSW antes de repetir."
+            ) from None
 
         return self.extrair_resultado(html_final)

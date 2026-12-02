@@ -20,6 +20,9 @@ MAPA_COLUNAS = {
     "UF DESTINO": "UF_DESTINO",
     "NOTA FISCAL": "NOTA_FISCAL",
     "SKU": "SKU",
+    "DOCUMENTO CLIENTE": "DOCUMENTO_CLIENTE",
+    "DOCUMENTO": "DOCUMENTO_CLIENTE",
+    "CPF/CNPJ CLIENTE": "DOCUMENTO_CLIENTE",
 }
 
 COLUNAS_OBRIGATORIAS = {
@@ -86,7 +89,10 @@ def processar_planilha_transporte(
     validar_colunas(df)
 
     wb = load_workbook(input_file)
-    ws = wb.active
+    ws = wb.worksheets[0]
+    headers = [normalizar_texto(cell.value) for cell in ws[1]]
+    if sum(MAPA_COLUNAS.get(header, header) == "DOCUMENTO_CLIENTE" for header in headers) > 1:
+        raise ValueError("A planilha deve conter apenas uma coluna DOCUMENTO CLIENTE.")
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
@@ -147,6 +153,13 @@ def processar_planilha_transporte(
                 transporte=str(row["TRANSPORTE"]).strip(),
                 ordem_inversa=str(row["ORDEM_INVERSA"]).strip(),
                 cnpj_destinatario=str(row["CNPJ_DESTINATARIO"]).strip(),
+                documento_cliente=str(
+                    row.get("DOCUMENTO_CLIENTE", "")
+                ).strip(),
+                progress=(
+                    (lambda mensagem: add_log(job, mensagem))
+                    if job else None
+                )
             )
 
             coleta_gerada = resultado.get("coleta", "")
