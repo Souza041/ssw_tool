@@ -10,7 +10,9 @@ import shutil
 
 from tools.renomeador.service import processar_carrier_lg
 
+from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
@@ -29,7 +31,10 @@ from ssw.settings import settings as ssw_settings
 
 from operations.op001.batch_transporte import processar_planilha_transporte
 
-from web.jobs import JOBS, add_log, criar_job, executar_job, set_progress, manual_result_file, manual_workbook, start_manual_ssw
+from web.jobs import (
+    JOBS, _expire_manual_results, add_log, criar_job, executar_job, set_progress,
+    manual_result_file, manual_workbook, start_manual_ssw,
+)
 from modules.local_agent.config import MANUAL_SSW_ROUTES
 from web.automation_metrics import snapshot
 from modules.health_center.routes import dashboard_context, dependency_dashboard_context
@@ -656,13 +661,15 @@ async def op001_transporte_run(
         return RedirectResponse("/login", status_code=303)
 
     from modules.local_agent.delegation import delegation_enabled, enqueue_ssw_task
+    owner = request.session["ssw_session_id"]
     content = await arquivo_excel.read()
+    safe_name = Path(str(arquivo_excel.filename or "entrada.xlsx").replace("\\", "/")).name
+    if safe_name in {"", ".", ".."}:
+        raise HTTPException(status_code=422, detail="Nome de arquivo OP001 inválido.")
     if delegation_enabled("ssw.op001.transporte"):
         identity = getattr(client, "identity_payload", None)
         if not callable(identity):
             raise HTTPException(status_code=409, detail="A OP001 remota exige uma sessão autenticada no agente Windows.")
-        safe_name = Path(arquivo_excel.filename or "entrada.xlsx").name
-        job = criar_job("OP001 Transporte")
         try:
             remote_job_id = enqueue_ssw_task(
                 "ssw.op001.transporte",
@@ -678,28 +685,21 @@ async def op001_transporte_run(
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
+        job = criar_job("OP001 Transporte")
+        job.owner = owner
         executar_job(job, executar_job_remoto_op001, remote_job_id, "OP001 - Coletas Transporte")
         return RedirectResponse(url=f"/jobs/{job.id}", status_code=303)
 
-    uploads_dir = Path("uploads")
-    uploads_dir.mkdir(exist_ok=True)
-
-    input_file = uploads_dir / arquivo_excel.filename
-
-    with input_file.open("wb") as f:
-        f.write(content)
-
-    output_file = Path("downloads") / f"transporte_processado_{arquivo_excel.filename}"
-
     job = criar_job('OP001 Transporte')
+    job.owner = owner
     add_log(job, "Job criado.")
 
     executar_job(
         job,
         executar_op001_transporte_job,
         client,
-        input_file,
-        output_file,
+        safe_name,
+        content,
     )
 
     return RedirectResponse(
@@ -820,7 +820,7 @@ def executar_op001_nfd_job(
 def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dict]:
     """Espelha progresso seguro da fila e materializa somente o artefato final na VPS."""
     from modules.local_agent.config import load_server_settings
-    from modules.local_agent.repository import LocalAgentRepository
+    from modules.local_agent.repository import LocalAgentRepository, utc_now
 
     settings = load_server_settings()
     repository = LocalAgentRepository(
@@ -860,6 +860,8 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
             if not artifact or len(artifact) > maximum:
                 raise RuntimeError("O artefato OP001 excede o limite permitido.")
             original_name = Path(str(result.get("filename") or "op001_processado.xlsx")).name
+            if job.owner is not None:
+                return _op001_transporte_result(job, original_name, artifact)
             filename = f"{job.id}_{original_name}"
             output = Path("downloads") / filename
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -874,17 +876,24 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
             job.result_files = files
             return files
         if status in {"FAILED", "CANCELLED"}:
+            if job.owner is not None and (remote.get("error_message") or "").startswith("SSWBrowserAuthenticationError:"):
+                raise RuntimeError(
+                    "Sessão SSW expirada ou indisponível. Entre novamente e confira o resultado no SSW antes de repetir."
+                )
             raise RuntimeError(
                 "A operação remota falhou ou ficou com resultado incerto; ela não será repetida automaticamente."
             )
+        if (job.owner is not None and status == "LEASED"
+                and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now()):
+            raise RuntimeError("O agente perdeu a conexão. Confira o resultado no SSW antes de repetir.")
         time.sleep(1)
     raise RuntimeError("Tempo limite da operação remota excedido; verifique o agente antes de repetir.")
 
 def executar_op001_transporte_job(
     job,
     client: SSWClient,
-    input_file: Path,
-    output_file: Path,
+    filename: str,
+    content: bytes,
 ) -> list[dict]:
     add_log(job, "Sessão SSW carregada.")
 
@@ -894,23 +903,37 @@ def executar_op001_transporte_job(
 
     add_log(job, "Iniciando processamento da planilha Transporte/Ordem Inversa.")
 
-    arquivo_saida = processar_planilha_transporte(
-        op001=op001,
-        input_file=input_file,
-        output_file=output_file,
-        job=job,
-    )
+    with TemporaryDirectory(prefix="nexus-op001-transporte-") as temporary:
+        root = Path(temporary)
+        input_file = root / ("entrada" + Path(filename).suffix)
+        input_file.write_bytes(content)
+        output_name = f"transporte_processado_{filename}"
+        arquivo_saida = processar_planilha_transporte(
+            op001=op001,
+            input_file=input_file,
+            output_file=root / "resultado.xlsx",
+            job=job,
+        )
+        add_log(job, f"Planilha final gerada: {output_name}")
+        return _op001_transporte_result(job, output_name, arquivo_saida.read_bytes())
 
-    add_log(job, f"Planilha final gerada: {arquivo_saida.name}")
 
-    arquivos = [{
-        "name": arquivo_saida.name,
-        "url": f"/downloads/{arquivo_saida.name}",
+def _op001_transporte_result(job, filename: str, content: bytes) -> list[dict]:
+    _expire_manual_results()
+    directory = TemporaryDirectory(prefix="nexus-op001-resultado-")
+    try:
+        (Path(directory.name) / "0").write_bytes(content)
+    except BaseException:
+        directory.cleanup()
+        raise
+    job.results_expire_at = time.monotonic() + 7200
+    job.result_files = [{
+        "name": filename,
+        "url": f"/jobs/{job.id}/arquivos/0",
         "periodo": "OP001 - Coletas Transporte",
     }]
-
-    job.result_files = arquivos
-    return arquivos
+    job.private_results = directory
+    return job.result_files
 
 @router.get("/op101-comprovantes", response_class=HTMLResponse)
 def op101_comprovantes_form(request: Request):
