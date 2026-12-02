@@ -316,6 +316,7 @@ class WindowsRemoteAuthExecutor:
 
     def __init__(self, client: Any) -> None:
         self.client = client
+        self.proxy_needs_configuration = False
 
     def run_once(self) -> bool:
         response = self.client.remote_auth_claim()
@@ -369,17 +370,49 @@ class WindowsRemoteAuthExecutor:
                 "Unidade inicial observada invalida.": "unit_invalid",
                 "O prazo do login humano expirou; conclua credenciais e CAPTCHA no Chromium.": "human_timeout",
                 "Nao foi possivel iniciar ou confirmar o Chromium do SSW.": "browser_failure",
+                "O proxy recusou a autenticação. Use Configurar proxy.": "proxy_auth_required",
+                "Credenciais do proxy indisponíveis. Use Configurar proxy.": "proxy_credentials_unavailable",
             }
-            logging.getLogger(__name__).warning(
-                "SSW auth rejected stage=%s reason=%s", stage,
-                known.get(str(exc), "unclassified"),
-            )
+            reason = known.get(str(exc), "unclassified")
+            if stage == "open_menu":
+                from requests.exceptions import HTTPError
+                from ssw.browser_transport import (
+                    BrowserSessionTransport, SSWBrowserAuthenticationError, SSWBrowserTransportError,
+                    SSWUncertainResultError,
+                )
+
+                status = None
+                if isinstance(exc, HTTPError):
+                    code = getattr(exc.response, "status_code", None)
+                    status = code if type(code) is int and 100 <= code <= 599 else None
+                    reason = "proxy_auth_required" if status == 407 else "http_error"
+                elif isinstance(exc, SSWUncertainResultError):
+                    reason = exc.reason
+                elif isinstance(exc, SSWBrowserAuthenticationError):
+                    reason = {
+                        "O navegador SSW foi encerrado; realize nova autenticacao humana.": "browser_closed",
+                        "Resposta fora da origem oficial do SSW.": "response_origin",
+                        "Sessao expirada ou CAPTCHA solicitado; nova autenticacao humana e necessaria.": "session_or_captcha",
+                    }.get(str(exc), "browser_session_rejected")
+                elif isinstance(exc, SSWBrowserTransportError):
+                    reason = "browser_transport_error"
+                session = getattr(ssw_client, "session", None)
+                mode = session.proxy_mode if isinstance(session, BrowserSessionTransport) else "unknown"
+                logging.getLogger(__name__).warning(
+                    "SSW auth rejected stage=%s reason=%s http_status=%s proxy_mode=%s",
+                    stage, reason, status, mode,
+                )
+            else:
+                logging.getLogger(__name__).warning("SSW auth rejected stage=%s reason=%s", stage, reason)
+            if reason in {"proxy_auth_required", "proxy_credentials_unavailable"}:
+                self.proxy_needs_configuration = True
             if ssw_client is not None:
                 try:
                     ssw_client.close()
                 except Exception:
                     logging.getLogger(__name__).warning("SSW auth cleanup failed")
         if accepted:
+            self.proxy_needs_configuration = False
             logging.getLogger(__name__).info("SSW auth accepted")
 
         self.client.remote_auth_complete(

@@ -149,3 +149,46 @@ def test_windows_executor_rejects_any_credential_field():
     })
     with pytest.raises(Exception, match="identidade"):
         WindowsRemoteAuthExecutor(client).run_once()
+
+
+@pytest.mark.parametrize(("status", "reason", "logged_status"), [
+    (407, "proxy_auth_required", "407"),
+    (403, "http_error", "403"),
+    (None, "proxy_connection", "None"),
+])
+def test_open_menu_logs_only_sanitized_proxy_diagnostic(monkeypatch, caplog, status, reason, logged_status):
+    from requests import HTTPError, Response
+    from ssw.browser_transport import BrowserSessionTransport, SSWUncertainResultError
+
+    request = {
+        "request_id": "r" * 48, "challenge": "c" * 48, "lease_token": "l" * 48,
+        "identity_fingerprint": identity_fingerprint(**identity().as_payload()),
+        "identity": identity().as_payload(),
+    }
+    completed = []
+    proxy = {"server": "http://private-proxy.invalid", "username": "private-user", "password": "private-password"}
+    transport = BrowserSessionTransport(SimpleNamespace(base_url="https://tms.ssw.inf.br", proxy=proxy))
+    calls = []
+
+    def open_menu():
+        calls.append("menu")
+        if status is None:
+            raise SSWUncertainResultError("private-error-detail", reason=reason)
+        reply = Response()
+        reply.status_code = status
+        raise HTTPError("private-error-detail", response=reply)
+
+    client = SimpleNamespace(
+        remote_auth_claim=lambda: {"request": request},
+        remote_auth_complete=lambda **kwargs: completed.append(kwargs),
+    )
+    monkeypatch.setattr("ssw.client.SSWClient", lambda **_: SimpleNamespace(
+        session=transport, login=lambda: None, open_menu=open_menu, close=lambda: calls.append("close"),
+    ))
+    executor = WindowsRemoteAuthExecutor(client)
+    assert executor.run_once() is True
+    assert completed[0]["accepted"] is False
+    assert executor.proxy_needs_configuration is (status == 407)
+    assert calls == ["menu", "close"]
+    assert f"stage=open_menu reason={reason} http_status={logged_status} proxy_mode=explicit_authenticated" in caplog.text
+    assert "private-" not in caplog.text

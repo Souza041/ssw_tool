@@ -27,6 +27,7 @@ def load_private_environment(
     allowed_prefixes: tuple[str, ...] = (
         "NEXUS_LOCAL_AGENT_", "NEXUS_SSW_", "NEXUS_OP001_",
     ),
+    exclude_keys: frozenset[str] = frozenset(),
 ) -> Path:
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_absolute() or not resolved.is_file():
@@ -51,13 +52,21 @@ def load_private_environment(
             raise PrivateEnvironmentError(
                 "O arquivo privado não pertence ao usuário efetivo do processo."
             )
-    values = dotenv_values(resolved)
-    if not values:
+    values = (dotenv_values(resolved, encoding="utf-8-sig", interpolate=False)
+              if exclude_keys else dotenv_values(resolved))
+    if not values and not exclude_keys:
         raise PrivateEnvironmentError("Arquivo privado de ambiente vazio ou inválido.")
     if any(not str(key).startswith(allowed_prefixes) for key in values):
         raise PrivateEnvironmentError(
             "O arquivo privado contém variáveis fora da allowlist permitida."
         )
+    if exclude_keys:
+        from dotenv.main import resolve_variables
+
+        entries = ((key, value) for key, value in values.items() if key not in exclude_keys)
+        os.environ.update({key: value for key, value in resolve_variables(entries, override=True).items()
+                           if value is not None})
+        return resolved
     if not load_dotenv(resolved, override=True):
         raise PrivateEnvironmentError("Falha ao carregar o arquivo privado de ambiente.")
     return resolved

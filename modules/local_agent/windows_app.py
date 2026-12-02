@@ -23,11 +23,13 @@ from modules.local_agent.executor import (
 from modules.local_agent.remote_auth import RemoteAuthError, WindowsRemoteAuthExecutor
 from modules.local_agent.ssw_tasks import register_ssw_handlers
 from modules.local_agent.windows_credentials import (
-    default_config_path, load_config, protect_token, save_config, unprotect_token,
+    DEFAULT_PROXY_SERVER, PROXY_SECRET_KEYS, default_config_path, load_config, migrate_proxy_credentials,
+    protect_token, read_proxy_credentials, save_config, save_proxy_credentials, unprotect_token,
 )
 
 
 OFFICIAL_SERVER = "https://nexus.rodobrastransp.com.br"
+PROXY_STATUS = "Proxy: use Configurar proxy"
 
 
 def _configure_logging() -> Path:
@@ -100,11 +102,23 @@ def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
             raise ValueError("Configuração de proxy inválida.")
         if bool(username) != bool(password):
             raise ValueError("Configuração de proxy incompleta.")
+        from ssw.browser_transport import _individual_proxy_provider, _validated_playwright_proxy
+
+        managed = _individual_proxy_provider is not None
+        # Compatibilidade para agente que já usava proxy explícito com a VPS,
+        # somente no túnel HTTPS. As políticas PAC e Nexus têm precedência.
+        if managed:
+            _validated_playwright_proxy(server, "", "")
+            if urlsplit(server_url).scheme == "https":
+                try:
+                    username, password = read_proxy_credentials(server) or ("", "")
+                except (OSError, RuntimeError, ValueError):
+                    username, password = "", ""
         netloc = parsed.netloc
         if username:
             netloc = f"{quote(username, safe='')}:{quote(password, safe='')}@{parsed.netloc}"
         proxy_url = urlunsplit((parsed.scheme, netloc, "", "", ""))
-        session.proxies.update({"http": proxy_url, "https": proxy_url})
+        session.proxies.update({"http": server if managed else proxy_url, "https": proxy_url})
     return session
 
 
@@ -192,13 +206,96 @@ def _apply_config(config: dict) -> None:
         "NEXUS_LOCAL_AGENT_ALLOW_INSECURE_HTTP": "false",
         "NEXUS_SSW_REMOTE_AUTH_ENABLED": "true",
     })
+    for key in PROXY_SECRET_KEYS:
+        os.environ.pop(key, None)
     runtime = default_config_path().with_name("runtime.env")
     if runtime.is_file():
         from modules.local_agent.private_env import SSW_RUNTIME_PREFIXES, load_private_environment
-        load_private_environment(runtime, allowed_prefixes=SSW_RUNTIME_PREFIXES)
+        load_private_environment(runtime, allowed_prefixes=SSW_RUNTIME_PREFIXES, exclude_keys=PROXY_SECRET_KEYS)
     os.environ.setdefault("SSW_BASE_URL", "https://tms.ssw.inf.br")
     os.environ.setdefault("SSW_AUTH_MODE", "browser")
     os.environ.setdefault("SSW_HUMAN_LOGIN_TIMEOUT", "900")
+
+
+def _proxy_server() -> str:
+    return os.getenv("PROXY_SERVER", "").strip() or DEFAULT_PROXY_SERVER
+
+
+def _managed_ssw_proxy() -> dict[str, str]:
+    from ssw.browser_transport import SSWBrowserAuthenticationError, _validated_playwright_proxy
+
+    try:
+        server = _proxy_server()
+        credentials = read_proxy_credentials(server)
+        if credentials:
+            proxy = _validated_playwright_proxy(server, *credentials)
+            if proxy is not None and "username" in proxy:
+                return proxy
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise SSWBrowserAuthenticationError("Credenciais do proxy indisponíveis. Use Configurar proxy.") from None
+
+
+def _proxy_configuration_dialog(*, updated: bool = False) -> bool:
+    import tkinter as tk
+    from tkinter import messagebox, simpledialog
+
+    class ProxyDialog(simpledialog.Dialog):
+        def body(self, frame):
+            tk.Label(frame, text="Usuário").grid(row=0, column=0, sticky="w", padx=(0, 8))
+            tk.Label(frame, text="Senha").grid(row=1, column=0, sticky="w", padx=(0, 8))
+            self.username = tk.Entry(frame, width=30)
+            self.password = tk.Entry(frame, width=30, show="*")
+            self.username.grid(row=0, column=1, pady=3)
+            self.password.grid(row=1, column=1, pady=3)
+            return self.username
+
+        def validate(self):
+            try:
+                save_proxy_credentials(_proxy_server(), self.username.get(), self.password.get())
+            except (OSError, RuntimeError, ValueError):
+                messagebox.showerror("Configurar proxy", "Não foi possível salvar. Confira os dados ou consulte a TI.",
+                                     parent=self)
+                return False
+            return True
+
+        def apply(self):
+            self.result = True
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        dialog = ProxyDialog(root, "Configurar proxy")
+        if not dialog.result:
+            return False
+        try:
+            migrate_proxy_credentials(default_config_path().with_name("runtime.env"), _proxy_server())
+        except (OSError, RuntimeError, ValueError):
+            messagebox.showwarning("Configurar proxy", "Credencial salva. A TI deve revisar o arquivo privado antigo.",
+                                   parent=root)
+        if updated:
+            messagebox.showinfo("Configurar proxy", "Credencial salva. Reinicie o agente e entre novamente no Nexus.",
+                                parent=root)
+        return True
+    finally:
+        root.destroy()
+
+
+def _prepare_individual_proxy(*, interactive: bool) -> bool:
+    from ssw import browser_transport
+
+    for key in PROXY_SECRET_KEYS:
+        os.environ.pop(key, None)
+    browser_transport._individual_proxy_provider = _managed_ssw_proxy
+    try:
+        migrate_proxy_credentials(default_config_path().with_name("runtime.env"), _proxy_server())
+    except (OSError, RuntimeError, ValueError):
+        logging.getLogger(__name__).warning("Não foi possível concluir a migração do proxy; arquivo original preservado.")
+    try:
+        _managed_ssw_proxy()
+        return True
+    except browser_transport.SSWBrowserAuthenticationError:
+        return interactive and _proxy_configuration_dialog()
 
 
 class AgentRuntime:
@@ -218,13 +315,14 @@ class AgentRuntime:
         self.poll_seconds = settings.poll_seconds
         self.status = "Conectando"
 
-    def run(self) -> None:
+    def run(self, update_status=None) -> None:
         while not self.stop_event.is_set():
+            previous_status = self.status
             try:
                 worked = self.remote_auth.run_once()
                 if not worked and not self.stop_event.is_set():
                     worked = self.executor.run_once()
-                self.status = "Conectado"
+                self.status = PROXY_STATUS if self.remote_auth.proxy_needs_configuration else "Conectado"
             except (AgentProtocolError, RemoteAuthError, requests.RequestException):
                 logging.getLogger(__name__).warning("Agent communication failed")
                 worked = False
@@ -233,6 +331,8 @@ class AgentRuntime:
                 logging.getLogger(__name__).warning("Agent runtime failed")
                 worked = False
                 self.status = "Atenção necessária"
+            if update_status is not None and self.status != previous_status and not self.stop_event.is_set():
+                update_status()
             if not worked:
                 self.stop_event.wait(self.poll_seconds)
 
@@ -264,17 +364,31 @@ def _run_tray(runtime: AgentRuntime) -> bool:
     def diagnostic(icon, _item):
         os.startfile(str(default_config_path().with_name("agent.log")))
 
+    def configure_proxy(_icon, _item):
+        if _proxy_configuration_dialog(updated=True):
+            runtime.remote_auth.proxy_needs_configuration = False
+
     icon = pystray.Icon(
         "NexusLocalAgent", image, "Nexus Local Agent",
-        menu=pystray.Menu(pystray.MenuItem(title, None, enabled=False), pystray.MenuItem("Abrir diagnóstico", diagnostic), pystray.MenuItem("Refazer pareamento (após concluir tarefas)", repair_pairing), pystray.MenuItem("Sair", stop)),
+        menu=pystray.Menu(
+            pystray.MenuItem(title, None, enabled=False), pystray.MenuItem("Configurar proxy", configure_proxy),
+            pystray.MenuItem("Abrir diagnóstico", diagnostic),
+            pystray.MenuItem("Refazer pareamento (após concluir tarefas)", repair_pairing),
+            pystray.MenuItem("Sair", stop),
+        ),
     )
-    worker = threading.Thread(target=runtime.run, name="nexus-agent", daemon=False)
-    worker.start()
+    worker = threading.Thread(target=runtime.run, args=(icon.update_menu,), name="nexus-agent", daemon=False)
+
+    def start(icon):
+        icon.visible = True
+        worker.start()
+
     try:
-        icon.run()
+        icon.run(setup=start)
     finally:
         runtime.stop_event.set()
-        worker.join()
+        if worker.ident is not None:
+            worker.join()
     return repair
 
 
@@ -299,7 +413,11 @@ def main() -> int:
     else:
         config = _interactive_pair(args.config)
     _apply_config(config)
+    proxy_ready = _prepare_individual_proxy(interactive=not args.once)
     runtime = AgentRuntime()
+    runtime.remote_auth.proxy_needs_configuration = not proxy_ready
+    if not proxy_ready:
+        runtime.status = PROXY_STATUS
     if args.once:
         runtime.remote_auth.run_once() or runtime.executor.run_once()
         return 0

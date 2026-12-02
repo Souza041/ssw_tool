@@ -12,6 +12,7 @@ from ssw.browser_transport import (
     BrowserSessionTransport,
     SSWBrowserAuthenticationError,
     SSWBrowserTransportError,
+    SSWUncertainResultError,
     SSWSessionBusyError,
     _BrowserWorker,
     _OperationCoordinator,
@@ -394,4 +395,55 @@ def test_op001_original_open_payload_is_unchanged_on_browser_transport():
     assert sent[1]["url"].endswith("/bin/ssw0017")
     assert sent[1]["data"]["sequencia"] == "1"
     assert set(sent[1]["data"]) == {"sequencia", "dummy"}
+
+@pytest.mark.parametrize(("message", "reason"), [
+    ("APIRequestContext.fetch: aborted\nCall log:\n  - ← 407 Proxy Authentication Required", "proxy_auth_required"),
+    ("APIRequestContext.fetch: tunneling socket could not be established, statusCode=407", "proxy_auth_required"),
+    ("APIRequestContext.fetch: net::ERR_INVALID_AUTH_CREDENTIALS", "proxy_auth_required"),
+    ("APIRequestContext.fetch: net::ERR_PROXY_CONNECTION_FAILED", "proxy_connection"),
+    ("APIRequestContext.fetch: unable to verify the first certificate", "tls_validation"),
+    ("APIRequestContext.fetch: getaddrinfo ENOTFOUND fake.invalid", "dns_resolution"),
+    ("APIRequestContext.fetch: Timeout 60000ms exceeded", "request_timeout"),
+    ("APIRequestContext.fetch: socket hang up", "connection_interrupted"),
+    ("APIRequestContext.fetch: aborted\n  - x-secret: proxy 407 synthetic-token", "transport_failure"),
+])
+def test_context_post_failure_classifies_without_leaking_or_retrying(message, reason):
+    worker = object.__new__(_BrowserWorker)
+    worker.base_url = "https://tms.ssw.inf.br"
+    worker._authenticated = True
+    fetch = Mock(side_effect=RuntimeError(message))
+    with pytest.raises(SSWUncertainResultError) as error:
+        worker._request(SimpleNamespace(request=SimpleNamespace(fetch=fetch)), {
+            "method": "POST", "url": worker.base_url + "/bin/menu01", "data": {"act": ""},
+        })
+    assert error.value.reason == reason
+    assert "synthetic-token" not in str(error.value)
+    assert worker._authenticated is True
+    fetch.assert_called_once()
+
+
+@pytest.mark.parametrize("proxy_reply", [SimpleNamespace(status=407), RuntimeError("Page.goto: net::ERR_INVALID_AUTH_CREDENTIALS private-detail")])
+def test_chromium_proxy_refusal_stops_before_ssw_login(monkeypatch, proxy_reply):
+    from concurrent.futures import Future
+
+    worker = object.__new__(_BrowserWorker)
+    worker._ready = Future()
+    worker.base_url = "https://tms.ssw.inf.br"
+    worker.proxy = {"server": "http://test.invalid:3128", "username": "user", "password": "private-password"}
+    worker._await_human_login = Mock()
+    manager = Mock()
+    browser = manager.start.return_value.chromium.launch.return_value
+    page = browser.new_context.return_value.new_page.return_value
+    if isinstance(proxy_reply, Exception):
+        page.goto.side_effect = proxy_reply
+    else:
+        page.goto.return_value = proxy_reply
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: manager)
+    worker._run()
+    with pytest.raises(SSWBrowserAuthenticationError, match="Use Configurar proxy") as error:
+        worker._ready.result()
+    assert "private-" not in str(error.value)
+    worker._await_human_login.assert_not_called()
+    page.goto.assert_called_once()
+    manager.start.return_value.chromium.launch.assert_called_once_with(headless=False, proxy=worker.proxy)
 

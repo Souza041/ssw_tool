@@ -16,7 +16,7 @@ from pathlib import Path
 import queue
 import re
 import threading
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -42,6 +42,9 @@ _CAPTCHA_MARKERS = (
     re.compile(rb"\bdata-sitekey\s*=", re.I),
 )
 _BIN_PATH = re.compile(r"^/bin/[A-Za-z0-9]+$")
+# Only the packaged individual agent installs this provider. Service/CLI paths
+# keep their existing explicit environment configuration.
+_individual_proxy_provider: Callable[[], dict[str, str]] | None = None
 
 
 class SSWBrowserAuthenticationError(RuntimeError):
@@ -54,6 +57,10 @@ class SSWBrowserTransportError(RuntimeError):
 
 class SSWUncertainResultError(SSWBrowserTransportError):
     """A requisicao pode ter chegado ao SSW e nao pode ser repetida automaticamente."""
+
+    def __init__(self, message: str, *, reason: str = "transport_failure") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class SSWSessionBusyError(RuntimeError):
@@ -138,6 +145,8 @@ def _checked_requested_unit(unit: str) -> str:
 
 def _load_playwright_proxy(env_file: Path | None = None) -> dict[str, str] | None:
     """Recupera a configuracao homologada sem registrar valores sensiveis."""
+    if env_file is None and _individual_proxy_provider is not None:
+        return _individual_proxy_provider()
     if env_file is None and any(
         name in os.environ for name in ("PROXY_SERVER", "PROXY_USER", "PROXY_PASS")
     ):
@@ -152,9 +161,15 @@ def _load_playwright_proxy(env_file: Path | None = None) -> dict[str, str] | Non
             raise SSWBrowserAuthenticationError(
                 "Nao foi possivel ler a configuracao local do proxy."
             ) from exc
-    server = str(values.get("PROXY_SERVER") or "").strip().rstrip("/")
-    username = str(values.get("PROXY_USER") or "").strip()
-    password = str(values.get("PROXY_PASS") or "")
+    return _validated_playwright_proxy(
+        str(values.get("PROXY_SERVER") or ""), str(values.get("PROXY_USER") or ""),
+        str(values.get("PROXY_PASS") or ""),
+    )
+
+
+def _validated_playwright_proxy(server: str, username: str, password: str) -> dict[str, str] | None:
+    server = server.strip().rstrip("/")
+    username = username.strip()
     if not server:
         if username or password:
             raise SSWBrowserAuthenticationError("Configuracao de proxy incompleta.")
@@ -218,6 +233,29 @@ def _captcha_present(content: bytes) -> bool:
     return any(marker.search(sample) for marker in _CAPTCHA_MARKERS)
 
 
+def _request_failure_reason(message: str) -> str:
+    # Inspecionar somente a mensagem principal e a marca fixa de resposta.
+    # O log interno do Playwright pode conter cabeçalhos e parâmetros.
+    line = message.partition("\n")[0]
+    if re.search(r"(?m)^\s*-\s*←\s*407(?:\s|$)", message) or (
+        "proxy authentication required" in line or "err_proxy_auth" in line or "err_invalid_auth_credentials" in line
+    ) or (
+        re.search(r"\b407\b", line) and any(word in line for word in ("proxy", "tunnel", "statuscode"))
+    ):
+        return "proxy_auth_required"
+    if any(word in line for word in ("tunnel", "err_proxy_connection_failed", "proxy connection")):
+        return "proxy_connection"
+    if any(word in line for word in ("certificate", "err_cert_", "err_tls_", "err_ssl_")):
+        return "tls_validation"
+    if any(word in line for word in ("enotfound", "eai_again", "err_name_not_resolved")):
+        return "dns_resolution"
+    if any(word in line for word in ("timeout", "timed out", "etimedout")):
+        return "request_timeout"
+    if any(word in line for word in ("econnreset", "econnrefused", "socket hang up")):
+        return "connection_interrupted"
+    return "transport_failure"
+
+
 class _BrowserWorker:
     def __init__(
         self,
@@ -279,7 +317,9 @@ class _BrowserWorker:
             browser.on("disconnected", self._browser_disconnected)
             context = browser.new_context(accept_downloads=False)
             page = context.new_page()
-            page.goto(self.base_url + LOGIN_PATH, wait_until="commit", timeout=60_000)
+            response = page.goto(self.base_url + LOGIN_PATH, wait_until="commit", timeout=60_000)
+            if response is not None and response.status == 407:
+                raise SSWBrowserAuthenticationError("O proxy recusou a autenticação. Use Configurar proxy.")
             self._await_human_login(page)
             self.window_minimized = self._minimize_window(context, page)
             self._authenticated = True
@@ -307,6 +347,10 @@ class _BrowserWorker:
             if not self._ready.done():
                 if isinstance(exc, SSWBrowserAuthenticationError):
                     self._ready.set_exception(exc)
+                elif _request_failure_reason(str(exc).casefold()) == "proxy_auth_required":
+                    self._ready.set_exception(SSWBrowserAuthenticationError(
+                        "O proxy recusou a autenticação. Use Configurar proxy."
+                    ))
                 else:
                     self._ready.set_exception(
                         SSWBrowserAuthenticationError(
@@ -453,7 +497,8 @@ class _BrowserWorker:
                     "O navegador SSW foi encerrado; realize nova autenticacao humana."
                 ) from None
             raise SSWUncertainResultError(
-                "Falha no transporte SSW; o resultado da requisicao pode ser incerto."
+                "Falha no transporte SSW; o resultado da requisicao pode ser incerto.",
+                reason=_request_failure_reason(message),
             ) from None
         try:
             content = raw.body()
@@ -481,6 +526,13 @@ class BrowserSessionTransport:
             "Origin": worker.base_url,
             "Referer": worker.base_url + MENU_PATH,
         })
+
+    @property
+    def proxy_mode(self) -> str:
+        proxy = getattr(self._worker, "proxy", None)
+        if proxy is None:
+            return "no_explicit_proxy"
+        return "explicit_authenticated" if "username" in proxy else "explicit"
 
     @property
     def identity(self) -> BrowserIdentity:

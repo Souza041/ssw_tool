@@ -1,7 +1,146 @@
+import json
+import os
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import pytest
 from fastapi import HTTPException
-from modules.local_agent import windows_app, windows_proxy, routes
+from modules.local_agent import windows_app, windows_credentials, windows_proxy, routes
+from ssw import browser_transport
+from ssw.browser_transport import _browser_launch_options, _load_playwright_proxy
+
+
+@pytest.fixture
+def proxy_vault(monkeypatch, tmp_path):
+    vault = {}
+    monkeypatch.setattr(browser_transport, "_individual_proxy_provider", None)
+    monkeypatch.setattr(windows_credentials, "read_proxy_credentials", vault.get)
+    monkeypatch.setattr(windows_credentials, "save_proxy_credentials",
+                        lambda server, username, password: vault.update({server: (username, password)}))
+    monkeypatch.setattr(windows_app, "read_proxy_credentials", windows_credentials.read_proxy_credentials)
+    monkeypatch.setattr(windows_app, "save_proxy_credentials", windows_credentials.save_proxy_credentials)
+    monkeypatch.setattr(windows_app, "default_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.setattr(windows_app, "unprotect_token", lambda _: "t" * 48)
+    return vault
+
+
+@pytest.mark.parametrize("previous_version", ["0.2.4", "0.2.5"])
+def test_upgrade_preserves_proxy_and_pairing(proxy_vault, monkeypatch, tmp_path, previous_version):
+    server = "http://approved.invalid:3128"
+    runtime = tmp_path / "runtime.env"
+    preserved = b"\xef\xbb\xbf# existing settings\r\nPROXY_SERVER=http://approved.invalid:3128\r\nSSW_AUTH_MODE=browser\r\n"
+    if previous_version == "0.2.4":
+        runtime.write_bytes(preserved + b'export PROXY_USER=synthetic\r\nPROXY_PASS="synthetic-pass"\r\n')
+    else:
+        runtime.write_bytes(preserved)
+        proxy_vault[server] = ("synthetic", "synthetic-pass")
+    config = {"server_url": "https://nexus.invalid", "agent_id": "paired-agent", "token_dpapi": "old-dpapi",
+              "tasks": ["system.ping"]}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    original_config = path.read_bytes()
+    monkeypatch.setattr(windows_proxy, "resolve_pac", lambda _: "http://pac.invalid:3128")
+    with patch.dict(os.environ, PROXY_SERVER="http://old.invalid:3128", PROXY_PASS="inherited"):
+        windows_app._apply_config(windows_credentials.load_config(path))
+        assert windows_app._prepare_individual_proxy(interactive=False)
+        assert runtime.read_bytes() == preserved
+        assert path.read_bytes() == original_config
+        assert "PROXY_USER" not in os.environ and "PROXY_PASS" not in os.environ
+        assert proxy_vault[server] == ("synthetic", "synthetic-pass")
+        assert _browser_launch_options(_load_playwright_proxy())["proxy"] == {
+            "server": server, "username": "synthetic", "password": "synthetic-pass",
+        }
+        agent = windows_app.AgentRuntime()
+        assert agent.client.settings.agent_id == "paired-agent"
+        assert agent.client.settings.token == "t" * 48
+        assert agent.client.agent_version == "0.2.4"
+        assert agent.client.session.proxies["https"] == "http://pac.invalid:3128"
+        assert "Proxy-Authorization" not in agent.client.headers
+
+
+def test_first_run_makes_proxy_available_and_reads_rotated_password(proxy_vault, monkeypatch):
+    monkeypatch.delenv("PROXY_SERVER", raising=False)
+    server = windows_credentials.DEFAULT_PROXY_SERVER
+    prompts = []
+
+    def dialog():
+        prompts.append(True)
+        windows_app.save_proxy_credentials(server, "synthetic", "first")
+        return True
+
+    monkeypatch.setattr(windows_app, "_proxy_configuration_dialog", dialog)
+    assert windows_app._prepare_individual_proxy(interactive=True)
+    assert windows_app._prepare_individual_proxy(interactive=True)
+    assert prompts == [True]
+    assert _load_playwright_proxy() == {"server": server, "username": "synthetic", "password": "first"}
+    windows_app.save_proxy_credentials(server, "synthetic", "rotated")
+    assert _load_playwright_proxy()["password"] == "rotated"
+    assert "PROXY_PASS" not in os.environ
+
+
+def test_missing_and_invalid_proxy_credentials_are_sanitized(proxy_vault, monkeypatch, caplog):
+    monkeypatch.delenv("PROXY_SERVER", raising=False)
+    monkeypatch.setattr(windows_app, "_proxy_configuration_dialog", lambda: pytest.fail("unexpected dialog"))
+    assert not windows_app._prepare_individual_proxy(interactive=False)
+    with pytest.raises(browser_transport.SSWBrowserAuthenticationError, match="Use Configurar proxy"):
+        _load_playwright_proxy()
+    proxy_vault[windows_credentials.DEFAULT_PROXY_SERVER] = ("private-user", "private-password" * 100)
+    with pytest.raises(browser_transport.SSWBrowserAuthenticationError, match="Use Configurar proxy") as error:
+        _load_playwright_proxy()
+    assert "private-" not in str(error.value) + caplog.text
+
+
+def test_migration_preserves_file_when_vault_write_cannot_be_confirmed(proxy_vault, monkeypatch, tmp_path):
+    runtime = tmp_path / "runtime.env"
+    original = b"# keep\nPROXY_USER=synthetic\nPROXY_PASS=synthetic-pass\nSSW_AUTH_MODE=browser\n"
+    runtime.write_bytes(original)
+    monkeypatch.setattr(windows_credentials, "save_proxy_credentials", lambda *_: None)
+    with pytest.raises(RuntimeError, match="confirmado"):
+        windows_credentials.migrate_proxy_credentials(runtime, windows_credentials.DEFAULT_PROXY_SERVER)
+    assert runtime.read_bytes() == original
+
+
+def test_migration_does_not_overwrite_newer_vault_credentials(proxy_vault, tmp_path):
+    runtime = tmp_path / "runtime.env"
+    runtime.write_text("PROXY_USER=obsolete\nPROXY_PASS=obsolete\nSSW_AUTH_MODE=browser\n", encoding="utf-8")
+    server = windows_credentials.DEFAULT_PROXY_SERVER
+    proxy_vault[server] = ("synthetic", "rotated")
+    windows_credentials.migrate_proxy_credentials(runtime, server)
+    assert runtime.read_text(encoding="utf-8") == "SSW_AUTH_MODE=browser\n"
+    assert proxy_vault[server] == ("synthetic", "rotated")
+
+
+def test_legacy_explicit_proxy_uses_vault_only_for_https_tunnel(proxy_vault, monkeypatch):
+    server = "http://approved.invalid:3128"
+    monkeypatch.setenv("PROXY_SERVER", server)
+    monkeypatch.setattr(windows_proxy, "resolve_pac", lambda _: None)
+    proxy_vault[server] = ("synthetic", "password")
+    assert windows_app._prepare_individual_proxy(interactive=False)
+    with windows_app._proxy_session("https://nexus.invalid") as session:
+        assert session.proxies["http"] == server
+        assert session.proxies["https"] == "http://synthetic:password@approved.invalid:3128"
+        assert "Proxy-Authorization" not in session.headers
+
+
+def test_proxy_refusal_refreshes_tray_guidance():
+    agent = object.__new__(windows_app.AgentRuntime)
+    agent.stop_event = Event()
+    agent.status = "Conectado"
+    agent.remote_auth = SimpleNamespace(proxy_needs_configuration=False)
+    updated = []
+
+    def refuse():
+        agent.remote_auth.proxy_needs_configuration = True
+        return True
+
+    def refresh():
+        updated.append(agent.status)
+        agent.stop_event.set()
+
+    agent.remote_auth.run_once = refuse
+    agent.run(refresh)
+    assert updated == [windows_app.PROXY_STATUS]
+
 
 @pytest.mark.parametrize('value,expected', [('proxy:3128','http://proxy:3128'), ('http=a:80;https=b:3128','http://b:3128')])
 def test_proxy_selection(value, expected):
