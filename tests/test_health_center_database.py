@@ -80,10 +80,12 @@ class FakeConnection:
 
 
 def observe(operation):
-    return run_monitored(
-        bot=BOT, origin="cron", operation=operation,
-        classify=lambda _: Outcome(Status.SUCCESS),
-    )
+    with patch("modules.health_center.monitor.uuid.uuid4",
+               return_value="abcdeabc-1234-4abc-8abc-aabbccddeeff"):
+        return run_monitored(
+            bot=BOT, origin="cron", operation=operation,
+            classify=lambda _: Outcome(Status.SUCCESS),
+        )
 
 
 class HealthDatabaseTests(unittest.TestCase):
