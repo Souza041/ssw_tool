@@ -211,6 +211,7 @@ class PlaywrightPortalSession:
                 wait_until="domcontentloaded",
                 timeout=self.settings.navigation_timeout_ms,
             )
+            self._validar_origem_login()
             self.page.locator("#username").fill(self.settings.first_user)
             self.page.locator("#password").fill(self.settings.first_password)
             self.page.locator("#button").click()
@@ -231,6 +232,7 @@ class PlaywrightPortalSession:
             login_or_portal.wait_for(
                 state="visible", timeout=self.settings.timeout_ms,
             )
+            self._validar_origem_login()
             if second_login.is_visible():
                 second_login.fill(
                     self.settings.second_user
@@ -245,6 +247,7 @@ class PlaywrightPortalSession:
                 raise PortalAutenticacaoRecusada(
                     "Portal não apresentou os elementos esperados após o login."
                 )
+            self._validar_origem_login()
             self.log("Autenticação Whirlpool concluída.")
         except PortalAutenticacaoRecusada:
             raise
@@ -254,6 +257,12 @@ class PlaywrightPortalSession:
             raise PortalAutenticacaoRecusada(
                 "Não foi possível autenticar no portal Whirlpool."
             ) from exc
+
+    def _validar_origem_login(self) -> None:
+        parsed = urlparse(self.page.url)
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or (parsed.hostname or "").casefold() not in self.settings.allowed_hosts):
+            raise PortalAutenticacaoRecusada("Origem da autenticação Whirlpool não autorizada.")
 
     def _portal_carregado(self) -> bool:
         expected = (
@@ -528,9 +537,9 @@ class WhirlpoolPortal:
         log: Callable[[str], None] | None = None,
         progress: Callable[[int, int], None] | None = None,
     ) -> list[ResultadoTransportePortal]:
-        if not self.settings.enabled or not self.settings.dry_run:
+        if not self.settings.enabled:
             raise PortalWhirlpoolDesabilitado(
-                "Homologação do portal Whirlpool está desabilitada."
+                "Consulta ao portal Whirlpool está desabilitada."
             )
         if transportes is None or output_dir is None:
             raise ValueError("Transportes e diretório de saída são obrigatórios.")
@@ -544,7 +553,7 @@ class WhirlpoolPortal:
                 for index, item in enumerate(transportes, start=1):
                     logger(f"Transporte {item.transporte}: iniciando consulta.")
                     try:
-                        documents = session.consultar_e_baixar(item, output_dir)
+                        documents = session.consultar_e_baixar(item, output_dir / str(index))
                         results.append(ResultadoTransportePortal(
                             planta=item.planta,
                             transporte=item.transporte,
@@ -566,6 +575,6 @@ class WhirlpoolPortal:
             raise
         except Exception as exc:
             raise PortalWhirlpoolErro(
-                "Falha inesperada na homologação do portal Whirlpool."
+                "Falha inesperada na consulta ao portal Whirlpool."
             ) from exc
         return results

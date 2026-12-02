@@ -24,12 +24,17 @@ class WhirlpoolSettings:
 
         public_roots = (
             (PROJECT_ROOT / "downloads").resolve(),
+            (PROJECT_ROOT / "uploads").resolve(),
             (PROJECT_ROOT / "web" / "static").resolve(),
         )
-        if any(data_dir == root or root in data_dir.parents for root in public_roots):
+        if not configured or any(
+            data_dir == root or root in data_dir.parents or data_dir in root.parents
+            for root in public_roots
+        ):
             raise ValueError("WHIRLPOOL_DATA_DIR não pode apontar para diretório público.")
 
-        return cls(data_dir=data_dir)
+        return cls(data_dir=data_dir, smtp_enabled=_env_bool("WHIRLPOOL_SMTP_ENABLED"),
+                   portal_enabled=_env_bool("WHIRLPOOL_PORTAL_ENABLED"))
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -37,6 +42,11 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().casefold() in {"1", "true", "sim", "yes", "on"}
+
+
+def usuarios_autorizados() -> frozenset[str]:
+    return frozenset(item.strip().casefold() for item in
+                     os.getenv("WHIRLPOOL_PORTAL_AUTHORIZED_USERS", "").split(",") if item.strip())
 
 
 @dataclass(frozen=True)
@@ -81,13 +91,7 @@ class WhirlpoolPortalSettings:
             first_password=os.getenv("WHIRLPOOL_PORTAL_PASSWORD_1", ""),
             second_user=os.getenv("WHIRLPOOL_PORTAL_USER_2", "").strip(),
             second_password=os.getenv("WHIRLPOOL_PORTAL_PASSWORD_2", ""),
-            authorized_users=frozenset(
-                item.strip().casefold()
-                for item in os.getenv(
-                    "WHIRLPOOL_PORTAL_AUTHORIZED_USERS", ""
-                ).split(",")
-                if item.strip()
-            ),
+            authorized_users=usuarios_autorizados(),
             timeout_ms=int(os.getenv("WHIRLPOOL_PORTAL_TIMEOUT_MS", "45000")),
             navigation_timeout_ms=int(
                 os.getenv("WHIRLPOOL_PORTAL_NAVIGATION_TIMEOUT_MS", "90000")
@@ -105,10 +109,13 @@ class WhirlpoolPortalSettings:
         )
 
     def validar_homologacao(self, usuario: str) -> None:
-        if not self.enabled or not self.dry_run:
-            raise ValueError("Homologação do portal Whirlpool está desabilitada.")
+        self.validar_consulta(usuario, dry_run=True)
+
+    def validar_consulta(self, usuario: str, *, dry_run: bool) -> None:
+        if not self.enabled or self.dry_run != dry_run:
+            raise ValueError("O modo solicitado de consulta ao portal Whirlpool está desabilitado.")
         if not usuario or usuario.strip().casefold() not in self.authorized_users:
-            raise PermissionError("Usuário não autorizado para homologação Whirlpool.")
+            raise PermissionError("Usuário não autorizado para Whirlpool.")
         required = (
             self.first_url, self.second_url, self.first_user,
             self.first_password, self.second_user, self.second_password,

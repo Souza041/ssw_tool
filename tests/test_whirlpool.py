@@ -231,7 +231,8 @@ def test_fluxo_http_simula_e_entrega_resultado_autenticado(tmp_path, monkeypatch
         workbook_bytes(), "whirlpool.xlsx", owner_hash(session_id),
     )
     request = SimpleNamespace(session={"ssw_session_id": session_id})
-    monkeypatch.setattr(whirlpool_routes, "obter_client", lambda request: object())
+    monkeypatch.setenv("WHIRLPOOL_PORTAL_AUTHORIZED_USERS", "OPERADOR")
+    monkeypatch.setattr(whirlpool_routes, "obter_client", lambda request: SimpleNamespace(usuario="operador"))
     monkeypatch.setattr(whirlpool_routes, "_service", lambda: svc)
 
     response = whirlpool_routes.download_resultado(request, record["id"])

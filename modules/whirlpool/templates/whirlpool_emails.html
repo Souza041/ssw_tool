@@ -54,7 +54,7 @@
 
 <div class="topbar">
     <h1>Whirlpool — E-mails</h1>
-    <p>Valide e simule a planilha antes da futura homologação de portal e SMTP.</p>
+    <p>Valide a planilha, consulte os documentos e revise os e-mails antes de confirmar o envio.</p>
 </div>
 
 <div class="card whp-card">
@@ -74,8 +74,8 @@
         <div>
             <h3>Execução {{ execucao.id[:8] }}</h3>
             <p class="whp-run-meta">
-                <span class="whp-badge whp-badge-simulation">SIMULAÇÃO</span>
-                Status do processamento: <strong>{{ execucao.status }}</strong>
+                <span class="whp-badge whp-badge-simulation">{{ "ENVIO" if execucao.envio else "PRÉVIA" if execucao.previa else "SIMULAÇÃO" }}</span>
+                Status do processamento: <strong>{{ execucao.envio.status if execucao.envio else execucao.status }}</strong>
             </p>
         </div>
         {% if execucao.result_path %}
@@ -84,6 +84,64 @@
     </div>
     <progress value="{{ execucao.progresso or 0 }}" max="{{ execucao.total or 1 }}" style="width:100%;margin-top:18px;"></progress>
     {% if execucao.erro %}<p class="error" role="alert">{{ execucao.erro }}</p>{% endif %}
+
+    {% if execucao.envio %}
+    <section aria-label="Resultados do envio">
+        <h3>Resultado do envio</h3>
+        <p>Confirmados pelo SMTP: {{ execucao.envio.resultados | selectattr("estado", "equalto", "ENVIADO") | list | length }}
+            · Para conferir: {{ execucao.envio.resultados | selectattr("estado", "equalto", "VERIFICAR_ENVIO") | list | length }}
+            · Falhas: {{ execucao.envio.resultados | selectattr("estado", "equalto", "ERRO") | list | length }}</p>
+        {% if execucao.envio.status == "PROCESSANDO" %}
+        <p>Envio em andamento ou interrompido. Confira os resultados antes de tentar novamente.</p>
+        {% endif %}
+        <ul>
+        {% for item in execucao.envio.resultados %}
+            <li>{{ item.planta }} / {{ item.transporte }} · <strong>{{ item.estado }}</strong> · {{ item.mensagem }}</li>
+        {% endfor %}
+        </ul>
+        {% if execucao.envio_result_path %}
+        <a class="whp-download" href="/whirlpool/emails/{{ execucao.id }}/relatorio-envio">Baixar relatório final de envio</a>
+        {% endif %}
+    </section>
+    {% elif portal_production and execucao.status == "SIMULADO" %}
+    <form method="post" action="/whirlpool/emails/{{ execucao.id }}/previa">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">{{ "Atualizar prévia" if execucao.previa else "Consultar portal e preparar prévia" }}</button>
+    </form>
+    {% endif %}
+
+    {% if execucao.previa and not execucao.envio %}
+    <section aria-label="Prévia dos e-mails">
+        <h3>Prévia dos e-mails</h3>
+        {% for mensagem in execucao.previa.mensagens %}
+        {% set message_index = loop.index0 %}
+        <details>
+            <summary>{{ mensagem.planta }} / {{ mensagem.transporte }} · {{ mensagem.assunto }}</summary>
+            <p>Para: {{ mensagem.destinatarios | join(", ") }}</p>
+            <pre style="white-space:pre-wrap">{{ mensagem.corpo }}</pre>
+            <ul>{% for anexo in mensagem.anexos %}
+                <li><a href="/whirlpool/emails/{{ execucao.id }}/previa/{{ execucao.previa.id }}/anexos/{{ message_index }}/{{ loop.index0 }}">{{ anexo.nome }}</a> · {{ anexo.bytes }} bytes</li>
+            {% endfor %}</ul>
+        </details>
+        {% else %}<p>Nenhuma mensagem pronta para envio.</p>{% endfor %}
+        {% if execucao.previa.impedimentos %}
+        <ul>{% for item in execucao.previa.impedimentos %}
+            <li>{{ item.planta }} / {{ item.transporte }} · {{ item.mensagem }}</li>
+        {% endfor %}</ul>
+        {% endif %}
+        {% if smtp_enabled and execucao.previa.mensagens %}
+        <form method="post" action="/whirlpool/emails/{{ execucao.id }}/enviar">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="preview_id" value="{{ execucao.previa.id }}">
+            <label for="confirma-envio">Para autorizar o envio real, digite CONFIRMAR ENVIO</label>
+            <input id="confirma-envio" name="confirmacao" autocomplete="off" required>
+            <button type="submit">Enviar e-mails da prévia</button>
+        </form>
+        {% elif execucao.previa.mensagens %}
+        <p>Envio SMTP desabilitado.</p>
+        {% endif %}
+    </section>
+    {% endif %}
 
     {% if portal_available and execucao.status == "SIMULADO" %}
     <details style="margin-top:18px;border:1px solid var(--border);border-radius:12px;padding:14px;">
@@ -195,7 +253,7 @@
     {% if historico %}
     <ul>
         {% for item in historico %}
-        <li><a href="/whirlpool/emails?execucao={{ item.id }}">{{ item.criado_em }} — {{ item.arquivo_original }} — {{ item.status }}</a></li>
+        <li><a href="/whirlpool/emails?execucao={{ item.id }}">{{ item.criado_em }} — {{ item.arquivo_original }} — {{ item.envio.status if item.envio else item.status }}</a></li>
         {% endfor %}
     </ul>
     {% else %}<p>Nenhuma simulação registrada nesta sessão.</p>{% endif %}

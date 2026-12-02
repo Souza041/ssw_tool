@@ -445,8 +445,9 @@ def test_rota_recusa_usuario_fora_da_allowlist(monkeypatch):
 def test_download_portal_exige_dono_da_sessao(monkeypatch):
     session_id = "session-current"
     request = SimpleNamespace(session={"ssw_session_id": session_id})
+    monkeypatch.setenv("WHIRLPOOL_PORTAL_AUTHORIZED_USERS", "OPERADOR")
     monkeypatch.setattr(
-        whirlpool_routes, "obter_client", lambda _request: object(),
+        whirlpool_routes, "obter_client", lambda _request: SimpleNamespace(usuario="operador"),
     )
     portal_job = PortalJobRun(
         owner_hash=owner_hash("another-session"),
@@ -470,8 +471,9 @@ def test_download_portal_recusa_caminho_fora_da_arvore_privada(
     session_id = "session-owner"
     owner = owner_hash(session_id)
     request = SimpleNamespace(session={"ssw_session_id": session_id})
+    monkeypatch.setenv("WHIRLPOOL_PORTAL_AUTHORIZED_USERS", "OPERADOR")
     monkeypatch.setattr(
-        whirlpool_routes, "obter_client", lambda _request: object(),
+        whirlpool_routes, "obter_client", lambda _request: SimpleNamespace(usuario="operador"),
     )
     settings = WhirlpoolSettings(data_dir=tmp_path / "private")
     outside = tmp_path / "outside.pdf"
@@ -507,7 +509,7 @@ def test_job_sanitiza_excecao_inesperada_com_caminho_e_segredo():
     logs = "\n".join(consumir_logs(run))
     assert run.job.status == "error"
     assert run.job.error == (
-        "Homologação Whirlpool interrompida; nenhum e-mail foi enviado."
+        "Consulta Whirlpool interrompida; nenhum e-mail foi enviado."
     )
     assert "secret-password" not in logs
     assert "C:\\private" not in logs

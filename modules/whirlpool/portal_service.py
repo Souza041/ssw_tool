@@ -40,12 +40,13 @@ class WhirlpoolPortalDryRunService:
         autorizado: bool,
         log: Callable[[str], None] | None = None,
         progress: Callable[[int, int], None] | None = None,
+        previa: bool = False,
     ) -> list[ResultadoTransportePortal]:
         if not autorizado:
             raise HomologacaoPortalInvalida(
                 "Confirmação explícita de homologação não fornecida."
             )
-        self.portal_settings.validar_homologacao(usuario)
+        self.portal_settings.validar_consulta(usuario, dry_run=not previa)
         record = self.repository.obter_execucao(run_id)
         if record is None or record.get("owner_hash") != owner:
             raise HomologacaoPortalInvalida("Execução Whirlpool não encontrada.")
@@ -55,14 +56,14 @@ class WhirlpoolPortalDryRunService:
             )
 
         input_path = Path(record.get("input_path") or "").resolve()
-        private_files = (self.settings.data_dir / "files").resolve()
+        private_files = (self.settings.data_dir / "files" / run_id).resolve()
         if private_files not in input_path.parents or not input_path.is_file():
             raise HomologacaoPortalInvalida("Planilha privada não encontrada.")
 
         pairs = carregar_transportes_portal(input_path)
         if len(pairs) > self.portal_settings.max_transports:
             raise HomologacaoPortalInvalida(
-                "A planilha excede o limite de transportes da homologação."
+                "A planilha excede o limite de transportes do portal."
             )
         items = [TransportePortal(planta, transporte) for planta, transporte in pairs]
         final_dir = (
@@ -91,7 +92,7 @@ class WhirlpoolPortalDryRunService:
                     final_dir.chmod(0o700)
                 except OSError:
                     pass
-                for result in results:
+                for index, result in enumerate(results):
                     saved = []
                     for document in result.documentos:
                         source = Path(document).resolve()
@@ -99,11 +100,12 @@ class WhirlpoolPortalDryRunService:
                             raise HomologacaoPortalInvalida(
                                 "Documento fora do diretório temporário."
                             )
-                        destination = (final_dir / source.name).resolve()
+                        destination = (final_dir / str(index) / source.name).resolve()
                         if final_dir not in destination.parents:
                             raise HomologacaoPortalInvalida(
                                 "Nome de documento inválido."
                             )
+                        destination.parent.mkdir(exist_ok=True)
                         shutil.move(str(source), destination)
                         try:
                             destination.chmod(0o600)
@@ -114,7 +116,7 @@ class WhirlpoolPortalDryRunService:
 
         audit = {
             "job_id": job_id,
-            "modo": "PORTAL_DRY_RUN",
+            "modo": "PREVIA" if previa else "PORTAL_DRY_RUN",
             "total_transportes": len(items),
             "documentos_baixados": sum(len(item.documentos) for item in results),
             "resultados": [
@@ -131,8 +133,6 @@ class WhirlpoolPortalDryRunService:
             "email_enviado_alterado": False,
             "status_envio_alterado": False,
         }
-        history = list(record.get("portal_homologacoes") or [])
-        history.append(audit)
-        self.repository.atualizar_execucao(run_id, portal_homologacoes=history)
-        logger("Homologação do portal concluída sem envio de e-mails.")
+        self.repository.registrar_consulta(run_id, audit)
+        logger("Consulta ao portal concluída sem envio de e-mails.")
         return results

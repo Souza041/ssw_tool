@@ -157,6 +157,7 @@ def simular_planilha(input_path: Path, result_path: Path) -> dict:
             operations.append({
                 "linha": row_number,
                 "transporte": transport,
+                "planta": _normalizar(row["plantas"]),
                 "destinatarios": list(recipients),
                 "estado": state.value,
                 "mensagem": message,
@@ -184,6 +185,25 @@ def simular_planilha(input_path: Path, result_path: Path) -> dict:
         "resumo_transportes": summaries,
         "operacoes": operations,
     }
+
+
+def salvar_relatorio_envio(input_path: Path, output_path: Path, resultados: list[dict]) -> None:
+    workbook = load_workbook(input_path)
+    try:
+        base = workbook[ABA_BASE]
+        headers = _headers(base)
+        column = headers.get(_header_key(COLUNA_EMAIL_ENVIADO))
+        if column is None:
+            column = base.max_column + 1
+            base.cell(1, column, COLUNA_EMAIL_ENVIADO)
+        for result in resultados:
+            for row in result["linhas"]:
+                base.cell(row, headers[_header_key(COLUNA_ESTADO)], result["estado"])
+                if result["estado"] == EstadoEnvio.ENVIADO.value:
+                    base.cell(row, column, "OK")
+        workbook.save(output_path)
+    finally:
+        workbook.close()
 
 
 def carregar_transportes_portal(input_path: Path) -> list[tuple[str, str]]:

@@ -1,6 +1,7 @@
 import queue
 import uuid
 from dataclasses import dataclass, field
+from typing import Callable
 
 from modules.whirlpool.portal_service import WhirlpoolPortalDryRunService
 from web.jobs import Job, add_log, executar_job, set_progress
@@ -12,14 +13,15 @@ class PortalJobRun:
     run_id: str
     job: Job
     logs: list[str] = field(default_factory=list)
+    modo: str = "PORTAL_DRY_RUN"
 
 
 PORTAL_JOBS: dict[str, PortalJobRun] = {}
 
 
-def criar_portal_job(owner_hash: str, run_id: str) -> PortalJobRun:
+def criar_portal_job(owner_hash: str, run_id: str, modo: str = "PORTAL_DRY_RUN") -> PortalJobRun:
     job = Job(id=uuid.uuid4().hex)
-    run = PortalJobRun(owner_hash=owner_hash, run_id=run_id, job=job)
+    run = PortalJobRun(owner_hash=owner_hash, run_id=run_id, job=job, modo=modo)
     PORTAL_JOBS[job.id] = run
     return run
 
@@ -28,11 +30,12 @@ def executar_portal_job(
     run: PortalJobRun,
     usuario: str,
     service: WhirlpoolPortalDryRunService | None = None,
+    preparar: Callable | None = None,
 ) -> None:
     portal_service = service or WhirlpoolPortalDryRunService()
 
     def worker(job: Job):
-        add_log(job, "Homologação PORTAL_DRY_RUN iniciada.")
+        add_log(job, "Consulta ao portal iniciada.")
         try:
             results = portal_service.executar(
                 run_id=run.run_id,
@@ -42,11 +45,14 @@ def executar_portal_job(
                 autorizado=True,
                 log=lambda message: add_log(job, message),
                 progress=lambda done, total: set_progress(job, done, total),
+                previa=preparar is not None,
             )
+            if preparar is not None:
+                preparar(run.run_id, run.owner_hash, job.id, results)
         except Exception as exc:
-            add_log(job, "Homologação interrompida com falha segura.")
+            add_log(job, "Consulta ao portal interrompida.")
             raise RuntimeError(
-                "Homologação Whirlpool interrompida; nenhum e-mail foi enviado."
+                "Consulta Whirlpool interrompida; nenhum e-mail foi enviado."
             ) from exc
         job.result_files = [
             {

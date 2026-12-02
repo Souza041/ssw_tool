@@ -68,11 +68,14 @@ class WhirlpoolRepository:
     def _write_json(path: Path, value) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(temporary, path)
+        try:
+            with temporary.open("x", encoding="utf-8") as handle:
+                json.dump(value, handle, ensure_ascii=False, sort_keys=True, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def criar_execucao(self, record: dict) -> dict:
         record = dict(record)
@@ -114,25 +117,64 @@ class WhirlpoolRepository:
         return records[: max(1, min(limit, 100))]
 
     def reservar_envio(self, chave: str, run_id: str) -> bool:
-        """Reserva atômica para o futuro envio real; simulações não chamam isto."""
+        return self.reservar_chaves((chave,), run_id)
+
+    def reservar_chaves(self, chaves: tuple[str, ...], run_id: str) -> bool:
         with self._locked():
             index = self._read_json(self._idempotency_path, {})
-            existente = index.get(chave)
-            if existente and existente.get("estado") in _ESTADOS_BLOQUEADOS:
+            if any(index.get(chave, {}).get("estado") in _ESTADOS_BLOQUEADOS for chave in chaves):
                 return False
-            index[chave] = {
-                "run_id": run_id,
-                "estado": EstadoEnvio.PROCESSANDO.value,
-                "atualizado_em": self._now(),
-            }
+            for chave in chaves:
+                index[chave] = {
+                    "run_id": run_id, "estado": EstadoEnvio.PROCESSANDO.value,
+                    "atualizado_em": self._now(),
+                }
             self._write_json(self._idempotency_path, index)
             return True
 
     def atualizar_estado_envio(self, chave: str, estado: EstadoEnvio) -> None:
+        self.registrar_estados((chave,), estado)
+
+    def registrar_estados(self, chaves: tuple[str, ...], estado: EstadoEnvio, run_id: str | None = None) -> None:
         with self._locked():
             index = self._read_json(self._idempotency_path, {})
-            if chave not in index:
-                raise KeyError("Reserva de envio Whirlpool não encontrada.")
-            index[chave]["estado"] = estado.value
-            index[chave]["atualizado_em"] = self._now()
+            for chave in chaves:
+                reserva = index.get(chave)
+                if reserva is None or (run_id is not None and (
+                    reserva["run_id"] != run_id or reserva["estado"] != EstadoEnvio.PROCESSANDO.value
+                )):
+                    raise KeyError("Reserva de envio Whirlpool não encontrada.")
+                reserva["estado"] = estado.value
+                reserva["atualizado_em"] = self._now()
             self._write_json(self._idempotency_path, index)
+
+    def registrar_consulta(self, run_id: str, audit: dict) -> None:
+        path = self.runs_dir / f"{run_id}.json"
+        with self._locked():
+            record = self._read_json(path, None)
+            record.setdefault("portal_homologacoes", []).append(audit)
+            record["atualizado_em"] = self._now()
+            self._write_json(path, record)
+
+    def registrar_previa(self, run_id: str, owner: str, preview: dict) -> None:
+        path = self.runs_dir / f"{run_id}.json"
+        with self._locked():
+            record = self._read_json(path, None)
+            if not record or record["owner_hash"] != owner or record.get("envio"):
+                raise ValueError("Execução indisponível para uma nova prévia.")
+            record["previa"] = preview
+            record["atualizado_em"] = self._now()
+            self._write_json(path, record)
+
+    def confirmar_previa(self, run_id: str, owner: str, preview_id: str) -> dict:
+        path = self.runs_dir / f"{run_id}.json"
+        with self._locked():
+            record = self._read_json(path, None)
+            preview = record.get("previa", {}) if record else {}
+            if (not record or record["owner_hash"] != owner or record.get("envio")
+                    or not preview_id or preview.get("id") != preview_id or not preview.get("mensagens")):
+                raise ValueError("Prévia indisponível ou já confirmada.")
+            record["envio"] = {"status": "PROCESSANDO", "resultados": [], "confirmado_em": self._now()}
+            record["atualizado_em"] = self._now()
+            self._write_json(path, record)
+            return record
