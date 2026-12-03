@@ -7,10 +7,11 @@ import secrets
 import sqlite3
 from typing import Any
 
-from fastapi import Form, APIRouter, Header, HTTPException, Path as ApiPath, Query, Request
+from fastapi import Form, APIRouter, Header, HTTPException, Path as ApiPath, Query, Request, UploadFile, File
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import Response
+from starlette.responses import Response, FileResponse
+from modules.local_agent.releases import ReleaseStore
 
 from modules.local_agent.bootstrap import (
     canonical_ping_body,
@@ -45,6 +46,30 @@ from web.session_store import obter_client
 
 
 router = APIRouter(tags=["Nexus Local Agent"])
+
+
+@router.get("/api/local-agent/v1/release")
+def public_agent_release():
+    """Public metadata for login page and old agents; no filesystem path is exposed."""
+    release = ReleaseStore().current()
+    if release is None:
+        return {"available": False}
+    return {key: release[key] for key in ("version", "sha256", "size", "published_at",
+                                           "changelog", "policy", "minimum_version", "platform")} | {
+        "available": True, "download_url": "/api/local-agent/v1/release/download"}
+
+
+@router.get("/api/local-agent/v1/release/download")
+def download_agent_release():
+    release = ReleaseStore().current()
+    if release is None:
+        raise HTTPException(404, "Release indisponível.")
+    try:
+        path = ReleaseStore().installer(release["version"])
+    except LookupError:
+        raise HTTPException(404, "Instalador indisponível.") from None
+    return FileResponse(path, filename=f"NexusAgentSetup-{release['version']}.exe",
+                        media_type="application/octet-stream")
 
 
 class AgentSessionReport(BaseModel):
@@ -285,6 +310,11 @@ def claim(
     authorization: str = Header("", alias="Authorization"),
 ):
     settings, repository, agent_id, authorized_tasks = _agent_context(x_nexus_agent_id, authorization)
+    release = ReleaseStore().current()
+    if (release and release["policy"] == "required" and body.agent_version
+            and tuple(map(int, body.agent_version.split(".")))
+            < tuple(map(int, release["minimum_version"].split(".")))):
+        raise HTTPException(status_code=426, detail="Atualização do agente necessária antes de novos jobs.")
     paired = agent_id not in settings.tokens
     capabilities = (
         set(body.capabilities)
@@ -748,6 +778,57 @@ def agent_manager(request: Request):
             "csrf": request.session.setdefault("local_agent_csrf", secrets.token_urlsafe(32)),
         },
     )
+
+
+@router.get("/admin/agent-releases")
+def agent_releases(request: Request):
+    from fastapi.templating import Jinja2Templates
+    settings, repo = _admin(request)
+    _, agents = repo.enrollment_overview()
+    current = ReleaseStore().current()
+    active = [agent for agent in agents if not agent["revoked_at"]]
+    counts: dict[str, int] = {}
+    for agent in active:
+        version = agent["agent_version"] or "Não informada"
+        counts[version] = counts.get(version, 0) + 1
+    return Jinja2Templates(directory="web/templates").TemplateResponse(request, "agent_releases.html", {
+        "is_admin": True, "releases": ReleaseStore().list(), "current": current,
+        "agents": active, "counts": counts,
+        "csrf": request.session.setdefault("local_agent_csrf", secrets.token_urlsafe(32)),
+    })
+
+
+@router.post("/admin/agent-releases/publish")
+async def publish_agent_release(request: Request, installer: UploadFile = File(...),
+                                version: str = Form(...), policy: str = Form(...),
+                                minimum_version: str = Form(...), changelog: str = Form(""),
+                                csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    _admin(request)
+    _csrf(request, csrf)
+    if installer.filename not in {"NexusAgentSetup.exe", f"NexusAgentSetup-{version}.exe"}:
+        raise HTTPException(422, "Nome do instalador inválido.")
+    try:
+        actor = str(obter_client(request).usuario)
+        ReleaseStore().publish(installer.file, version=version, policy=policy,
+                               minimum_version=minimum_version, changelog=changelog, actor=actor)
+    except FileExistsError:
+        raise HTTPException(409, "Versão já publicada.") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return RedirectResponse("/admin/agent-releases", status_code=303)
+
+
+@router.post("/admin/agent-releases/activate")
+def activate_agent_release(request: Request, version: str = Form(...), csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    _admin(request)
+    _csrf(request, csrf)
+    try:
+        ReleaseStore().activate(version, actor=str(obter_client(request).usuario))
+    except (LookupError, ValueError):
+        raise HTTPException(404, "Release inexistente.") from None
+    return RedirectResponse("/admin/agent-releases", status_code=303)
 
 
 @router.post("/admin/agent-manager/permissions")

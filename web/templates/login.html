@@ -11,10 +11,12 @@
   <label for="usuario">Usuário</label><input id="usuario" name="usuario" autocomplete="username" required placeholder="Seu usuário SSW">
   {% if not browser_auth %}<label for="senha">Senha</label><div class="password-wrap"><input id="senha" name="senha" type="password" autocomplete="current-password" required placeholder="Sua senha"><button class="show-password" type="button" id="show-password" aria-label="Mostrar senha">Mostrar</button></div>{% endif %}
   <button class="auth-submit" type="submit" id="submit-login">{% if browser_auth %}Abrir login oficial{% else %}Entrar no ambiente{% endif %} <span>→</span></button>
-  </form><div class="auth-footnote">Acesso restrito a usuários autorizados.</div></div>
+  </form><div class="auth-footnote">Acesso restrito a usuários autorizados.</div>
+  <div id="agent-download" class="auth-footnote" aria-live="polite"></div></div>
 </section>
 <script>
 (function(){const cpf=document.getElementById('cpf'),form=document.getElementById('ssw-login-form'),btn=document.getElementById('submit-login'),show=document.getElementById('show-password'),senha=document.getElementById('senha');
+fetch('/api/local-agent/v1/release').then(r=>r.json()).then(release=>{if(!release.available)return;const box=document.getElementById('agent-download');const link=document.createElement('a');link.href=release.download_url;link.textContent='Baixar Nexus Local Agent '+release.version;box.append(link,document.createTextNode(' · '+(release.size/1048576).toFixed(1)+' MiB · '+release.platform));}).catch(()=>{});
 function mask(v){const d=v.replace(/\D/g,'').slice(0,11);return d.replace(/^(\d{3})(\d)/,'$1.$2').replace(/^(\d{3})\.(\d{3})(\d)/,'$1.$2.$3').replace(/\.(\d{3})(\d)/,'.$1-$2')}
 if(cpf){cpf.addEventListener('input',()=>cpf.value=mask(cpf.value));cpf.addEventListener('input',()=>cpf.setCustomValidity(''));}
 if(show){show.addEventListener('click',()=>{senha.type=senha.type==='password'?'text':'password';show.textContent=senha.type==='password'?'Mostrar':'Ocultar'});}
