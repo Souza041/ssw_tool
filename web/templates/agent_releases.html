@@ -1,31 +1,126 @@
 {% extends "base.html" %}
+{% from "admin_centers_ui.html" import center_header, metric, date_time %}
 {% block content %}
-<main class="am-page" style="max-width:1100px;margin:2rem auto;padding:1rem">
-  <p><a href="/admin/agent-manager">← Agentes</a></p>
-  <h1>Agent Release Center</h1>
-  <p>Release ativo: <strong>{{ current.version if current else 'Indisponível' }}</strong></p>
-  <h2>Distribuição instalada</h2>
-  <ul>{% for version, count in counts.items() %}<li>{{ version }}: {{ count }} agente(s)</li>{% else %}<li>Nenhum agente pareado.</li>{% endfor %}</ul>
-  <h2>Agentes</h2>
-  <table><thead><tr><th>Computador</th><th>Versão</th><th>Estado</th><th>Última comunicação</th></tr></thead>
-    <tbody>{% for agent in agents %}<tr><td>{{ agent.machine_name }}</td><td>{{ agent.agent_version or 'Não informada' }}</td>
-      <td>{% if not current or not agent.agent_version %}Indisponível{% elif agent.agent_version == current.version %}Atualizado{% else %}Desatualizado{% endif %}</td>
-      <td>{{ agent.last_seen_at or 'Indisponível' }}</td></tr>{% endfor %}</tbody></table>
-  <h2>Publicar release</h2>
-  <form action="/admin/agent-releases/publish" method="post" enctype="multipart/form-data">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <label>Instalador <input type="file" name="installer" accept=".exe" required></label>
-    <label>Versão <input name="version" pattern="[0-9]+\.[0-9]+\.[0-9]+" required></label>
-    <label>Versão mínima compatível <input name="minimum_version" pattern="[0-9]+\.[0-9]+\.[0-9]+" required></label>
-    <label>Política <select name="policy"><option value="optional">Opcional</option><option value="recommended">Recomendada</option><option value="required">Obrigatória</option></select></label>
-    <label>Changelog <textarea name="changelog" maxlength="10000"></textarea></label>
-    <button type="submit">Publicar</button>
-  </form>
-  <h2>Histórico</h2>
-  {% for release in releases %}<article><h3>{{ release.version }} {% if current and current.version == release.version %}(ativo){% endif %}</h3>
-    <p>{{ release.policy }} · {{ release.size }} bytes · SHA-256 {{ release.sha256 }}</p>
-    <p>{{ release.changelog }}</p>
-    {% if not current or current.version != release.version %}<form action="/admin/agent-releases/activate" method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="version" value="{{ release.version }}"><button type="submit">Ativar / rollback</button></form>{% endif %}
-  </article>{% else %}<p>Nenhum release publicado.</p>{% endfor %}
-</main>
+<link rel="stylesheet" href="/static/agent-manager.css">
+<script defer src="/static/admin-centers.js"></script>
+{% set policy_names = {'optional': 'Opcional', 'recommended': 'Recomendada', 'required': 'Obrigatória'} %}
+{% set total = agents|length %}
+{% set updated = counts.get(current.version, 0) if current else 0 %}
+{% set adoption = (100 * updated / total)|round|int if total and current else none %}
+<div class="am-page" data-am-title="Agent Release Center">
+  {{ center_header('Agent Release Center', 'Publique instaladores Windows e acompanhe as versões dos agentes pareados.', 'release') }}
+
+  <dl class="am-stats" aria-label="Indicadores de distribuição">
+    {{ metric('Release ativa', current.version if current else '—', 'Versão oferecida para download') }}
+    {{ metric('Agentes atualizados', updated if current else '—', ('de ' ~ total ~ ' agentes pareados') if current else 'Nenhuma release ativa') }}
+    {{ metric('Política de atualização', policy_names.get(current.policy, current.policy) if current else '—', ('Mínima: ' ~ current.minimum_version) if current else 'Nenhuma release ativa') }}
+    {{ metric('Adoção da versão', (adoption ~ '%') if adoption is not none else '—', 'Agentes na release ativa') }}
+  </dl>
+
+  <div class="am-columns">
+    <div class="am-stack">
+      <section class="am-panel" aria-labelledby="am-dist-title">
+        <div class="am-section-head">
+          <div><h2 id="am-dist-title">Distribuição de versões</h2><p>Versões reportadas pelos agentes pareados.</p></div>
+        </div>
+        {% if total %}
+        <div class="am-distribution" aria-hidden="true">
+          {% for version, count in counts.items() %}
+          <span class="am-segment am-series-{{ loop.index0 % 4 }}{% if current and version == current.version %} am-current{% endif %}" style="flex-grow:{{ count }}"></span>
+          {% endfor %}
+        </div>
+        <ul class="am-legend">
+          {% for version, count in counts.items() %}
+          <li class="am-series-{{ loop.index0 % 4 }}{% if current and version == current.version %} am-current{% endif %}">
+            <span class="am-swatch" aria-hidden="true"></span><strong>{{ version }}</strong><span>{{ count }} {{ 'agente' if count == 1 else 'agentes' }}</span>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}<p class="am-empty">Nenhum agente pareado.</p>{% endif %}
+      </section>
+
+      <section class="am-panel" aria-labelledby="am-agents-title">
+        <div class="am-section-head">
+          <div><h2 id="am-agents-title">Agentes</h2><p>Versão instalada e último contato com o Nexus.</p></div>
+          <span class="am-badge am-neutral">{{ total }}</span>
+        </div>
+        <div class="am-table-wrap am-agent-list" role="region" aria-label="Lista de agentes" tabindex="0">
+          <table class="am-table am-responsive-table">
+            <thead><tr><th scope="col">Computador</th><th scope="col">Versão</th><th scope="col">Estado</th><th scope="col">Última comunicação</th></tr></thead>
+            <tbody>
+              {% for agent in agents %}
+              <tr>
+                <td data-label="Computador"><strong>{{ agent.machine_name }}</strong></td>
+                <td data-label="Versão">{{ agent.agent_version or 'Não informada' }}</td>
+                <td data-label="Estado">
+                  {% if not current or not agent.agent_version %}<span class="am-badge am-neutral">Indisponível</span>
+                  {% elif agent.agent_version == current.version %}<span class="am-badge am-good">Atualizado</span>
+                  {% else %}<span class="am-badge am-pending">Desatualizado</span>{% endif %}
+                </td>
+                <td data-label="Última comunicação">{{ date_time(agent.last_seen_at) }}</td>
+              </tr>
+              {% else %}<tr><td colspan="4" class="am-table-empty">Nenhum agente pareado.</td></tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="am-panel" aria-labelledby="am-publish-title">
+      <div class="am-section-head">
+        <div><h2 id="am-publish-title">Publicar release</h2><p>Envie o instalador Windows e defina a política de atualização.</p></div>
+      </div>
+      <form class="am-publish-form" action="/admin/agent-releases/publish" method="post" enctype="multipart/form-data">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label class="am-field am-full">Instalador
+          <input type="file" name="installer" accept=".exe" required>
+        </label>
+        <label class="am-field">Versão
+          <input name="version" pattern="[0-9]+\.[0-9]+\.[0-9]+" placeholder="0.2.10" required>
+        </label>
+        <label class="am-field">Versão mínima compatível
+          <input name="minimum_version" pattern="[0-9]+\.[0-9]+\.[0-9]+" placeholder="0.2.8" required>
+        </label>
+        <label class="am-field am-full">Política
+          <select name="policy"><option value="optional">Opcional</option><option value="recommended">Recomendada</option><option value="required">Obrigatória</option></select>
+        </label>
+        <label class="am-field am-full">Changelog
+          <textarea name="changelog" maxlength="10000" rows="5" placeholder="Descreva as mudanças desta versão"></textarea>
+        </label>
+        <div class="am-form-footer am-full"><button class="am-button am-primary" type="submit">Publicar</button></div>
+      </form>
+    </section>
+  </div>
+
+  <section class="am-section" aria-labelledby="am-history-title">
+    <div class="am-section-head"><div><h2 id="am-history-title">Histórico de releases</h2><p>Consulte versões publicadas ou reative uma versão anterior.</p></div></div>
+    <div class="am-card-grid">
+      {% for release in releases %}
+      {% set is_current = current and current.version == release.version %}
+      <article class="am-panel am-release-card{% if is_current %} am-release-active{% endif %}">
+        <header class="am-card-head">
+          <div><h3>{{ release.version }}</h3><p>{{ date_time(release.published_at) }}</p></div>
+          {% if is_current %}<span class="am-badge am-good">Ativa</span>{% endif %}
+        </header>
+        <dl class="am-release-meta">
+          <div><dt>Política</dt><dd>{{ policy_names.get(release.policy, release.policy) }}</dd></div>
+          <div><dt>Tamanho</dt><dd>{{ '{:,}'.format(release.size)|replace(',', '.') }} bytes</dd></div>
+        </dl>
+        {% if release.changelog %}<p class="am-changelog">{{ release.changelog }}</p>{% endif %}
+        <details class="am-hash">
+          <summary><span>SHA-256</span><span class="am-hash-short">{{ release.sha256[:12] }}…{{ release.sha256[-8:] }}</span><span class="am-chevron" aria-hidden="true"></span></summary>
+          <code tabindex="0">{{ release.sha256 }}</code>
+        </details>
+        {% if not is_current %}
+        <form class="am-form-footer" action="/admin/agent-releases/activate" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="version" value="{{ release.version }}">
+          <button class="am-button" type="submit">Ativar / rollback</button>
+        </form>
+        {% endif %}
+      </article>
+      {% else %}<p class="am-panel am-empty">Nenhum release publicado.</p>{% endfor %}
+    </div>
+  </section>
+</div>
 {% endblock %}

@@ -1,0 +1,47 @@
+{% macro center_header(title, description, page) %}
+<header class="am-hero">
+  <div>
+    <p class="am-eyebrow">Administração</p>
+    <h1>{{ title }}</h1>
+    <p class="am-hero-description">{{ description }}</p>
+  </div>
+  <nav class="am-center-nav" aria-label="Centros administrativos">
+    <a href="/admin/agent-manager"{% if page == 'access' %} aria-current="page"{% endif %}>Access Center</a>
+    <a href="/admin/agent-releases"{% if page == 'release' %} aria-current="page"{% endif %}>Release Center</a>
+  </nav>
+</header>
+{% endmacro %}
+
+{% macro metric(label, value, detail) %}
+<div class="am-metric">
+  <dt>{{ label }}</dt>
+  <dd>{{ value }}<span>{{ detail }}</span></dd>
+</div>
+{% endmacro %}
+
+{% macro date_time(value) -%}
+{% if value %}<time datetime="{{ value }}" data-am-date title="{{ value }}">{{ value }}</time>{% else %}<span class="am-muted">Indisponível</span>{% endif %}
+{%- endmacro %}
+
+{% macro disclosure(label, glyph, count=none) -%}
+<summary><span class="am-disclosure-icon" aria-hidden="true">{{ glyph }}</span><span>{{ label }}</span>{% if count is not none %}<span class="am-badge am-neutral">{{ count }}</span>{% endif %}<span class="am-chevron" aria-hidden="true"></span></summary>
+{%- endmacro %}
+
+{% set task_names = {
+  'system.ping': 'Conectividade do agente',
+  'ssw.op001.nfd': 'OP001 · Coletas NFD',
+  'ssw.op001.transporte': 'OP001 · Transporte',
+  'ssw.documentos_gce': 'Documentos GCE',
+  'ssw.documentos_gce.collect_ssw': 'Documentos GCE · Consultas',
+  'ssw.session.close': 'Encerrar sessão SSW',
+  'ssw.manual.debitos': 'OP475 + OP506 · Débitos',
+  'ssw.manual.op103': 'OP103 · Devolução',
+  'ssw.manual.op150': 'OP150 · Relatório',
+  'ssw.manual.op455': 'OP455 · CTRCs',
+  'ssw.manual.op488': 'OP488 · Despesas',
+  'ssw.manual.op535': 'OP535 · Tributário',
+  'ssw.manual.op101_comprovantes': 'OP101 · Comprovantes',
+  'ssw.manual.incidentes_op930': 'OP930 · Incidentes',
+  'ssw.manual.documentos_lg': 'Documentos LG',
+  'ssw.manual.metricas_op455': 'OP455 · Métricas'
+} %}
