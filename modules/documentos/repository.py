@@ -431,6 +431,26 @@ class DocumentRepository:
             return cursor.fetchone()
 
     @staticmethod
+    def find_preserved_matches(connection: Connection, portal_ids: list[int]) -> set[int]:
+        if not portal_ids:
+            return set()
+        placeholders = ", ".join(["%s"] * len(portal_ids))
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                SELECT portal_document_id, status, ssw_document_id
+                FROM document_matches
+                WHERE portal_document_id IN ({placeholders})
+                FOR UPDATE
+                """,
+                tuple(portal_ids),
+            )
+            return {
+                int(row["portal_document_id"]) for row in cursor.fetchall()
+                if row["status"] == "MATCHED" and row["ssw_document_id"] is not None
+            }
+
+    @staticmethod
     def upsert_match(
         connection: Connection,
         *,
@@ -440,23 +460,35 @@ class DocumentRepository:
         score: int,
         candidate_count: int,
     ) -> None:
+        DocumentRepository.upsert_matches(
+            connection, [(portal_document_id, ssw_document_id, status, score, candidate_count)]
+        )
+
+    @staticmethod
+    def upsert_matches(
+        connection: Connection,
+        matches: list[tuple[int, int | None, str, int, int]],
+    ) -> None:
+        if not matches:
+            return
+        values = ", ".join(["(%s, %s, %s, %s, %s, IF(%s = 'MATCHED', NOW(), NULL))"] * len(matches))
+        params = tuple(
+            value for match in matches for value in (*match, match[2])
+        )
         with connection.cursor() as cursor:
             cursor.execute(
-                """
+                f"""
                 INSERT INTO document_matches (
                     portal_document_id, ssw_document_id, status,
                     score, candidate_count, matched_at
-                ) VALUES (%s, %s, %s, %s, %s, IF(%s = 'MATCHED', NOW(), NULL))
+                ) VALUES {values}
                 ON DUPLICATE KEY UPDATE
                     ssw_document_id = VALUES(ssw_document_id),
                     status = VALUES(status), score = VALUES(score),
                     candidate_count = VALUES(candidate_count),
                     matched_at = IF(VALUES(status) = 'MATCHED', NOW(), NULL)
                 """,
-                (
-                    portal_document_id, ssw_document_id, status,
-                    score, candidate_count, status,
-                ),
+                params,
             )
 
     @staticmethod

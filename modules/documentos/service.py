@@ -199,6 +199,7 @@ class DocumentImportService:
             self.database_retries + 1,
         ):
             connection = None
+            committing = False
 
             try:
                 connection = get_connection(
@@ -223,6 +224,8 @@ class DocumentImportService:
                     else:
                         updated += 1
 
+                # Uma resposta perdida durante o commit não indica rollback.
+                committing = True
                 connection.commit()
 
                 return (
@@ -239,7 +242,8 @@ class DocumentImportService:
                 )
 
                 if (
-                    not self._retryable_database_error(
+                    committing
+                    or not self._retryable_database_error(
                         exc
                     )
                     or attempt
@@ -734,11 +738,6 @@ class DocumentImportService:
         # Todos os CNPJs contra o MESMO OP455/OP930.
         # =====================================================
 
-        matcher = DocumentMatcher(
-            documents,
-            occurrences,
-        )
-
         match_counts = {
             "MATCHED": 0,
             "AMBIGUOUS": 0,
@@ -768,183 +767,193 @@ class DocumentImportService:
                 portal_document_id
             ] = record
 
-        with transaction() as connection:
-            for (
-                portal_document_id,
-                portal_record,
-            ) in portal_records_by_id.items():
+        started_at = time.monotonic()
+        match_items = list(portal_records_by_id.items())
+        batch_size = min(self.commit_every, 500)
+        if progress:
+            progress(f"[MATCHING/IMPORT] Início | {len(match_items):,} documentos")
+        matcher = DocumentMatcher(documents, occurrences)
 
-                # Um vínculo histórico válido não deve ser perdido apenas
-                # porque o CTRC não veio na janela incremental desta execução.
-                existing_match = (
-                    self.repository
-                    .find_match_by_portal_document(
-                        connection,
-                        portal_document_id,
+        for offset in range(0, len(match_items), batch_size):
+            batch = match_items[offset:offset + batch_size]
+            phase = "vínculos existentes"
+            try:
+                with transaction() as connection:
+                    preserved = self.repository.find_preserved_matches(
+                        connection, [portal_id for portal_id, _ in batch],
                     )
-                )
+                    updates = []
+                    phase = "cruzamento e consultas históricas"
+                    for portal_document_id, portal_record in batch:
+                        # Preserve vínculos válidos fora da janela incremental.
+                        if portal_document_id in preserved:
+                            match_counts["PRESERVED"] += 1
+                            continue
 
-                if (
-                    existing_match
-                    and existing_match.get("status")
-                    == "MATCHED"
-                    and existing_match.get(
-                        "ssw_document_id"
-                    ) is not None
-                ):
-                    match_counts["PRESERVED"] += 1
-                    continue
-
-                result = matcher.match(
-                    portal_record
-                )
-
-                status = result.status
-                score = result.score
-                candidate_count = (
-                    result.candidate_count
-                )
-
-                ssw_document_id = (
-                    document_ids.get(
-                        id(result.op455)
-                    )
-                    if result.op455
-                    is not None
-                    else None
-                )
-
-                # =============================================
-                # Fallback histórico 1:
-                # Portal NF -> OP455 histórica.
-                # =============================================
-
-                historical_document_ids: list[int] = []
-
-                if status == "NOT_FOUND":
-                    historical_document_ids = (
-                        self.repository
-                        .find_document_ids_by_invoice(
-                            connection,
-                            portal_record.invoice_number,
-                            portal_record.invoice_series,
+                        result = matcher.match(
+                            portal_record
                         )
-                    )
 
-                    historical_document_ids = list(
-                        dict.fromkeys(
-                            historical_document_ids
+                        status = result.status
+                        score = result.score
+                        candidate_count = (
+                            result.candidate_count
                         )
-                    )
 
-                    if len(historical_document_ids) == 1:
-                        status = "MATCHED"
-                        score = 2
-                        candidate_count = 1
                         ssw_document_id = (
-                            historical_document_ids[0]
-                        )
-
-                # =============================================
-                # Fallback histórico 2:
-                # Portal NF -> OP930 histórica -> CTRC
-                # -> OP455 histórico.
-                # =============================================
-
-                if status == "NOT_FOUND":
-                    ctrcs = (
-                        self.repository
-                        .find_occurrence_ctrcs_by_invoice(
-                            connection,
-                            portal_record.invoice_number,
-                        )
-                    )
-
-                    ctrcs = list(
-                        dict.fromkeys(ctrcs)
-                    )
-
-                    if len(ctrcs) == 1:
-                        document_ids_historicos = (
-                            self.repository
-                            .find_document_ids_by_ctrc(
-                                connection,
-                                ctrcs[0],
+                            document_ids.get(
+                                id(result.op455)
                             )
+                            if result.op455
+                            is not None
+                            else None
                         )
+
+                        # =============================================
+                        # Fallback histórico 1:
+                        # Portal NF -> OP455 histórica.
+                        # =============================================
+
+                        historical_document_ids: list[int] = []
+
+                        if status == "NOT_FOUND":
+                            historical_document_ids = (
+                                self.repository
+                                .find_document_ids_by_invoice(
+                                    connection,
+                                    portal_record.invoice_number,
+                                    portal_record.invoice_series,
+                                )
+                            )
+
+                            historical_document_ids = list(
+                                dict.fromkeys(
+                                    historical_document_ids
+                                )
+                            )
+
+                            if len(historical_document_ids) == 1:
+                                status = "MATCHED"
+                                score = 2
+                                candidate_count = 1
+                                ssw_document_id = (
+                                    historical_document_ids[0]
+                                )
+
+                        # =============================================
+                        # Fallback histórico 2:
+                        # Portal NF -> OP930 histórica -> CTRC
+                        # -> OP455 histórico.
+                        # =============================================
+
+                        if status == "NOT_FOUND":
+                            ctrcs = (
+                                self.repository
+                                .find_occurrence_ctrcs_by_invoice(
+                                    connection,
+                                    portal_record.invoice_number,
+                                )
+                            )
+
+                            ctrcs = list(
+                                dict.fromkeys(ctrcs)
+                            )
+
+                            if len(ctrcs) == 1:
+                                document_ids_historicos = (
+                                    self.repository
+                                    .find_document_ids_by_ctrc(
+                                        connection,
+                                        ctrcs[0],
+                                    )
+                                )
+
+                                if (
+                                    len(
+                                        document_ids_historicos
+                                    )
+                                    == 1
+                                ):
+                                    status = "MATCHED"
+                                    score = 1
+                                    candidate_count = 1
+
+                                    ssw_document_id = (
+                                        document_ids_historicos[
+                                            0
+                                        ]
+                                    )
+
+                                elif (
+                                    len(
+                                        document_ids_historicos
+                                    )
+                                    > 1
+                                ):
+                                    status = "AMBIGUOUS"
+                                    score = 0
+
+                                    candidate_count = len(
+                                        document_ids_historicos
+                                    )
+
+                            elif len(ctrcs) > 1:
+                                status = "AMBIGUOUS"
+                                score = 0
+                                candidate_count = len(
+                                    ctrcs
+                                )
 
                         if (
-                            len(
-                                document_ids_historicos
-                            )
-                            == 1
-                        ):
-                            status = "MATCHED"
-                            score = 1
-                            candidate_count = 1
-
-                            ssw_document_id = (
-                                document_ids_historicos[
-                                    0
-                                ]
-                            )
-
-                        elif (
-                            len(
-                                document_ids_historicos
-                            )
-                            > 1
+                            status == "NOT_FOUND"
+                            and len(historical_document_ids) > 1
                         ):
                             status = "AMBIGUOUS"
                             score = 0
-
                             candidate_count = len(
-                                document_ids_historicos
+                                historical_document_ids
                             )
 
-                    elif len(ctrcs) > 1:
-                        status = "AMBIGUOUS"
-                        score = 0
-                        candidate_count = len(
-                            ctrcs
+                        match_counts[status] = (
+                            match_counts.get(
+                                status,
+                                0,
+                            )
+                            + 1
                         )
 
-                if (
-                    status == "NOT_FOUND"
-                    and len(historical_document_ids) > 1
-                ):
-                    status = "AMBIGUOUS"
-                    score = 0
-                    candidate_count = len(
-                        historical_document_ids
-                    )
+                        updates.append((
+                            portal_document_id, ssw_document_id, status, score, candidate_count,
+                        ))
 
-                match_counts[status] = (
-                    match_counts.get(
-                        status,
-                        0,
+                    phase = "gravação"
+                    self.repository.upsert_matches(connection, updates)
+                    phase = "commit"
+            except Exception:
+                if progress:
+                    progress(
+                        f"[MATCHING/IMPORT] Falha em {phase} | "
+                        f"{offset:,}/{len(match_items):,} documentos em lotes confirmados | "
+                        f"{time.monotonic() - started_at:.1f}s"
                     )
-                    + 1
+                raise
+
+            if progress:
+                progress(
+                    f"[MATCHING/IMPORT] {offset + len(batch):,}/{len(match_items):,} documentos | "
+                    f"{match_counts['PRESERVED']:,} vínculos preservados | "
+                    f"{time.monotonic() - started_at:.1f}s"
                 )
 
-                self.repository.upsert_match(
-                    connection,
-                    portal_document_id=(
-                        portal_document_id
-                    ),
-                    ssw_document_id=(
-                        ssw_document_id
-                    ),
-                    status=status,
-                    score=score,
-                    candidate_count=(
-                        candidate_count
-                    ),
-                )
+        if progress:
+            progress(f"[MATCHING/IMPORT] Concluído em {time.monotonic() - started_at:.1f}s")
 
         # =====================================================
         # Totais do banco
         # =====================================================
+
+        if progress:
+            progress("[IMPORT] Consultando totais do banco.")
 
         with transaction() as connection:
             database_counts = (
