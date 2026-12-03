@@ -130,8 +130,8 @@ class AgentWindow(QMainWindow):
         card_layout.setContentsMargins(24, 22, 24, 22)
         card_layout.setSpacing(15)
         self.status = QLabel()
-        self.pairing = QLabel(f"Pareamento: {self.runtime.client.settings.agent_id}")
-        self.identity = QLabel("Identidade: " + (self.runtime.identity or "Indisponível"))
+        self.pairing = QLabel(f"Agente: {self.runtime.client.settings.agent_id}")
+        self.identity = QLabel("Identidade SSW: " + (self.runtime.identity or "Indisponível"))
         self.version = QLabel(f"Versão: {INDIVIDUAL_AGENT_VERSION}")
         self.permissions = QLabel("Automações autorizadas: Indisponível")
         self.heartbeat = QLabel("Última comunicação: Indisponível")
@@ -211,7 +211,7 @@ class AgentWindow(QMainWindow):
         form.addRow(self.notifications)
         layout.addLayout(form)
         layout.addWidget(QLabel("A conexão SSW e suas credenciais de proxy são configuradas separadamente."))
-        logout_button = QPushButton("Sair da conta Nexus")
+        logout_button = QPushButton("Desvincular este computador")
         logout_button.clicked.connect(self.logout)
         layout.addWidget(logout_button)
         layout.addStretch()
@@ -334,7 +334,7 @@ class AgentWindow(QMainWindow):
 
     def _show_identity(self, identity):
         self.runtime.identity = identity
-        self.identity.setText("Identidade: " + (identity or "Indisponível"))
+        self.identity.setText("Identidade SSW: " + (identity or "Indisponível"))
 
     def _show_release(self, data):
         self.release_data = data if isinstance(data, dict) and data.get("available") else None
@@ -426,7 +426,7 @@ class AgentWindow(QMainWindow):
 
     def logout(self):
         if self.runtime.current_task:
-            QMessageBox.information(self, "Sair da conta", "Aguarde a conclusão da tarefa em andamento.")
+            QMessageBox.information(self, "Desvincular computador", "Aguarde a conclusão da tarefa em andamento.")
             return
         def work():
             self.runtime.stop_event.set()
@@ -438,13 +438,13 @@ class AgentWindow(QMainWindow):
                 if response.status_code not in (204, 401, 403):
                     response.raise_for_status()
                 self.runtime.config_path.unlink(missing_ok=True)
-                self.bridge.logout_result.emit(True, "Sessão Nexus encerrada.")
+                self.bridge.logout_result.emit(True, "Computador desvinculado do Nexus.")
             except Exception:
-                self.bridge.logout_result.emit(False, "Não foi possível confirmar o logout no servidor. Reinicie o agente para tentar novamente.")
+                self.bridge.logout_result.emit(False, "Não foi possível confirmar a desvinculação no servidor. Reinicie o agente para tentar novamente.")
         threading.Thread(target=work, name="nexus-logout", daemon=True).start()
 
     def _show_logout_result(self, completed, message):
-        QMessageBox.information(self, "Sair da conta Nexus", message)
+        QMessageBox.information(self, "Desvincular computador", message)
         if completed:
             self.quit()
 

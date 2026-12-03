@@ -235,19 +235,6 @@ def _interactive_pair(config_path: Path) -> dict:
     return result["config"]
 
 
-def _nexus_login(config_path: Path) -> dict:
-    from modules.local_agent.desktop_login import login_with_browser
-    from modules.local_agent.windows_proxy import ProxyResolutionError
-    try:
-        session = _proxy_session()
-    except ProxyResolutionError as exc:
-        from PySide6.QtWidgets import QMessageBox
-        logging.getLogger(__name__).warning("Nexus login proxy failed: %s", exc)
-        QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
-        raise
-    return login_with_browser(config_path, OFFICIAL_SERVER, session)
-
-
 def _finish_enrollment(config_path, pending, session, root=None):
     import json
     import time
@@ -259,7 +246,7 @@ def _finish_enrollment(config_path, pending, session, root=None):
         response.raise_for_status()
         result = response.json()
         if result["state"] == "ISSUED":
-            config = {"server_url":OFFICIAL_SERVER,"agent_id":result["agent_id"],"token_dpapi":protect_token(token),"tasks":result["tasks"]}
+            config = {"server_url":OFFICIAL_SERVER,"agent_id":result["agent_id"],"token_dpapi":protect_token(token),"tasks":result["tasks"],"identity":result.get("identity", "")}
             save_config(config_path, config)
             pending.unlink()
             return config
@@ -537,7 +524,7 @@ def main() -> int:
             expired = True
         if expired and not args.once:
             try:
-                config = _nexus_login(args.config)
+                config = _interactive_pair(args.config)
             except RuntimeError:
                 return 1
     elif args.config.with_name("enrollment.json").is_file():
@@ -552,7 +539,7 @@ def main() -> int:
             raise
     else:
         try:
-            config = _nexus_login(args.config)
+            config = _interactive_pair(args.config)
         except RuntimeError:
             return 1
     _apply_config(config)
