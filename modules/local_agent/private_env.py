@@ -26,6 +26,7 @@ def load_private_environment(
     project_root: Path | None = None,
     allowed_prefixes: tuple[str, ...] = (
         "NEXUS_LOCAL_AGENT_", "NEXUS_SSW_", "NEXUS_OP001_",
+        "NEXUS_AGENT_IDENTITY_",
     ),
     exclude_keys: frozenset[str] = frozenset(),
 ) -> Path:

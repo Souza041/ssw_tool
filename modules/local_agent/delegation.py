@@ -49,7 +49,8 @@ def delegation_enabled(task: str | None = None) -> bool:
 
 def individual_permission_ceiling(settings) -> frozenset[str]:
     """As allowlists são tetos de concessão para agentes individuais."""
-    if not settings.pairing_enabled:
+    identity_enabled = os.getenv("NEXUS_AGENT_IDENTITY_ENABLED", "false").strip().lower() in TRUE_VALUES
+    if not settings.pairing_enabled and not identity_enabled:
         return frozenset()
     available = {task for task in delegated_tasks() if delegation_enabled(task)} if delegation_enabled() else set()
     available.add("system.ping")
@@ -104,7 +105,8 @@ def enqueue_ssw_task(
     )
     if task in MANUAL_SSW_TASKS:
         identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
-        if not target_agent_id or target_agent_id in settings.tokens or repository.bound_agent(**identity) != target_agent_id:
+        if (not target_agent_id or target_agent_id in settings.tokens
+                or target_agent_id not in repository.bound_agents(**identity)):
             raise RuntimeError("A tarefa exige o agente individual vinculado à sessão SSW.")
         state = repository.session_status(
             agent_id=target_agent_id, session_binding=clean_payload["session_binding"],
@@ -116,7 +118,8 @@ def enqueue_ssw_task(
             raise RuntimeError("O agente não anunciou suporte para esta automação. Verifique a versão instalada.")
     if task == GCE_QUERY_TASK:
         identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
-        bound_agent = repository.bound_agent(**identity)
+        bound_agents = repository.bound_agents(**identity)
+        bound_agent = target_agent_id if target_agent_id in bound_agents else None
         if bound_agent is None and target_agent_id in settings.tokens:
             try:
                 bound_agent = remote_auth_agent_for(settings, **identity)
@@ -131,7 +134,7 @@ def enqueue_ssw_task(
             authorized_tasks = settings.agent_tasks.get(
                 target_agent_id, frozenset()
             )
-        elif settings.pairing_enabled:
+        else:
             paired_ceiling = individual_permission_ceiling(settings)
             dynamic_tasks = repository.dynamic_agent_tasks(
                 agent_id=target_agent_id
@@ -141,8 +144,6 @@ def enqueue_ssw_task(
                 individual_task_grants(frozenset(dynamic_tasks or ()))
                 & paired_ceiling
             )
-        else:
-            authorized_tasks = frozenset()
 
         if task not in authorized_tasks:
             raise RuntimeError(

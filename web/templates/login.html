@@ -9,6 +9,7 @@
   <div class="auth-fields"><div><label for="dominio">Domínio</label><input id="dominio" name="dominio" value="ROD" required></div><div><label for="unidade">Unidade</label><input id="unidade" name="unidade" value="CWB" required></div></div>
   {% if not browser_auth %}<label for="cpf">CPF</label><input id="cpf" name="cpf" inputmode="numeric" maxlength="14" placeholder="000.000.000-00" autocomplete="off" required>{% endif %}
   <label for="usuario">Usuário</label><input id="usuario" name="usuario" autocomplete="username" required placeholder="Seu usuário SSW">
+  {% if browser_auth %}<label for="agent_id">Agente de destino (se houver mais de um computador)</label><input id="agent_id" name="agent_id" autocomplete="off" placeholder="Identificador exibido no aplicativo Nexus">{% endif %}
   {% if not browser_auth %}<label for="senha">Senha</label><div class="password-wrap"><input id="senha" name="senha" type="password" autocomplete="current-password" required placeholder="Sua senha"><button class="show-password" type="button" id="show-password" aria-label="Mostrar senha">Mostrar</button></div>{% endif %}
   <button class="auth-submit" type="submit" id="submit-login">{% if browser_auth %}Abrir login oficial{% else %}Entrar no ambiente{% endif %} <span>→</span></button>
   </form><div class="auth-footnote">Acesso restrito a usuários autorizados.</div>

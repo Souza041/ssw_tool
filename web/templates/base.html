@@ -301,7 +301,7 @@
         </div>
         {% if request.session.get("ssw_session_id") %}
         <div class="nexus-nav-group"><div class="nexus-nav-label">MONITORAMENTO</div>
-          {% if is_admin|default(false) %}<a href="/admin/agent-manager">◉ <span>Nexus Agent Manager</span></a>{% endif %}
+          {% if is_admin|default(false) %}<a href="/admin/agent-manager">◉ <span>Nexus Access Center</span></a>{% endif %}
           {% if is_admin|default(false) %}<a href="/admin/agent-releases">◉ <span>Agent Release Center</span></a>{% endif %}
           {% if is_admin|default(false) %}<a href="/admin/observabilidade" data-nexus-path="/admin/observabilidade">◉ <span>Observabilidade geral</span></a>{% endif %}
           {% if request.session.get("oc73_observabilidade") %}

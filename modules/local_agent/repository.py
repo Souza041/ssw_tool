@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -12,6 +13,7 @@ import threading
 import re
 from typing import Any, Iterator
 import uuid
+from urllib.parse import urlsplit
 
 from modules.local_agent.contracts import (
     checked_json_object,
@@ -24,6 +26,7 @@ from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS,
     MANUAL_ARTIFACT_KIND, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
 )
+from modules.local_agent.nexus_identity import hash_password, verify_password
 
 
 _schema_lock = threading.Lock()
@@ -196,6 +199,63 @@ class LocalAgentRepository:
                     revoked_at TEXT,
                     FOREIGN KEY(agent_id) REFERENCES local_agent_credentials(agent_id)
                 );
+                CREATE TABLE IF NOT EXISTS local_agent_identity_permissions (
+                    identity_key TEXT PRIMARY KEY,
+                    tasks_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_agent_identity_agents (
+                    identity_key TEXT NOT NULL,
+                    agent_id TEXT NOT NULL UNIQUE REFERENCES local_agent_credentials(agent_id),
+                    created_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    PRIMARY KEY(identity_key, agent_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_agent_identity_agents_identity
+                    ON local_agent_identity_agents(identity_key, revoked_at);
+                CREATE TABLE IF NOT EXISTS local_agent_permission_migration_conflicts (
+                    identity_key TEXT PRIMARY KEY,
+                    observed_json TEXT NOT NULL,
+                    intersection_json TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_agent_nexus_accounts (
+                    identity_key TEXT PRIMARY KEY,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    disabled_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS local_agent_login_flows (
+                    request_id TEXT PRIMARY KEY,
+                    code_challenge TEXT NOT NULL,
+                    callback_url TEXT NOT NULL,
+                    machine_name TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    identity_key TEXT,
+                    code_hash TEXT,
+                    consumed_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_agent_login_flows_rate
+                    ON local_agent_login_flows(source, created_at);
+                CREATE TABLE IF NOT EXISTS local_agent_login_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    identity_key TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    succeeded INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_local_agent_login_audit_rate
+                    ON local_agent_login_audit(identity_key, source, occurred_at);
+                CREATE TABLE IF NOT EXISTS local_agent_access_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    occurred_at TEXT NOT NULL,
+                    identity_key TEXT NOT NULL,
+                    agent_id TEXT,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS local_agent_pairings (
                     code_hash TEXT PRIMARY KEY,
                     identity_key TEXT NOT NULL,
@@ -260,6 +320,9 @@ class LocalAgentRepository:
                 db.execute("ALTER TABLE local_agent_agents ADD COLUMN agent_version TEXT")
             if "permission_ack" not in agent_columns:
                 db.execute("ALTER TABLE local_agent_agents ADD COLUMN permission_ack TEXT")
+            credential_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_agent_credentials)")}
+            if "expires_at" not in credential_columns:
+                db.execute("ALTER TABLE local_agent_credentials ADD COLUMN expires_at TEXT")
             db.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_local_agent_jobs_idempotency
                 ON local_agent_jobs(idempotency_key)
@@ -269,6 +332,45 @@ class LocalAgentRepository:
                 CREATE INDEX IF NOT EXISTS idx_local_agent_jobs_concurrency
                 ON local_agent_jobs(concurrency_key, status)
             """)
+            self._migrate_identity_permissions(db)
+
+    @staticmethod
+    def _migrate_identity_permissions(db: sqlite3.Connection) -> None:
+        """Idempotently seed identity grants with the intersection of active legacy grants."""
+        rows = db.execute("""
+            WITH memberships AS (
+                SELECT identity_key,agent_id,created_at FROM local_agent_user_bindings
+                    WHERE revoked_at IS NULL
+                UNION
+                SELECT identity_key,agent_id,created_at FROM local_agent_identity_agents
+                    WHERE revoked_at IS NULL
+            )
+            SELECT b.identity_key,b.agent_id,c.tasks_json,b.created_at
+            FROM memberships b JOIN local_agent_credentials c ON c.agent_id=b.agent_id
+            WHERE c.revoked_at IS NULL ORDER BY b.identity_key,b.agent_id
+        """).fetchall()
+        groups: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            groups.setdefault(row["identity_key"], []).append(row)
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_identity_agents
+                    (identity_key,agent_id,created_at) VALUES (?,?,?)
+            """, (row["identity_key"], row["agent_id"], row["created_at"]))
+        for identity, agents in groups.items():
+            observed = [set(json.loads(row["tasks_json"])) for row in agents]
+            common = set.intersection(*observed)
+            timestamp = utc_text(utc_now())
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_identity_permissions
+                    (identity_key,tasks_json,updated_at) VALUES (?,?,?)
+            """, (identity, json.dumps(sorted(common)), timestamp))
+            if any(tasks != common for tasks in observed):
+                db.execute("""
+                    INSERT OR IGNORE INTO local_agent_permission_migration_conflicts
+                        (identity_key,observed_json,intersection_json,occurred_at)
+                    VALUES (?,?,?,?)
+                """, (identity, json.dumps([sorted(tasks) for tasks in observed]),
+                      json.dumps(sorted(common)), timestamp))
 
     @staticmethod
     def _nonce_hash(key_id: str, nonce: str) -> str:
@@ -1039,6 +1141,187 @@ class LocalAgentRepository:
             raise ValueError("Identidade de pareamento inválida.")
         return "/".join(parts)
 
+    def provision_nexus_account(self, *, identity_key: str, password: str) -> None:
+        identity = self._identity_key(identity_key)
+        encoded = hash_password(password)
+        timestamp = utc_text(utc_now())
+        with self._transaction(immediate=True) as db:
+            existed = db.execute("SELECT 1 FROM local_agent_nexus_accounts WHERE identity_key=?",
+                                 (identity,)).fetchone() is not None
+            db.execute("""
+                INSERT INTO local_agent_nexus_accounts (identity_key,password_hash,created_at)
+                VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET password_hash=excluded.password_hash
+            """, (identity, encoded, timestamp))
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_identity_permissions
+                    (identity_key,tasks_json,updated_at) VALUES (?, '[]', ?)
+            """, (identity, timestamp))
+            db.execute("""
+                INSERT INTO local_agent_access_audit
+                    (occurred_at,identity_key,agent_id,actor,action)
+                VALUES (?,?,NULL,'vps-admin',?)
+            """, (timestamp, identity, "reset-password" if existed else "provision-account"))
+
+    def set_nexus_account_disabled(self, *, identity_key: str, disabled: bool,
+                                   actor: str = "vps-admin") -> bool:
+        identity = self._identity_key(identity_key)
+        timestamp = utc_text(utc_now()) if disabled else None
+        with self._transaction(immediate=True) as db:
+            result = db.execute("""
+                UPDATE local_agent_nexus_accounts SET disabled_at=? WHERE identity_key=?
+            """, (timestamp, identity))
+            if result.rowcount and disabled:
+                db.execute("""
+                    UPDATE local_agent_jobs SET status='CANCELLED', cancellation_requested=1,
+                        finished_at=?, updated_at=?
+                    WHERE status='QUEUED' AND target_agent_id IN (
+                        SELECT agent_id FROM local_agent_identity_agents
+                        WHERE identity_key=? AND revoked_at IS NULL
+                    )
+                """, (timestamp, timestamp, identity))
+            if result.rowcount:
+                db.execute("""
+                    INSERT INTO local_agent_access_audit
+                        (occurred_at,identity_key,agent_id,actor,action)
+                    VALUES (?,?,NULL,?,?)
+                """, (utc_text(utc_now()), identity, actor[:120],
+                      "disable" if disabled else "enable"))
+        return result.rowcount == 1
+
+    @staticmethod
+    def _checked_callback(value: str) -> str:
+        parsed = urlsplit(value)
+        if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
+                or parsed.username or parsed.password or parsed.path != "/callback"
+                or parsed.query or parsed.fragment or not parsed.port
+                or not 1024 <= parsed.port <= 65535):
+            raise ValueError("Callback local inválido.")
+        return value
+
+    def start_nexus_login(self, *, challenge: str, callback_url: str,
+                          machine_name: str, source: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
+            raise ValueError("Desafio de login inválido.")
+        callback = self._checked_callback(callback_url)
+        machine = re.sub(r"[^A-Za-z0-9._-]", "-", machine_name)[:64] or "windows"
+        now = utc_now()
+        request_id = secrets.token_urlsafe(32)
+        with self._transaction(immediate=True) as db:
+            count = db.execute("""
+                SELECT COUNT(*) FROM local_agent_login_flows
+                WHERE source=? AND created_at>=?
+            """, (source, utc_text(now - timedelta(minutes=10)))).fetchone()[0]
+            if count >= 30:
+                raise RuntimeError("Limite temporário de login excedido.")
+            db.execute("""
+                INSERT INTO local_agent_login_flows
+                    (request_id,code_challenge,callback_url,machine_name,source,created_at,expires_at)
+                VALUES (?,?,?,?,?,?,?)
+            """, (request_id, challenge, callback, machine, source,
+                  utc_text(now), utc_text(now + timedelta(minutes=5))))
+        return request_id
+
+    def nexus_login_available(self, request_id: str) -> bool:
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT 1 FROM local_agent_login_flows
+                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
+                  AND code_hash IS NULL
+            """, (request_id, utc_text(utc_now()))).fetchone()
+        return row is not None
+
+    def authorize_nexus_login(self, *, request_id: str, identity_key: str,
+                              password: str, source: str) -> tuple[str, str]:
+        identity = self._identity_key(identity_key)
+        now = utc_now()
+        with self._transaction(immediate=True) as db:
+            count = db.execute("""
+                SELECT COUNT(*) FROM local_agent_login_audit
+                WHERE identity_key=? AND succeeded=0 AND occurred_at>=?
+            """, (identity, utc_text(now - timedelta(minutes=15)))).fetchone()[0]
+            if count >= 5:
+                raise RuntimeError("Limite temporário de tentativas excedido.")
+            flow = db.execute("""
+                SELECT callback_url FROM local_agent_login_flows
+                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
+                  AND code_hash IS NULL
+            """, (request_id, utc_text(now))).fetchone()
+            account = db.execute("""
+                SELECT password_hash FROM local_agent_nexus_accounts
+                WHERE identity_key=? AND disabled_at IS NULL
+            """, (identity,)).fetchone()
+            valid = bool(flow and account and verify_password(password, account["password_hash"]))
+            db.execute("""
+                INSERT INTO local_agent_login_audit
+                    (identity_key,source,occurred_at,succeeded) VALUES (?,?,?,?)
+            """, (identity, source[:128], utc_text(now), int(valid)))
+            if valid:
+                code = secrets.token_urlsafe(32)
+                db.execute("""
+                    UPDATE local_agent_login_flows SET identity_key=?, code_hash=?
+                    WHERE request_id=? AND code_hash IS NULL
+                """, (identity, hashlib.sha256(code.encode()).hexdigest(), request_id))
+                result = (flow["callback_url"], code)
+            else:
+                result = None
+        if result is None:
+            raise PermissionError("Credenciais Nexus inválidas.")
+        return result
+
+    def consume_nexus_login(self, *, request_id: str, code: str, verifier: str) -> dict[str, Any]:
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", verifier)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", code)):
+            raise PermissionError("Código de login inválido.")
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        now = utc_now()
+        timestamp = utc_text(now)
+        with self._transaction(immediate=True) as db:
+            flow = db.execute("""
+                SELECT code_challenge,code_hash,identity_key,machine_name
+                FROM local_agent_login_flows
+                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
+            """, (request_id, timestamp)).fetchone()
+            if (flow is None or not flow["code_hash"] or flow["code_challenge"] != challenge
+                    or not secrets.compare_digest(flow["code_hash"], hashlib.sha256(code.encode()).hexdigest())):
+                raise PermissionError("Código de login inválido ou expirado.")
+            account = db.execute("""
+                SELECT 1 FROM local_agent_nexus_accounts
+                WHERE identity_key=? AND disabled_at IS NULL
+            """, (flow["identity_key"],)).fetchone()
+            if account is None:
+                raise PermissionError("Conta Nexus indisponível.")
+            agent_id = "windows-" + secrets.token_hex(12)
+            token = secrets.token_urlsafe(48)
+            tasks = db.execute("""
+                SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?
+            """, (flow["identity_key"],)).fetchone()
+            if tasks is None:
+                raise PermissionError("Conta sem política de acesso.")
+            db.execute("""
+                INSERT INTO local_agent_credentials
+                    (agent_id,token_hash,tasks_json,machine_name,created_at,expires_at)
+                VALUES (?,?,?,?,?,?)
+            """, (agent_id, hashlib.sha256(token.encode()).hexdigest(), tasks["tasks_json"],
+                  flow["machine_name"], timestamp, utc_text(now + timedelta(days=30))))
+            db.execute("""
+                INSERT INTO local_agent_identity_agents (identity_key,agent_id,created_at)
+                VALUES (?,?,?)
+            """, (flow["identity_key"], agent_id, timestamp))
+            db.execute("""
+                UPDATE local_agent_login_flows SET consumed_at=? WHERE request_id=? AND consumed_at IS NULL
+            """, (timestamp, request_id))
+        return {"agent_id": agent_id, "token": token, "identity": flow["identity_key"],
+                "tasks": json.loads(tasks["tasks_json"]), "expires_at": utc_text(now + timedelta(days=30))}
+
+    def logout_dynamic_agent(self, agent_id: str) -> bool:
+        with self._connect() as db:
+            active = db.execute("""
+                SELECT 1 FROM local_agent_jobs WHERE agent_id=? AND status='LEASED' LIMIT 1
+            """, (agent_id,)).fetchone()
+        if active:
+            raise RuntimeError("Aguarde a conclusão da tarefa antes de sair.")
+        return self.revoke_agent(agent_id)
+
     def request_enrollment(self, *, usuario, machine_name, token, source):
         identity = self._identity_key(f"rod/{usuario}")
         machine = re.sub(r"[^A-Za-z0-9._-]", "-", machine_name)[:64] or "windows"
@@ -1091,6 +1374,8 @@ class LocalAgentRepository:
             agent = 'windows-' + secrets.token_hex(12)
             db.execute("INSERT INTO local_agent_credentials (agent_id,token_hash,tasks_json,machine_name,created_at) VALUES (?,?,?,?,?)", (agent,digest,json.dumps(checked),row['machine_name'],now))
             db.execute("INSERT INTO local_agent_user_bindings (identity_key,agent_id,created_at) VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET agent_id=excluded.agent_id,created_at=excluded.created_at,revoked_at=NULL WHERE local_agent_user_bindings.revoked_at IS NOT NULL", (row['identity_key'],agent,now))
+            db.execute("INSERT OR IGNORE INTO local_agent_identity_permissions (identity_key,tasks_json,updated_at) VALUES (?,?,?)", (row['identity_key'], json.dumps(checked), now))
+            db.execute("INSERT INTO local_agent_identity_agents (identity_key,agent_id,created_at) VALUES (?,?,?)", (row['identity_key'],agent,now))
             db.execute("UPDATE local_agent_enrollment SET state='ISSUED',agent_id=? WHERE id=?", (agent,ref))
             return {"state":"ISSUED","agent_id":agent,"tasks":checked}
 
@@ -1098,9 +1383,11 @@ class LocalAgentRepository:
         with self._connect() as db:
             requests = db.execute("SELECT id,identity_key,machine_name,created_at,expires_at,state,decided_by,decided_at FROM local_agent_enrollment ORDER BY created_at DESC LIMIT 200").fetchall()
             agents = db.execute("""
-                SELECT c.agent_id, c.machine_name, c.revoked_at, c.tasks_json, b.identity_key,
+                SELECT c.agent_id, c.machine_name, c.revoked_at, c.tasks_json,
+                       COALESCE(m.identity_key,b.identity_key) AS identity_key,
                        a.last_seen_at, a.capabilities_json, a.agent_version, a.permission_ack
                 FROM local_agent_credentials c
+                LEFT JOIN local_agent_identity_agents m ON m.agent_id=c.agent_id
                 LEFT JOIN local_agent_user_bindings b ON b.agent_id=c.agent_id
                 LEFT JOIN local_agent_agents a ON a.agent_id=c.agent_id
                 ORDER BY c.created_at DESC LIMIT 200
@@ -1110,11 +1397,22 @@ class LocalAgentRepository:
     @staticmethod
     def _active_binding(db: sqlite3.Connection, agent_id: str) -> sqlite3.Row | None:
         return db.execute("""
-            SELECT c.tasks_json, c.token_hash, b.identity_key
+            SELECT COALESCE(p.tasks_json,c.tasks_json) AS tasks_json,
+                   c.token_hash, COALESCE(m.identity_key,b.identity_key) AS identity_key
             FROM local_agent_credentials c
-            JOIN local_agent_user_bindings b ON b.agent_id=c.agent_id
-            WHERE c.agent_id=? AND c.revoked_at IS NULL AND b.revoked_at IS NULL
-        """, (agent_id,)).fetchone()
+            LEFT JOIN local_agent_identity_agents m
+                ON m.agent_id=c.agent_id AND m.revoked_at IS NULL
+            LEFT JOIN local_agent_user_bindings b
+                ON b.agent_id=c.agent_id AND b.revoked_at IS NULL
+            LEFT JOIN local_agent_identity_permissions p
+                ON p.identity_key=COALESCE(m.identity_key,b.identity_key)
+            LEFT JOIN local_agent_nexus_accounts a
+                ON a.identity_key=COALESCE(m.identity_key,b.identity_key)
+            WHERE c.agent_id=? AND c.revoked_at IS NULL
+              AND (c.expires_at IS NULL OR c.expires_at>=?)
+              AND (m.agent_id IS NOT NULL OR b.agent_id IS NOT NULL)
+              AND (a.identity_key IS NULL OR a.disabled_at IS NULL)
+        """, (agent_id, utc_text(utc_now()))).fetchone()
 
     @staticmethod
     def _effective_tasks(row, ceiling: frozenset[str]) -> frozenset[str]:
@@ -1160,8 +1458,19 @@ class LocalAgentRepository:
                 updated.discard(task)
                 if task == GCE_QUERY_TASK:
                     updated.discard(GCE_PIPELINE_TASK)
-            db.execute("UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id=?",
-                       (json.dumps(sorted(updated)), agent_id))
+            updated_json = json.dumps(sorted(updated))
+            db.execute("""
+                INSERT INTO local_agent_identity_permissions (identity_key,tasks_json,updated_at)
+                VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET
+                    tasks_json=excluded.tasks_json, updated_at=excluded.updated_at
+            """, (identity_key, updated_json, timestamp))
+            # Keep legacy 0.2.7 credentials in sync during the transition.
+            db.execute("""
+                UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id IN (
+                    SELECT agent_id FROM local_agent_identity_agents WHERE identity_key=? AND revoked_at IS NULL
+                    UNION SELECT agent_id FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL
+                )
+            """, (updated_json, identity_key, identity_key))
             db.execute("""
                 INSERT INTO local_agent_permission_audit (occurred_at, agent_id, identity_key, actor, task, action)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -1171,9 +1480,83 @@ class LocalAgentRepository:
                     UPDATE local_agent_jobs
                     SET status='CANCELLED', cancellation_requested=1, finished_at=?, updated_at=?,
                         error_message='Permissão removida no Agent Manager.'
-                    WHERE status='QUEUED' AND target_agent_id=? AND task=?
-                """, (timestamp, timestamp, agent_id, task))
+                    WHERE status='QUEUED' AND task=? AND target_agent_id IN (
+                        SELECT agent_id FROM local_agent_identity_agents WHERE identity_key=? AND revoked_at IS NULL
+                        UNION SELECT agent_id FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL
+                    )
+                """, (timestamp, timestamp, task, identity_key, identity_key))
         return True
+
+    def change_identity_permission(self, *, identity_key: str, actor: str,
+                                   task: str, grant: bool, ceiling: frozenset[str]) -> bool:
+        identity_key = self._identity_key(identity_key)
+        checked_task(task)
+        if grant and task not in ceiling:
+            raise ValueError("Tarefa fora das allowlists para agentes individuais.")
+        timestamp = utc_text(utc_now())
+        with self._transaction(immediate=True) as db:
+            row = db.execute("""
+                SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?
+            """, (identity_key,)).fetchone()
+            if row is None:
+                raise LookupError("Identidade Nexus desconhecida.")
+            tasks = set(json.loads(row["tasks_json"]))
+            if (task in tasks) == grant:
+                return False
+            if grant:
+                tasks.add(task)
+            else:
+                tasks.discard(task)
+                if task == GCE_QUERY_TASK:
+                    tasks.discard(GCE_PIPELINE_TASK)
+            updated = json.dumps(sorted(tasks))
+            db.execute("""
+                UPDATE local_agent_identity_permissions SET tasks_json=?,updated_at=?
+                WHERE identity_key=?
+            """, (updated, timestamp, identity_key))
+            db.execute("""
+                UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id IN (
+                    SELECT agent_id FROM local_agent_identity_agents WHERE identity_key=? AND revoked_at IS NULL
+                    UNION SELECT agent_id FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL
+                )
+            """, (updated, identity_key, identity_key))
+            db.execute("""
+                INSERT INTO local_agent_permission_audit
+                    (occurred_at,agent_id,identity_key,actor,task,action)
+                VALUES (?, '*', ?, ?, ?, ?)
+            """, (timestamp, identity_key, actor[:120], task, "grant" if grant else "remove"))
+            if not grant:
+                db.execute("""
+                    UPDATE local_agent_jobs SET status='CANCELLED',cancellation_requested=1,
+                        finished_at=?,updated_at=?,error_message='Permissão removida no Access Center.'
+                    WHERE status='QUEUED' AND task=? AND target_agent_id IN (
+                        SELECT agent_id FROM local_agent_identity_agents WHERE identity_key=? AND revoked_at IS NULL
+                        UNION SELECT agent_id FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL
+                    )
+                """, (timestamp, timestamp, task, identity_key, identity_key))
+        return True
+
+    def identity_access_overview(self) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("""
+                SELECT p.identity_key,p.tasks_json,p.updated_at,a.disabled_at,
+                       (a.identity_key IS NOT NULL) AS has_account,
+                       COUNT(DISTINCT m.agent_id) AS agent_count
+                FROM local_agent_identity_permissions p
+                LEFT JOIN local_agent_identity_agents m
+                    ON m.identity_key=p.identity_key AND m.revoked_at IS NULL
+                LEFT JOIN local_agent_nexus_accounts a ON a.identity_key=p.identity_key
+                GROUP BY p.identity_key ORDER BY p.identity_key
+            """).fetchall()
+        return [{**dict(row), "permissions": json.loads(row["tasks_json"])} for row in rows]
+
+    def access_audit(self) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("""
+                SELECT occurred_at,identity_key,agent_id,actor,action
+                FROM local_agent_access_audit ORDER BY id DESC LIMIT 100
+            """).fetchall()
+        return [dict(row) for row in rows]
 
     def permission_audit(self) -> list[dict[str, Any]]:
         with self._connect() as db:
@@ -1266,6 +1649,14 @@ class LocalAgentRepository:
                     identity_key, agent_id, created_at
                 ) VALUES (?, ?, ?)
             """, (pairing["identity_key"], agent_id, timestamp))
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_identity_permissions
+                    (identity_key,tasks_json,updated_at) VALUES (?,?,?)
+            """, (pairing["identity_key"], json.dumps(sorted(tasks)), timestamp))
+            db.execute("""
+                INSERT INTO local_agent_identity_agents (identity_key,agent_id,created_at)
+                VALUES (?,?,?)
+            """, (pairing["identity_key"], agent_id, timestamp))
             db.execute(
                 "UPDATE local_agent_pairings SET used_at=? WHERE code_hash=? AND used_at IS NULL",
                 (timestamp, code_hash),
@@ -1282,6 +1673,42 @@ class LocalAgentRepository:
             return None
         return frozenset(json.loads(row["tasks_json"]))
 
+    def agent_access_active(self, agent_id: str) -> bool:
+        with self._connect() as db:
+            return self._active_binding(db, agent_id) is not None
+
+    def agent_revoked_or_disabled(self, *, agent_id: str, token: str) -> bool:
+        if not token:
+            return False
+        supplied = hashlib.sha256(token.encode()).hexdigest()
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT c.token_hash,c.revoked_at,a.disabled_at
+                FROM local_agent_credentials c
+                LEFT JOIN local_agent_identity_agents m ON m.agent_id=c.agent_id
+                LEFT JOIN local_agent_user_bindings b ON b.agent_id=c.agent_id
+                LEFT JOIN local_agent_nexus_accounts a
+                    ON a.identity_key=COALESCE(m.identity_key,b.identity_key)
+                WHERE c.agent_id=?
+            """, (agent_id,)).fetchone()
+        return bool(row and secrets.compare_digest(supplied, row["token_hash"])
+                    and (row["revoked_at"] or row["disabled_at"]))
+
+    def authenticate_existing_lease(self, *, agent_id: str, token: str,
+                                    job_id: str, lease_token: str) -> bool:
+        if not token or not lease_token:
+            return False
+        supplied = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT c.token_hash,j.lease_token FROM local_agent_credentials c
+                JOIN local_agent_jobs j ON j.agent_id=c.agent_id
+                WHERE c.agent_id=? AND j.id=? AND j.status='LEASED'
+                  AND j.lease_expires_at>=?
+            """, (agent_id, job_id, utc_text(utc_now()))).fetchone()
+        return bool(row and secrets.compare_digest(supplied, row["token_hash"])
+                    and secrets.compare_digest(lease_token, row["lease_token"]))
+
     def dynamic_agent_proof_secret(self, agent_id: str) -> str | None:
         with self._connect() as db:
             row = db.execute("""
@@ -1296,15 +1723,7 @@ class LocalAgentRepository:
         import json
 
         with self._connect() as db:
-            row = db.execute("""
-                SELECT c.tasks_json
-                FROM local_agent_credentials c
-                JOIN local_agent_user_bindings b
-                    ON b.agent_id = c.agent_id
-                WHERE c.agent_id = ?
-                    AND c.revoked_at IS NULL
-                    AND b.revoked_at IS NULL
-            """, (agent_id,)).fetchone()
+            row = self._active_binding(db, agent_id)
 
         if row is None:
             return None
@@ -1323,26 +1742,51 @@ class LocalAgentRepository:
         return frozenset(tasks)
 
     def bound_agent(self, *, dominio: str, usuario: str) -> str | None:
+        agents = self.bound_agents(dominio=dominio, usuario=usuario)
+        return agents[0] if len(agents) == 1 else None
+
+    def bound_agents(self, *, dominio: str, usuario: str) -> list[str]:
         identity_key = self._identity_key(f"{dominio}/{usuario}")
         with self._connect() as db:
-            row = db.execute("""
-                SELECT b.agent_id FROM local_agent_user_bindings b
-                JOIN local_agent_credentials c ON c.agent_id=b.agent_id
-                WHERE b.identity_key=? AND b.revoked_at IS NULL AND c.revoked_at IS NULL
-            """, (identity_key,)).fetchone()
-        return str(row["agent_id"]) if row is not None else None
+            rows = db.execute("""
+                SELECT DISTINCT c.agent_id FROM local_agent_credentials c
+                LEFT JOIN local_agent_identity_agents m
+                    ON m.agent_id=c.agent_id AND m.revoked_at IS NULL
+                LEFT JOIN local_agent_user_bindings b
+                    ON b.agent_id=c.agent_id AND b.revoked_at IS NULL
+                LEFT JOIN local_agent_nexus_accounts a
+                    ON a.identity_key=COALESCE(m.identity_key,b.identity_key)
+                WHERE COALESCE(m.identity_key,b.identity_key)=?
+                  AND c.revoked_at IS NULL
+                  AND (c.expires_at IS NULL OR c.expires_at>=?)
+                  AND (a.identity_key IS NULL OR a.disabled_at IS NULL)
+                ORDER BY c.agent_id
+            """, (identity_key, utc_text(utc_now()))).fetchall()
+        return [str(row["agent_id"]) for row in rows]
 
-    def revoke_agent(self, agent_id: str, *, now: datetime | None = None) -> bool:
+    def revoke_agent(self, agent_id: str, *, now: datetime | None = None,
+                     actor: str | None = None) -> bool:
         timestamp = utc_text(now or utc_now())
         with self._transaction(immediate=True) as db:
+            binding = self._active_binding(db, agent_id)
             updated = db.execute("""
                 UPDATE local_agent_credentials SET revoked_at=?
                 WHERE agent_id=? AND revoked_at IS NULL
             """, (timestamp, agent_id))
             if updated.rowcount != 1:
                 return False
+            if actor and binding:
+                db.execute("""
+                    INSERT INTO local_agent_access_audit
+                        (occurred_at,identity_key,agent_id,actor,action)
+                    VALUES (?,?,?,?, 'revoke-agent')
+                """, (timestamp, binding["identity_key"], agent_id, actor[:120]))
             db.execute("""
                 UPDATE local_agent_user_bindings SET revoked_at=?
+                WHERE agent_id=? AND revoked_at IS NULL
+            """, (timestamp, agent_id))
+            db.execute("""
+                UPDATE local_agent_identity_agents SET revoked_at=?
                 WHERE agent_id=? AND revoked_at IS NULL
             """, (timestamp, agent_id))
             db.execute("""

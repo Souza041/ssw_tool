@@ -183,6 +183,7 @@ class ServerSettings:
 
 def load_server_settings() -> ServerSettings:
     enabled = _enabled("NEXUS_LOCAL_AGENT_ENABLED", False)
+    nexus_identity_enabled = _enabled("NEXUS_AGENT_IDENTITY_ENABLED", False)
     tokens = _tokens(os.getenv("NEXUS_LOCAL_AGENT_TOKENS_JSON", "{}"))
     allowed_tasks = _tasks(os.getenv("NEXUS_LOCAL_AGENT_ALLOWED_TASKS", "system.ping"))
     agent_tasks = _agent_tasks(
@@ -260,7 +261,7 @@ def load_server_settings() -> ServerSettings:
             "NEXUS_SSW_REMOTE_AUTH_MAX_PENDING", 50, 1, 500
         ),
     )
-    if settings.enabled and not settings.tokens:
+    if settings.enabled and not settings.tokens and not nexus_identity_enabled:
         raise LocalAgentConfigurationError(
             "Local Agent habilitado sem tokens de agentes configurados."
         )
@@ -306,7 +307,7 @@ def load_server_settings() -> ServerSettings:
             and AGENT_ID_RE.fullmatch(settings.remote_auth_agent_id) is not None
             and settings.remote_auth_agent_id in settings.tokens
         )
-        if not settings.remote_auth_bindings and not legacy_agent_valid:
+        if not settings.remote_auth_bindings and not legacy_agent_valid and not nexus_identity_enabled:
             raise LocalAgentConfigurationError(
                 "Autenticação remota exige vínculos usuário/agente ou agente legado válido."
             )
@@ -323,7 +324,7 @@ def remote_auth_agent_for(settings: ServerSettings, *, dominio: str, usuario: st
         return agent_id
     if settings.pairing_enabled:
         raise LookupError("Usuário sem computador Nexus autorizado.")
-    if settings.remote_auth_agent_id:
+    if settings.remote_auth_agent_id and settings.remote_auth_agent_id in settings.tokens:
         return settings.remote_auth_agent_id
     raise LookupError("Usuário sem computador Nexus autorizado.")
 

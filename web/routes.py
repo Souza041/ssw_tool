@@ -129,6 +129,7 @@ def login_run(
     usuario: str = Form(...),
     senha: str = Form(""),
     unidade: str = Form(...),
+    agent_id: str = Form(""),
     login_csrf: str = Form(""),
 ):
     try:
@@ -151,8 +152,15 @@ def login_run(
                 max_result_bytes=settings.max_result_bytes,
                 max_log_bytes=settings.max_log_bytes,
             )
-            agent_id = repository.bound_agent(dominio=dominio, usuario=usuario)
-            if agent_id is None:
+            eligible_agents = repository.bound_agents(dominio=dominio, usuario=usuario)
+            if agent_id:
+                if agent_id not in eligible_agents:
+                    raise PermissionError("Agente de destino não pertence a esta identidade.")
+            elif len(eligible_agents) == 1:
+                agent_id = eligible_agents[0]
+            elif len(eligible_agents) > 1:
+                raise ValueError("Informe o identificador do agente de destino exibido no aplicativo.")
+            else:
                 agent_id = remote_auth_agent_for(
                     settings, dominio=dominio, usuario=usuario
                 )

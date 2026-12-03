@@ -5,7 +5,9 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import os
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import Form, APIRouter, Header, HTTPException, Path as ApiPath, Query, Request, UploadFile, File
 from pydantic import BaseModel, ConfigDict, Field
@@ -184,6 +186,8 @@ def _agent(
         return agent_id, tasks - MANUAL_SSW_TASKS
     dynamic_tasks = repository.authenticate_dynamic_agent(agent_id=agent_id, token=token)
     if not token or dynamic_tasks is None:
+        if repository.agent_revoked_or_disabled(agent_id=agent_id, token=token):
+            raise HTTPException(status_code=403, detail="Acesso do agente revogado.")
         raise HTTPException(status_code=401, detail="Credenciais do agente inválidas ou revogadas.")
     return agent_id, individual_task_grants(dynamic_tasks) & individual_permission_ceiling(settings)
 
@@ -196,6 +200,22 @@ def _agent_context(
     repository = _repository(settings)
     authenticated_id, tasks = _agent(settings, repository, agent_id, authorization)
     return settings, repository, authenticated_id, tasks
+
+
+def _lease_agent_context(agent_id: str, authorization: str,
+                         job_id: str, lease_token: str):
+    try:
+        return _agent_context(agent_id, authorization)
+    except HTTPException as exc:
+        if exc.status_code not in (401, 403) or not AGENT_ID_RE.fullmatch(agent_id):
+            raise
+        settings = _settings()
+        repo = _repository(settings)
+        token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+        if not repo.authenticate_existing_lease(agent_id=agent_id, token=token,
+                                                job_id=job_id, lease_token=lease_token):
+            raise
+        return settings, repo, agent_id, frozenset()
 
 
 def _bootstrap_context(request: Request):
@@ -359,7 +379,7 @@ async def upload_gce_report(
     digest: str = Header(alias="X-Nexus-SHA256", pattern=r"^[a-f0-9]{64}$"),
 ):
     _, repository, agent_id, _ = await run_in_threadpool(
-        _agent_context, x_nexus_agent_id, authorization
+        _lease_agent_context, x_nexus_agent_id, authorization, job_id, lease
     )
     if kind == MANUAL_ARTIFACT_KIND:
         await run_in_threadpool(lambda: _lease_error(lambda: repository.check_manual_artifact_lease(
@@ -388,7 +408,8 @@ def heartbeat(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    settings, repository, agent_id, _ = _agent_context(x_nexus_agent_id, authorization)
+    settings, repository, agent_id, _ = _lease_agent_context(x_nexus_agent_id, authorization,
+                                                              body.job_id, body.lease_token)
     return _lease_error(lambda: repository.heartbeat(
         job_id=body.job_id,
         agent_id=agent_id,
@@ -405,7 +426,8 @@ def logs(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    settings, repository, agent_id, _ = _agent_context(x_nexus_agent_id, authorization)
+    settings, repository, agent_id, _ = _lease_agent_context(x_nexus_agent_id, authorization,
+                                                              body.job_id, body.lease_token)
     accepted = _lease_error(lambda: repository.append_logs(
         job_id=body.job_id,
         agent_id=agent_id,
@@ -421,7 +443,8 @@ def complete(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    settings, repository, agent_id, _ = _agent_context(x_nexus_agent_id, authorization)
+    settings, repository, agent_id, _ = _lease_agent_context(x_nexus_agent_id, authorization,
+                                                              body.job_id, body.lease_token)
     status = _lease_error(lambda: repository.complete(
         job_id=body.job_id,
         agent_id=agent_id,
@@ -722,6 +745,109 @@ class EnrollmentPoll(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{64}$")
 
+
+class NexusLoginStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    challenge: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    callback_url: str = Field(max_length=100)
+    machine_name: str = Field(min_length=1, max_length=64)
+
+
+class NexusLoginExchange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=32, max_length=128)
+    code: str = Field(min_length=32, max_length=128)
+    verifier: str = Field(min_length=43, max_length=128)
+
+
+def _identity_feature():
+    if os.getenv("NEXUS_AGENT_IDENTITY_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
+        raise HTTPException(503, "Login Nexus indisponível.")
+
+
+@router.post("/api/local-agent/v1/login/start", status_code=201)
+def nexus_login_start(body: NexusLoginStart, request: Request):
+    _identity_feature()
+    settings = _settings()
+    try:
+        request_id = _repository(settings).start_nexus_login(
+            challenge=body.challenge, callback_url=body.callback_url,
+            machine_name=body.machine_name,
+            source=request.client.host if request.client else "unknown")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RuntimeError:
+        raise HTTPException(429, "Limite temporário de login excedido.") from None
+    return {"request_id": request_id,
+            "browser_url": f"/agent-login?{urlencode({'request_id': request_id})}"}
+
+
+@router.get("/agent-login")
+def nexus_login_form(request: Request, request_id: str = Query(..., min_length=32, max_length=128)):
+    from fastapi.templating import Jinja2Templates
+    _identity_feature()
+    if not _repository(_settings()).nexus_login_available(request_id):
+        raise HTTPException(410, "Solicitação de login expirada.")
+    csrf = secrets.token_urlsafe(32)
+    request.session["nexus_agent_login_csrf"] = csrf
+    return Jinja2Templates(directory="web/templates").TemplateResponse(request, "agent_login.html", {
+        "request_id": request_id, "csrf": csrf,
+    })
+
+
+@router.post("/agent-login")
+def nexus_login_submit(request: Request, request_id: str = Form(...),
+                       identity: str = Form(...), password: str = Form(...), csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    _identity_feature()
+    expected = request.session.pop("nexus_agent_login_csrf", "")
+    if not expected or not secrets.compare_digest(expected, csrf):
+        raise HTTPException(403, "Formulário de login expirado.")
+    try:
+        callback, code = _repository(_settings()).authorize_nexus_login(
+            request_id=request_id, identity_key=identity, password=password,
+            source=request.client.host if request.client else "unknown")
+    except (PermissionError, ValueError):
+        raise HTTPException(401, "Credenciais Nexus inválidas.") from None
+    except RuntimeError:
+        raise HTTPException(429, "Limite temporário de tentativas excedido.") from None
+    return RedirectResponse(callback + "?" + urlencode({"request_id": request_id, "code": code}),
+                            status_code=303)
+
+
+@router.post("/api/local-agent/v1/login/exchange", status_code=201)
+def nexus_login_exchange(body: NexusLoginExchange):
+    _identity_feature()
+    try:
+        return _repository(_settings()).consume_nexus_login(
+            request_id=body.request_id, code=body.code, verifier=body.verifier)
+    except PermissionError:
+        raise HTTPException(401, "Código de login inválido ou expirado.") from None
+
+
+@router.post("/api/local-agent/v1/logout", status_code=204)
+def nexus_agent_logout(x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
+                       authorization: str = Header("", alias="Authorization")):
+    settings, repo, agent_id, _ = _agent_context(x_nexus_agent_id, authorization)
+    if agent_id in settings.tokens:
+        raise HTTPException(403, "Logout não disponível para agente central.")
+    try:
+        repo.logout_dynamic_agent(agent_id)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return Response(status_code=204)
+
+
+@router.get("/api/local-agent/v1/me")
+def nexus_agent_me(x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
+                   authorization: str = Header("", alias="Authorization")):
+    settings, repo, agent_id, _ = _agent_context(x_nexus_agent_id, authorization)
+    state = repo.permission_state(agent_id, individual_permission_ceiling(settings))
+    if state is None:
+        raise HTTPException(404, "Identidade indisponível.")
+    return {"identity": state["identity_key"], "permissions": sorted(state["permissions"]),
+            "agent_id": agent_id}
+
 @router.post("/api/local-agent/v1/enrollment", status_code=201)
 def enrollment_request(body: EnrollmentRequest, request: Request):
     settings = _settings()
@@ -754,7 +880,8 @@ def agent_manager(request: Request):
     from modules.local_agent.contracts import permission_revision
     from modules.local_agent.repository import utc_text, utc_now
     settings, repo = _admin(request)
-    requests, agents = repo.enrollment_overview()
+    _, agents = repo.enrollment_overview()
+    users = repo.identity_access_overview()
     ceiling = individual_permission_ceiling(settings)
     for agent in agents:
         agent['online'] = not agent['revoked_at'] and repo.agent_online(agent['agent_id'], offline_seconds=settings.agent_offline_seconds)
@@ -773,11 +900,64 @@ def agent_manager(request: Request):
             agent["sync"] = "Sincronização pendente"
     return Jinja2Templates(directory="web/templates").TemplateResponse(
         request, "agent_manager.html", {
-            "is_admin": True, "requests": requests, "agents": agents,
-            "permission_audit": repo.permission_audit(), "now": utc_text(utc_now()),
+            "is_admin": True, "users": users, "agents": agents,
+            "grantable_tasks": sorted(ceiling),
+            "permission_audit": repo.permission_audit(), "access_audit": repo.access_audit(),
+            "now": utc_text(utc_now()),
             "csrf": request.session.setdefault("local_agent_csrf", secrets.token_urlsafe(32)),
         },
     )
+
+
+@router.post("/admin/agent-access/permissions")
+def identity_access_permission(request: Request, identity: str = Form(...),
+                               task: str = Form(...), action: str = Form(...), csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    settings, repo = _admin(request)
+    _csrf(request, csrf)
+    if action not in {"grant", "remove"} or task not in INDIVIDUAL_TASKS:
+        raise HTTPException(422, "Alteração de permissão inválida.")
+    actor = obter_client(request)
+    try:
+        repo.change_identity_permission(
+            identity_key=identity, actor=f"{getattr(actor, 'dominio', '')}/{actor.usuario}",
+            task=task, grant=action == "grant", ceiling=individual_permission_ceiling(settings))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return RedirectResponse("/admin/agent-manager", status_code=303)
+
+
+@router.post("/admin/agent-access/revoke")
+def identity_access_revoke(request: Request, agent_id: str = Form(...), csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    settings, repo = _admin(request)
+    _csrf(request, csrf)
+    if agent_id in settings.tokens or not AGENT_ID_RE.fullmatch(agent_id):
+        raise HTTPException(422, "Agente não revogável nesta tela.")
+    if not repo.revoke_agent(agent_id, actor=str(obter_client(request).usuario)):
+        raise HTTPException(404, "Agente inexistente.")
+    return RedirectResponse("/admin/agent-manager", status_code=303)
+
+
+@router.post("/admin/agent-access/account")
+def identity_access_account(request: Request, identity: str = Form(...),
+                            action: str = Form(...), csrf: str = Form(...)):
+    from fastapi.responses import RedirectResponse
+    _, repo = _admin(request)
+    _csrf(request, csrf)
+    if action not in {"disable", "enable"}:
+        raise HTTPException(422, "Ação inválida.")
+    try:
+        changed = repo.set_nexus_account_disabled(
+            identity_key=identity, disabled=action == "disable",
+            actor=str(obter_client(request).usuario))
+    except ValueError:
+        raise HTTPException(422, "Identidade inválida.") from None
+    if not changed:
+        raise HTTPException(404, "Conta Nexus inexistente.")
+    return RedirectResponse("/admin/agent-manager", status_code=303)
 
 
 @router.get("/admin/agent-releases")
