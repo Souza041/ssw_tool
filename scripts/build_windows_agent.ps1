@@ -47,9 +47,9 @@ if ([string]::IsNullOrWhiteSpace($Iscc) -or -not (Test-Path $Iscc)) {
     throw "Inno Setup 6 (ISCC.exe) não encontrado. O NexusAgent.exe foi gerado; instale o Inno Setup e execute novamente."
 }
 & $Iscc "/DMyAppVersion=$Version" "/DSourceRoot=$root" (Join-Path $root "deploy\local_agent\NexusAgentSetup.iss")
-$installer = Join-Path $root "dist\installer\NexusAgentSetup.exe"
+$installer = Join-Path $root "dist\installer\$Version\NexusAgentSetup-$Version.exe"
 if (-not (Test-Path $installer)) { throw "Inno Setup não gerou NexusAgentSetup.exe." }
 Get-FileHash -Algorithm SHA256 $agentExe, $installer | ForEach-Object {
     "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf)
-} | Set-Content -Encoding ascii (Join-Path $root "dist\installer\SHA256SUMS.txt")
+} | Set-Content -Encoding ascii (Join-Path $root "dist\installer\$Version\SHA256SUMS.txt")
 Write-Host "OK: artefatos reproduzíveis em dist\installer. Nenhum segredo foi incorporado."

@@ -5,6 +5,41 @@ from urllib.parse import urlsplit
 import os
 
 
+ERROR_FILE_NOT_FOUND = 2
+ERROR_WINHTTP_AUTODETECTION_FAILED = 12180
+WPAD_ABSENT = object()
+
+
+class IEProxyConfig(C.Structure):
+    _fields_ = [('auto', W.BOOL), ('pac', C.c_void_p), ('proxy', C.c_void_p), ('bypass', C.c_void_p)]
+
+
+class AutoProxyOptions(C.Structure):
+    _fields_ = [('flags', W.DWORD), ('detect', W.DWORD), ('pac', W.LPCWSTR),
+                ('reserved', C.c_void_p), ('reserved_flags', W.DWORD), ('auto_logon', W.BOOL)]
+
+
+class ProxyInfo(C.Structure):
+    _fields_ = [('access', W.DWORD), ('proxy', C.c_void_p), ('bypass', C.c_void_p)]
+
+
+class ProxyResolutionError(RuntimeError):
+    """A configured proxy policy could not be resolved."""
+
+
+def _autoproxy_failure(error, *, autodetect, pac_url, static_proxy):
+    # 12180 means WPAD could not discover a PAC URL. It is safe to use DIRECT
+    # only when WPAD was the sole proxy signal for this Windows user.
+    if (error == ERROR_WINHTTP_AUTODETECTION_FAILED and autodetect
+            and not pac_url and not static_proxy):
+        return WPAD_ABSENT
+    if pac_url:
+        raise ProxyResolutionError(f'PAC configurado indisponível (WinHTTP {error}).')
+    if static_proxy:
+        raise ProxyResolutionError(f'Proxy Windows não pôde ser resolvido (WinHTTP {error}).')
+    raise ProxyResolutionError(f'Descoberta de proxy falhou (WinHTTP {error}).')
+
+
 def proxy_url(value):
     value = value.strip()
     if '://' not in value:
@@ -29,41 +64,46 @@ def select_proxy(value):
     return proxy_url(choices[0])
 
 
-def resolve_pac(url):
+def resolve_pac(url, *, api=None, kernel=None, last_error=None):
     """None = no automatic policy; empty string = explicit DIRECT decision."""
-    if os.name != 'nt':
+    if os.name != 'nt' and api is None:
         return None
-    class IE(C.Structure):
-        _fields_ = [('auto', W.BOOL), ('pac', C.c_void_p), ('proxy', C.c_void_p), ('bypass', C.c_void_p)]
-    class Options(C.Structure):
-        _fields_ = [('flags', W.DWORD), ('detect', W.DWORD), ('pac', W.LPCWSTR),
-                    ('reserved', C.c_void_p), ('reserved_flags', W.DWORD), ('auto_logon', W.BOOL)]
-    class Info(C.Structure):
-        _fields_ = [('access', W.DWORD), ('proxy', C.c_void_p), ('bypass', C.c_void_p)]
-    api = C.WinDLL('winhttp', use_last_error=True)
-    kernel = C.WinDLL('kernel32', use_last_error=True)
+    api = api or C.WinDLL('winhttp', use_last_error=True)
+    kernel = kernel or C.WinDLL('kernel32', use_last_error=True)
+    last_error = last_error or C.get_last_error
     kernel.GlobalFree.argtypes = [C.c_void_p]
     kernel.GlobalFree.restype = C.c_void_p
-    api.WinHttpGetIEProxyConfigForCurrentUser.argtypes = [C.POINTER(IE)]
+    api.WinHttpGetIEProxyConfigForCurrentUser.argtypes = [C.POINTER(IEProxyConfig)]
     api.WinHttpGetIEProxyConfigForCurrentUser.restype = W.BOOL
     api.WinHttpOpen.argtypes = [W.LPCWSTR, W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD]
     api.WinHttpOpen.restype = C.c_void_p
     api.WinHttpCloseHandle.argtypes = [C.c_void_p]
-    api.WinHttpGetProxyForUrl.argtypes = [C.c_void_p, W.LPCWSTR, C.POINTER(Options), C.POINTER(Info)]
+    api.WinHttpGetProxyForUrl.argtypes = [C.c_void_p, W.LPCWSTR, C.POINTER(AutoProxyOptions), C.POINTER(ProxyInfo)]
     api.WinHttpGetProxyForUrl.restype = W.BOOL
-    ie = IE()
-    info = Info()
+    ie = IEProxyConfig()
+    info = ProxyInfo()
     handle = None
     try:
-        if not api.WinHttpGetIEProxyConfigForCurrentUser(C.byref(ie)):
-            raise RuntimeError('Não foi possível consultar a política de proxy Windows.')
+        configured = api.WinHttpGetIEProxyConfigForCurrentUser(C.byref(ie))
+        if not configured:
+            error = last_error()
+            if error == ERROR_FILE_NOT_FOUND:
+                return None
+            raise ProxyResolutionError(f'Não foi possível consultar o proxy Windows (WinHTTP {error}).')
         if not ie.pac and not ie.auto:
             return None
         pac = C.wstring_at(ie.pac) if ie.pac else None
-        opts = Options(2 if pac else 1, 0 if pac else 3, pac, None, 0, False)
+        static = C.wstring_at(ie.proxy) if ie.proxy else None
+        opts = AutoProxyOptions(2 if pac else 1, 0 if pac else 3, pac, None, 0, False)
         handle = api.WinHttpOpen('NexusAgent', 1, None, None, 0)
-        if not handle or not api.WinHttpGetProxyForUrl(handle, url, C.byref(opts), C.byref(info)):
-            raise RuntimeError('Falha na resolução PAC/WPAD; consulte a TI ou configure proxy manual.')
+        if not handle:
+            error = last_error()
+            raise ProxyResolutionError(f'Não foi possível iniciar WinHTTP (WinHTTP {error}).')
+        resolved = api.WinHttpGetProxyForUrl(handle, url, C.byref(opts), C.byref(info))
+        if not resolved:
+            error = last_error()
+            return _autoproxy_failure(error, autodetect=bool(ie.auto),
+                                      pac_url=pac, static_proxy=static)
         if info.access == 1:
             return ''
         if info.access != 3 or not info.proxy:

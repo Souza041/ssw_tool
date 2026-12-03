@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.1"
+  #define MyAppVersion "0.2.8"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "."
@@ -12,8 +12,8 @@ AppVersion={#MyAppVersion}
 AppPublisher=Rodobras
 DefaultDirName={localappdata}\Programs\Nexus Local Agent
 DefaultGroupName=Nexus Local Agent
-OutputDir={#SourceRoot}\dist\installer
-OutputBaseFilename=NexusAgentSetup
+OutputDir={#SourceRoot}\dist\installer\{#MyAppVersion}
+OutputBaseFilename=NexusAgentSetup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
@@ -29,12 +29,13 @@ Source: "{#SourceRoot}\dist\NexusAgent.exe"; DestDir: "{app}"; Flags: ignorevers
 [Icons]
 Name: "{group}\Nexus Local Agent"; Filename: "{app}\NexusAgent.exe"
 Name: "{userstartup}\Nexus Local Agent"; Filename: "{app}\NexusAgent.exe"; WorkingDir: "{app}"
+Name: "{userdesktop}\Nexus Local Agent"; Filename: "{app}\NexusAgent.exe"; Tasks: desktopicon
+
+[Tasks]
+Name: "desktopicon"; Description: "Criar atalho na área de trabalho"; Flags: unchecked
 
 [Run]
 Filename: "{app}\NexusAgent.exe"; Description: "Iniciar Nexus Local Agent"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /IM NexusAgent.exe /F"; Flags: runhidden; RunOnceId: "StopNexusAgent"
-
-[UninstallDelete]
-Type: filesandordirs; Name: "{localappdata}\Nexus\Agent"

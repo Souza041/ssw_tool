@@ -1,0 +1,432 @@
+"""Qt presentation layer. Operational work stays on the agent worker thread."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import threading
+from urllib.parse import urljoin, urlsplit
+
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QFont, QFontDatabase, QIcon, QPixmap, QPainter, QColor
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QHBoxLayout,
+    QFrame, QLabel, QMainWindow, QMessageBox, QPushButton, QSplashScreen, QStackedWidget,
+    QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+from modules.local_agent.config import INDIVIDUAL_AGENT_VERSION
+from modules.local_agent.desktop_prefs import load, save
+
+
+def _icon(color: str) -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(QColor("#07111f"))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor(color))
+    painter.setPen(Qt.NoPen)
+    painter.drawEllipse(7, 7, 50, 50)
+    painter.setPen(QColor("#07111f"))
+    font = painter.font()
+    font.setPointSize(25)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.drawText(pixmap.rect(), Qt.AlignCenter, "N")
+    painter.end()
+    return QIcon(pixmap)
+
+
+class Bridge(QObject):
+    release = Signal(object)
+    diagnostic = Signal(str)
+
+
+class AgentWindow(QMainWindow):
+    def __init__(self, runtime, worker):
+        super().__init__()
+        self.runtime, self.worker = runtime, worker
+        self.prefs = load()
+        self.bridge = Bridge()
+        self.bridge.release.connect(self._show_release)
+        self.bridge.diagnostic.connect(self._show_diagnostic)
+        self.release_data = None
+        self._last_status = None
+        self.setWindowTitle("Nexus Local Agent")
+        self.setMinimumSize(830, 550)
+        self.setWindowIcon(_icon("#31d0aa"))
+        outer = QWidget()
+        row = QHBoxLayout(outer)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        sidebar = QWidget()
+        sidebar.setObjectName("sidebar")
+        navigation = QVBoxLayout(sidebar)
+        navigation.setContentsMargins(18, 26, 18, 20)
+        navigation.setSpacing(9)
+        brand = QLabel("NEXUS")
+        brand.setObjectName("brand")
+        navigation.addWidget(brand)
+        subtitle = QLabel("LOCAL AGENT · DESKTOP")
+        subtitle.setObjectName("subtitle")
+        navigation.addWidget(subtitle)
+        navigation.addSpacing(24)
+        self.pages = QStackedWidget()
+        self.pages.setObjectName("pages")
+        for title, page in (("Visão geral", self._overview()), ("Atividades", self._activities()),
+                            ("Atualizações", self._updates()), ("Configurações", self._settings()),
+                            ("Diagnóstico", self._diagnostics()), ("Sobre", self._about())):
+            button = QPushButton(title)
+            index = self.pages.addWidget(page)
+            button.clicked.connect(lambda checked=False, i=index: self.pages.setCurrentIndex(i))
+            navigation.addWidget(button)
+        navigation.addStretch()
+        row.addWidget(sidebar, 1)
+        row.addWidget(self.pages, 4)
+        self.setCentralWidget(outer)
+        self.tray = QSystemTrayIcon(_icon("#eab65c"), self)
+        menu = self.tray.contextMenu()
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu()
+        open_action = QAction("Abrir Nexus Local Agent", self)
+        open_action.triggered.connect(self.restore)
+        menu.addAction(open_action)
+        quit_action = QAction("Sair após concluir a tarefa", self)
+        quit_action.triggered.connect(self.quit)
+        menu.addAction(quit_action)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda reason: self.restore() if reason == QSystemTrayIcon.DoubleClick else None)
+        self.tray.show()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(1000)
+        self.refresh()
+        QTimer.singleShot(0, self.check_release)
+        self.release_timer = QTimer(self)
+        self.release_timer.timeout.connect(self.check_release)
+        self.release_timer.start(6 * 60 * 60 * 1000)
+
+    def _page(self, title):
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(30, 30, 30, 24)
+        layout.setSpacing(13)
+        label = QLabel(title)
+        label.setStyleSheet("font-size: 23px; font-weight: 700; margin-bottom: 14px")
+        layout.addWidget(label)
+        return widget, layout
+
+    def _overview(self):
+        page, layout = self._page("Visão geral")
+        intro = QLabel("Acompanhe a conexão e a execução do agente neste computador.")
+        intro.setObjectName("intro")
+        layout.addWidget(intro)
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 22, 24, 22)
+        card_layout.setSpacing(15)
+        self.status = QLabel()
+        self.pairing = QLabel(f"Pareamento: {self.runtime.client.settings.agent_id}")
+        self.version = QLabel(f"Versão: {INDIVIDUAL_AGENT_VERSION}")
+        self.heartbeat = QLabel("Última comunicação: Indisponível")
+        self.latency = QLabel("Latência: Indisponível")
+        for label in (self.status, self.pairing, self.version, self.heartbeat, self.latency):
+            card_layout.addWidget(label)
+        layout.addWidget(card)
+        layout.addStretch()
+        return page
+
+    def _activities(self):
+        page, layout = self._page("Atividades")
+        self.activity = QLabel("Execução atual: nenhuma")
+        self.progress = QLabel("Progresso: Indisponível")
+        self.history = QTextEdit()
+        self.history.setReadOnly(True)
+        layout.addWidget(self.activity)
+        layout.addWidget(self.progress)
+        layout.addWidget(QLabel("Histórico desta sessão"))
+        layout.addWidget(self.history)
+        return page
+
+    def _updates(self):
+        page, layout = self._page("Atualizações")
+        self.update_label = QLabel("Verificando disponibilidade…")
+        self.changelog = QTextEdit()
+        self.changelog.setReadOnly(True)
+        button = QPushButton("Baixar instalador verificado")
+        button.clicked.connect(self.download_release)
+        self.defer_button = QPushButton("Lembrar depois")
+        self.defer_button.setEnabled(False)
+        self.defer_button.clicked.connect(self.defer_release)
+        layout.addWidget(self.update_label)
+        layout.addWidget(self.changelog)
+        layout.addWidget(button)
+        layout.addWidget(self.defer_button)
+        return page
+
+    def _settings(self):
+        page, layout = self._page("Configurações")
+        form = QFormLayout()
+        self.theme = QComboBox()
+        self.theme.addItems(["Sistema", "Claro", "Escuro"])
+        self.theme.setCurrentIndex({"system": 0, "light": 1, "dark": 2}.get(self.prefs["theme"], 0))
+        self.theme.currentIndexChanged.connect(self._save_settings)
+        form.addRow("Tema", self.theme)
+        self.connection = QComboBox()
+        self.connection.addItems(["Proxy corporativo", "Conexão direta", "Proxy personalizado"])
+        self.connection.setCurrentIndex({"corporate": 0, "direct": 1, "custom": 2}.get(self.prefs["nexus_connection"], 0))
+        self.connection.currentIndexChanged.connect(self._save_settings)
+        form.addRow("Conexão Nexus", self.connection)
+        from PySide6.QtWidgets import QLineEdit
+        self.custom_proxy = QLineEdit(self.prefs["custom_proxy"])
+        self.custom_proxy.setPlaceholderText("http://proxy:porta")
+        self.custom_proxy.editingFinished.connect(self._save_settings)
+        form.addRow("Proxy Nexus", self.custom_proxy)
+        self.ssw_connection = QComboBox()
+        self.ssw_connection.addItems(["Proxy corporativo", "Conexão direta"])
+        self.ssw_connection.setCurrentIndex(1 if self.prefs["ssw_connection"] == "direct" else 0)
+        self.ssw_connection.currentIndexChanged.connect(self._save_settings)
+        form.addRow("Conexão SSW", self.ssw_connection)
+        proxy_button = QPushButton("Configurar credenciais do proxy SSW")
+        proxy_button.clicked.connect(self._configure_ssw_proxy)
+        form.addRow(proxy_button)
+        self.autostart = QCheckBox("Iniciar com o Windows")
+        self.autostart.setChecked(self.prefs["autostart"])
+        self.autostart.toggled.connect(self._save_settings)
+        form.addRow(self.autostart)
+        self.minimized = QCheckBox("Iniciar minimizado")
+        self.minimized.setChecked(self.prefs["start_minimized"])
+        self.minimized.toggled.connect(self._save_settings)
+        form.addRow(self.minimized)
+        self.notifications = QCheckBox("Notificações")
+        self.notifications.setChecked(self.prefs["notifications"])
+        self.notifications.toggled.connect(self._save_settings)
+        form.addRow(self.notifications)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("A conexão SSW e suas credenciais de proxy são configuradas separadamente."))
+        layout.addStretch()
+        return page
+
+    def _diagnostics(self):
+        page, layout = self._page("Diagnóstico")
+        self.diagnostic_label = QLabel("Conectividade: Indisponível")
+        button = QPushButton("Testar conexão Nexus")
+        button.clicked.connect(self.diagnose)
+        layout.addWidget(self.diagnostic_label)
+        layout.addWidget(button)
+        layout.addWidget(QLabel("Logs locais podem conter dados operacionais; consulte a TI para análise."))
+        layout.addStretch()
+        return page
+
+    def _about(self):
+        page, layout = self._page("Sobre")
+        layout.addWidget(QLabel(f"Nexus Local Agent {INDIVIDUAL_AGENT_VERSION}"))
+        layout.addWidget(QLabel("Rodobras · Windows 10/11 x64"))
+        layout.addStretch()
+        return page
+
+    def _save_settings(self, *_):
+        from modules.local_agent.windows_proxy import proxy_url
+        from modules.local_agent.desktop_prefs import set_autostart
+        mode = ("corporate", "direct", "custom")[self.connection.currentIndex()]
+        if mode == "custom":
+            try:
+                proxy_url(self.custom_proxy.text())
+            except ValueError:
+                self.diagnostic_label.setText("Proxy Nexus inválido; configuração anterior preservada.")
+                return
+        self.prefs.update(theme=("system", "light", "dark")[self.theme.currentIndex()],
+                          nexus_connection=mode, custom_proxy=self.custom_proxy.text(),
+                          ssw_connection=("corporate", "direct")[self.ssw_connection.currentIndex()],
+                          autostart=self.autostart.isChecked(), start_minimized=self.minimized.isChecked(),
+                          notifications=self.notifications.isChecked())
+        save(self.prefs)
+        set_autostart(self.prefs["autostart"])
+        self._apply_theme()
+        self.diagnostic_label.setText("Configuração salva. Reinicie para aplicar a conexão Nexus.")
+
+    def _configure_ssw_proxy(self):
+        from modules.local_agent.windows_app import _proxy_configuration_dialog
+        if _proxy_configuration_dialog(updated=True, parent=self):
+            self.runtime.remote_auth.proxy_needs_configuration = False
+
+    def _apply_theme(self):
+        theme = self.prefs["theme"]
+        if theme == "system":
+            theme = "dark" if QApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark else "light"
+        colors = ("#101b2a", "#ecf4f6", "#1b3348") if theme == "dark" else ("#f4f8fb", "#182d3d", "#d9e8ee")
+        self.setStyleSheet(f"""
+            QWidget#pages, QWidget#pages QWidget {{background:{colors[0]};color:{colors[1]};font-size:14px}}
+            QWidget#sidebar {{background:#0b1c2b;color:#ecf4f6}}
+            QWidget#sidebar QLabel {{color:#ecf4f6;background:transparent}}
+            QLabel#brand {{font-size:27px;font-weight:800;color:#31d0aa}}
+            QLabel#subtitle {{font-size:10px;letter-spacing:2px;color:#9cb6c6}}
+            QLabel#intro {{color:#6f8998}}
+            QWidget#sidebar QPushButton {{background:transparent;color:#d9e9ef;border:0;border-radius:8px;text-align:left;padding:12px}}
+            QWidget#sidebar QPushButton:hover {{background:#18394b}}
+            QFrame#card {{background:{'#17293a' if theme == 'dark' else '#ffffff'};border:1px solid {colors[2]};border-radius:12px}}
+            QFrame#card QLabel {{background:transparent}}
+            QPushButton,QComboBox,QLineEdit,QTextEdit {{border:1px solid {colors[2]};border-radius:7px;padding:9px}}
+            QPushButton:hover {{background:{colors[2]}}}
+        """)
+
+    def refresh(self):
+        status = self.runtime.status
+        self.status.setText("Estado: " + status)
+        self.heartbeat.setText("Última comunicação: " + (self.runtime.client.last_contact_at or "Indisponível"))
+        latency = self.runtime.client.last_latency_ms
+        self.latency.setText("Latência: " + (f"{latency} ms" if latency is not None else "Indisponível"))
+        self.activity.setText("Execução atual: " + (self.runtime.current_task or "nenhuma"))
+        context = self.runtime.current_context
+        if context is not None:
+            snapshot = context.progress_snapshot()
+            self.progress.setText(f"Progresso: {snapshot.current}/{snapshot.total}" if snapshot.total else "Progresso: Indisponível")
+        else:
+            self.progress.setText("Progresso: Indisponível")
+        self.history.setPlainText("\n".join(f"{x['at']} · {x['task']} · {x['state']}" for x in self.runtime.history))
+        if status != self._last_status:
+            color = "#31d0aa" if status == "Conectado" else "#eab65c" if status in ("Executando", "Conectando") else "#e47777"
+            self.tray.setIcon(_icon(color))
+            self.tray.setToolTip("Nexus Local Agent · " + status)
+            if self._last_status and self.prefs["notifications"] and status in ("Conectado", "Desconectado"):
+                self.tray.showMessage("Nexus Local Agent", status)
+            self._last_status = status
+
+    def check_release(self):
+        def work():
+            try:
+                response = self.runtime.client.session.get(self.runtime.client.settings.server_url + "/api/local-agent/v1/release", timeout=15)
+                response.raise_for_status()
+                self.bridge.release.emit(response.json())
+            except Exception:
+                self.bridge.release.emit(None)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_release(self, data):
+        self.release_data = data if isinstance(data, dict) and data.get("available") else None
+        if not self.release_data:
+            self.update_label.setText("Release: Indisponível")
+            return
+        version = self.release_data["version"]
+        self.update_label.setText(f"Versão disponível: {version} · {self.release_data['policy']}")
+        self.changelog.setPlainText(self.release_data.get("changelog", ""))
+        self.defer_button.setEnabled(self.release_data["policy"] == "optional")
+        if (version != INDIVIDUAL_AGENT_VERSION and self.prefs["notifications"]
+                and version != self.prefs["dismissed_version"]):
+            self.tray.showMessage("Atualização Nexus", f"Versão {version} disponível")
+
+    def defer_release(self):
+        if self.release_data and self.release_data["policy"] == "optional":
+            self.prefs["dismissed_version"] = self.release_data["version"]
+            save(self.prefs)
+            self.update_label.setText("Atualização opcional adiada. Disponível nesta tela.")
+
+    def download_release(self):
+        from PySide6.QtWidgets import QFileDialog
+        data = self.release_data
+        if not data:
+            QMessageBox.information(self, "Atualizações", "Release indisponível.")
+            return
+        destination, _ = QFileDialog.getSaveFileName(self, "Salvar instalador", f"NexusAgentSetup-{data['version']}.exe", "Executável (*.exe)")
+        if not destination:
+            return
+        def work():
+            try:
+                url = urljoin(self.runtime.client.settings.server_url, data["download_url"])
+                if urlsplit(url).scheme != "https" or urlsplit(url).netloc != urlsplit(self.runtime.client.settings.server_url).netloc:
+                    raise ValueError("Origem do download inválida")
+                response = self.runtime.client.session.get(url, stream=True, timeout=60)
+                response.raise_for_status()
+                digest, size = hashlib.sha256(), 0
+                temporary = Path(destination + ".part")
+                try:
+                    with temporary.open("wb") as output:
+                        for chunk in response.iter_content(1024 * 1024):
+                            size += len(chunk)
+                            if size > data["size"]:
+                                raise ValueError("Tamanho incorreto")
+                            digest.update(chunk)
+                            output.write(chunk)
+                    if size != data["size"] or digest.hexdigest() != data["sha256"]:
+                        raise ValueError("Integridade incorreta")
+                    temporary.replace(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                self.bridge.diagnostic.emit("Instalador verificado e salvo. Execute após concluir suas tarefas.")
+            except Exception:
+                self.bridge.diagnostic.emit("Falha no download ou na validação do instalador.")
+        threading.Thread(target=work, daemon=True).start()
+
+    def diagnose(self):
+        def work():
+            try:
+                from modules.local_agent.windows_app import _proxy_session
+                response = _proxy_session(self.runtime.client.settings.server_url).get(
+                    self.runtime.client.settings.server_url + "/api/local-agent/v1/release", timeout=15)
+                self.bridge.diagnostic.emit(f"Nexus: HTTP {response.status_code}")
+            except Exception as exc:
+                from modules.local_agent.windows_proxy import ProxyResolutionError
+                if isinstance(exc, ProxyResolutionError):
+                    self.bridge.diagnostic.emit(str(exc))
+                else:
+                    self.bridge.diagnostic.emit(f"Nexus: falha de conexão ({type(exc).__name__})")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_diagnostic(self, message):
+        self.diagnostic_label.setText(message)
+
+    def restore(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event):
+        event.ignore()
+        self.hide()
+
+    def quit(self):
+        self.runtime.stop_event.set()
+        self.tray.hide()
+        QApplication.instance().quit()
+
+
+def establish_instance(name="NexusLocalAgentDesktop"):
+    app = QApplication.instance() or QApplication([])
+    socket = QLocalSocket()
+    socket.connectToServer(name)
+    if socket.waitForConnected(300):
+        socket.write(b"show")
+        socket.waitForBytesWritten(300)
+        socket.disconnectFromServer()
+        return app, None
+    server = QLocalServer()
+    if not server.listen(name):
+        QLocalServer.removeServer(name)
+        if not server.listen(name):
+            raise RuntimeError("Não foi possível iniciar a instância local do Nexus.")
+    return app, server
+
+
+def run_desktop(runtime, server, *, start_minimized=False):
+    app = QApplication.instance() or QApplication([])
+    font_file = Path("C:/Windows/Fonts/segoeui.ttf")
+    if font_file.is_file():
+        QFontDatabase.addApplicationFont(str(font_file))
+    app.setFont(QFont("Segoe UI", 10))
+    app.setQuitOnLastWindowClosed(False)
+    splash = QSplashScreen(QPixmap(420, 180))
+    splash.showMessage("Inicializando Nexus Local Agent…", Qt.AlignCenter)
+    splash.show()
+    app.processEvents()
+    worker = threading.Thread(target=runtime.run, name="nexus-agent", daemon=False)
+    worker.start()
+    window = AgentWindow(runtime, worker)
+    server.newConnection.connect(lambda: (server.nextPendingConnection().deleteLater(), window.restore()))
+    window._apply_theme()
+    splash.finish(window)
+    if not start_minimized:
+        window.show()
+    try:
+        return app.exec()
+    finally:
+        runtime.stop_event.set()
+        worker.join()

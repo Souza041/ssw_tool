@@ -11,6 +11,51 @@ from ssw import browser_transport
 from ssw.browser_transport import _browser_launch_options, _load_playwright_proxy
 
 
+def test_residential_wpad_absent_uses_direct_without_corporate_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(windows_app, 'default_config_path', lambda: tmp_path / 'config.json')
+    monkeypatch.delenv('PROXY_SERVER', raising=False)
+    monkeypatch.setattr(windows_app.urllib.request, 'getproxies', lambda: {})
+    monkeypatch.setattr(windows_proxy, 'resolve_pac', lambda _: windows_proxy._autoproxy_failure(
+        12180, autodetect=True, pac_url=None, static_proxy=None))
+    session = windows_app._proxy_session()
+    assert not session.trust_env
+    assert session.proxies == {}
+
+
+@pytest.mark.parametrize('error,pac,static', [(12166, None, None), (12180, 'http://pac.invalid', None),
+                                               (12180, None, 'proxy.invalid:8080')])
+def test_explicit_or_broken_proxy_policy_stays_fail_closed(error, pac, static):
+    with pytest.raises(windows_proxy.ProxyResolutionError, match='WinHTTP'):
+        windows_proxy._autoproxy_failure(error, autodetect=True, pac_url=pac, static_proxy=static)
+
+
+def test_wpad_absent_preserves_explicit_environment_proxy(monkeypatch, tmp_path):
+    monkeypatch.setattr(windows_app, 'default_config_path', lambda: tmp_path / 'config.json')
+    monkeypatch.setattr(windows_app.urllib.request, 'getproxies', lambda: {'https': 'http://approved.invalid:3128'})
+    monkeypatch.setattr(windows_proxy, 'resolve_pac', lambda _: windows_proxy.WPAD_ABSENT)
+    session = windows_app._proxy_session()
+    assert session.proxies['https'] == 'http://approved.invalid:3128'
+
+
+def test_static_windows_proxy_preserves_bypass(monkeypatch, tmp_path):
+    monkeypatch.setattr(windows_app, 'default_config_path', lambda: tmp_path / 'config.json')
+    monkeypatch.setattr(windows_app.urllib.request, 'getproxies', lambda: {
+        'https': 'http://approved.invalid:3128', 'no': '*.internal,localhost'})
+    monkeypatch.setattr(windows_proxy, 'resolve_pac', lambda _: None)
+    session = windows_app._proxy_session()
+    assert session.proxies['https'] == 'http://approved.invalid:3128'
+    assert session.proxies['no_proxy'] == '*.internal,localhost'
+
+
+def test_ssw_direct_mode_never_uses_corporate_default(monkeypatch):
+    from modules.local_agent import desktop_prefs
+    monkeypatch.setattr(desktop_prefs, 'load', lambda: {**desktop_prefs.DEFAULTS, 'ssw_connection': 'direct'})
+    monkeypatch.setattr(browser_transport, '_individual_proxy_provider', None)
+    monkeypatch.setattr(windows_app, 'read_proxy_credentials', lambda _: pytest.fail('Unexpected credential lookup'))
+    assert windows_app._prepare_individual_proxy(interactive=False)
+    assert browser_transport._individual_proxy_provider() is None
+
+
 @pytest.fixture
 def proxy_vault(monkeypatch, tmp_path):
     vault = {}
@@ -54,7 +99,7 @@ def test_027_upgrade_preserves_proxy_and_pairing(proxy_vault, monkeypatch, tmp_p
         agent = windows_app.AgentRuntime()
         assert agent.client.settings.agent_id == "paired-agent"
         assert agent.client.settings.token == "t" * 48
-        assert agent.client.agent_version == "0.2.7"
+        assert agent.client.agent_version == "0.2.8"
         assert agent.client.session.proxies["https"] == "http://pac.invalid:3128"
         assert "Proxy-Authorization" not in agent.client.headers
 

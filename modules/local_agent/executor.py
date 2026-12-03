@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import platform
 import threading
@@ -28,6 +29,8 @@ class AgentClient:
         self.session = session or requests.Session()
         self.agent_version = agent_version
         self.permission_revision: str | None = None
+        self.last_contact_at: str | None = None
+        self.last_latency_ms: int | None = None
         self.headers = {
             "Authorization": f"Bearer {settings.token}",
             "X-Nexus-Agent-Id": settings.agent_id,
@@ -36,6 +39,7 @@ class AgentClient:
         }
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        started = time.monotonic()
         try:
             response = self.session.post(
                 f"{self.settings.server_url}{path}",
@@ -49,6 +53,8 @@ class AgentClient:
             raise AgentProtocolError(f"Falha de comunicação com a VPS: {type(exc).__name__}.") from exc
         if not isinstance(data, dict):
             raise AgentProtocolError("Resposta inválida da VPS.")
+        self.last_contact_at = datetime.now(timezone.utc).isoformat()
+        self.last_latency_ms = round((time.monotonic() - started) * 1000)
         return data
 
     def claim(self, capabilities: list[str]) -> dict[str, Any]:
@@ -272,9 +278,10 @@ class _Heartbeat:
 
 
 class LocalAgentExecutor:
-    def __init__(self, client: AgentClient, registry: HandlerRegistry):
+    def __init__(self, client: AgentClient, registry: HandlerRegistry, on_event=None):
         self.client = client
         self.registry = registry
+        self.on_event = on_event
 
     def run_once(self) -> bool:
         response = self.client.claim(self.registry.capabilities())
@@ -304,6 +311,11 @@ class LocalAgentExecutor:
         context = ExecutionContext(
             log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_TASKS else None,
         )
+        if self.on_event:
+            try:
+                self.on_event("started", task, context)
+            except Exception:
+                pass
         heartbeat = _Heartbeat(
             self.client,
             job_id,
@@ -332,6 +344,11 @@ class LocalAgentExecutor:
                 pass
         finally:
             heartbeat.stop()
+            if self.on_event:
+                try:
+                    self.on_event("completed" if succeeded else "failed", task, context)
+                except Exception:
+                    pass
 
         final_progress = context.progress_snapshot()
         try:

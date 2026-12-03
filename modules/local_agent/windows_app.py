@@ -70,10 +70,25 @@ def _single_instance():
 def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
     """Usa proxy do usuário Windows ou PROXY_* privado, sem registrar credenciais."""
     session = requests.Session()
+    from modules.local_agent.desktop_prefs import load as load_desktop_prefs
+    mode = load_desktop_prefs()["nexus_connection"]
+    if mode == "direct":
+        session.trust_env = False
+        return session
+    if mode == "custom":
+        from modules.local_agent.windows_proxy import proxy_url
+        explicit = proxy_url(load_desktop_prefs()["custom_proxy"])
+        session.trust_env = False
+        session.proxies = {"http": explicit, "https": explicit}
+        return session
+    detected_proxies = urllib.request.getproxies()
     session.proxies.update({
-        key: value for key, value in urllib.request.getproxies().items()
+        key: value for key, value in detected_proxies.items()
         if key in {"http", "https"}
     })
+    bypass = detected_proxies.get("no")
+    if bypass:
+        session.proxies["no_proxy"] = bypass.replace(";", ",")
     # Optional per-user, Nexus-only override approved by corporate IT.
     proxy_file = default_config_path().with_name("nexus-proxy.txt")
     if proxy_file.is_file():
@@ -86,12 +101,19 @@ def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
         session.trust_env = False
         session.proxies = {"http": explicit, "https": explicit}
         return session
-    from modules.local_agent.windows_proxy import resolve_pac
+    from modules.local_agent.windows_proxy import WPAD_ABSENT, resolve_pac
     automatic = resolve_pac(server_url)
+    if automatic is WPAD_ABSENT:
+        logging.getLogger(__name__).info("Nexus proxy mode: WPAD_UNAVAILABLE")
+        if session.proxies or os.getenv("PROXY_SERVER", "").strip():
+            automatic = None
+        else:
+            session.trust_env = False
+            return session
     if automatic is not None:
         session.trust_env = False
         session.proxies = {"http": automatic, "https": automatic} if automatic else {}
-        logging.getLogger(__name__).info("Nexus proxy mode: %s", "PAC" if automatic else "PAC_DIRECT")
+        logging.getLogger(__name__).info("Nexus proxy mode: %s", "PAC" if automatic else "DIRECT_WPAD_ABSENT")
         return session
     server = os.getenv("PROXY_SERVER", "").strip().rstrip("/")
     username = os.getenv("PROXY_USER", "").strip()
@@ -145,33 +167,72 @@ def pair(server_url: str, code: str, config_path: Path) -> dict:
 
 
 def _interactive_pair(config_path: Path) -> dict:
-    import tkinter as tk
-    from tkinter import messagebox, simpledialog
     import secrets
-    import time
+    from PySide6.QtCore import QObject, QEventLoop, Signal, QTimer
+    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QProgressDialog
+    from modules.local_agent.windows_proxy import ProxyResolutionError
 
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        usuario = simpledialog.askstring("Nexus Local Agent", "Usuário SSW (ROD):", parent=root)
-        if not usuario:
-            raise RuntimeError("Pareamento cancelado.")
-        token = secrets.token_urlsafe(48)
-        session = _proxy_session()
-        url = OFFICIAL_SERVER + "/api/local-agent/v1/enrollment"
-        response = session.post(url, json={"usuario":usuario.strip(),"machine_name":(platform.node() or "windows")[:64],"token":token}, timeout=30)
-        response.raise_for_status()
-        ref = response.json()["id"]
-        # Persist the private proof before polling so a lost response can be recovered.
-        pending = config_path.with_name("enrollment.json")
-        save_config(pending, {"id":ref,"proof_dpapi":protect_token(token)})
-        messagebox.showinfo("Nexus Local Agent", "Informe esta referência à TI para aprovação:\n" + ref, parent=root)
-        return _finish_enrollment(config_path, pending, session, root)
-    except Exception:
-        messagebox.showerror("Nexus Local Agent", "Falha na autorização. Confira a rede e consulte a TI.", parent=root)
-        raise
-    finally:
-        root.destroy()
+    app = QApplication.instance() or QApplication([])
+    usuario, accepted = QInputDialog.getText(None, "Nexus Local Agent", "Usuário SSW (ROD):")
+    if not accepted or not usuario.strip():
+        raise RuntimeError("Pareamento cancelado.")
+
+    class EnrollmentSignals(QObject):
+        reference = Signal(str)
+        completed = Signal(object)
+        failed = Signal(object)
+
+    signals = EnrollmentSignals()
+    loop = QEventLoop()
+    result = {}
+    progress = QProgressDialog("Solicitando autorização…", "", 0, 0)
+    progress.setCancelButton(None)
+    progress.setWindowTitle("Nexus Local Agent")
+    progress.show()
+
+    def on_reference(ref):
+        progress.setLabelText("Aguardando aprovação da TI…")
+        QMessageBox.information(progress, "Nexus Local Agent", "Informe esta referência à TI para aprovação:\n" + ref)
+
+    def on_completed(config):
+        result["config"] = config
+        loop.quit()
+
+    def on_failed(exc):
+        result["error"] = exc
+        loop.quit()
+
+    signals.reference.connect(on_reference)
+    signals.completed.connect(on_completed)
+    signals.failed.connect(on_failed)
+
+    def enroll():
+        try:
+            token = secrets.token_urlsafe(48)
+            session = _proxy_session()
+            response = session.post(OFFICIAL_SERVER + "/api/local-agent/v1/enrollment",
+                                    json={"usuario": usuario.strip(), "machine_name": (platform.node() or "windows")[:64],
+                                          "token": token}, timeout=30)
+            response.raise_for_status()
+            ref = response.json()["id"]
+            pending = config_path.with_name("enrollment.json")
+            save_config(pending, {"id": ref, "proof_dpapi": protect_token(token)})
+            signals.reference.emit(ref)
+            signals.completed.emit(_finish_enrollment(config_path, pending, session))
+        except Exception as exc:
+            signals.failed.emit(exc)
+
+    worker = threading.Thread(target=enroll, name="nexus-enrollment", daemon=True)
+    QTimer.singleShot(0, worker.start)
+    loop.exec()
+    progress.close()
+    if "error" in result:
+        exc = result["error"]
+        detail = str(exc) if isinstance(exc, ProxyResolutionError) else "Confira a rede e consulte a TI."
+        logging.getLogger(__name__).warning("Enrollment failed: %s", detail)
+        QMessageBox.critical(None, "Nexus Local Agent", "Falha na autorização. " + detail)
+        raise exc
+    return result["config"]
 
 
 def _finish_enrollment(config_path, pending, session, root=None):
@@ -237,55 +298,45 @@ def _managed_ssw_proxy() -> dict[str, str]:
 
 
 def _proxy_configuration_dialog(*, updated: bool = False, parent=None) -> bool:
-    import tkinter as tk
-    from tkinter import messagebox, simpledialog
+    from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QFormLayout, QLineEdit, QMessageBox
 
-    class ProxyDialog(simpledialog.Dialog):
-        def body(self, frame):
-            tk.Label(frame, text="Usuário").grid(row=0, column=0, sticky="w", padx=(0, 8))
-            tk.Label(frame, text="Senha").grid(row=1, column=0, sticky="w", padx=(0, 8))
-            self.username = tk.Entry(frame, width=30)
-            self.password = tk.Entry(frame, width=30, show="*")
-            self.username.grid(row=0, column=1, pady=3)
-            self.password.grid(row=1, column=1, pady=3)
-            return self.username
-
-        def validate(self):
-            try:
-                save_proxy_credentials(_proxy_server(), self.username.get(), self.password.get())
-            except (OSError, RuntimeError, ValueError):
-                messagebox.showerror("Configurar proxy", "Não foi possível salvar. Confira os dados ou consulte a TI.",
-                                     parent=self)
-                return False
-            return True
-
-        def apply(self):
-            self.result = True
-
-    root = parent
-    if root is None:
-        root = tk.Tk()
-        root.withdraw()
+    app = QApplication.instance() or QApplication([])
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Configurar proxy SSW")
+    form = QFormLayout(dialog)
+    username = QLineEdit()
+    password = QLineEdit()
+    password.setEchoMode(QLineEdit.Password)
+    form.addRow("Usuário", username)
+    form.addRow("Senha", password)
+    buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    form.addRow(buttons)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    if dialog.exec() != QDialog.Accepted:
+        return False
     try:
-        dialog = ProxyDialog(root, "Configurar proxy")
-        if not dialog.result:
-            return False
-        try:
-            migrate_proxy_credentials(default_config_path().with_name("runtime.env"), _proxy_server())
-        except (OSError, RuntimeError, ValueError):
-            messagebox.showwarning("Configurar proxy", "Credencial salva. A TI deve revisar o arquivo privado antigo.",
-                                   parent=root)
-        if updated:
-            messagebox.showinfo("Configurar proxy", "Credencial salva. Reinicie o agente e entre novamente no Nexus.",
-                                parent=root)
-        return True
-    finally:
-        if parent is None:
-            root.destroy()
+        save_proxy_credentials(_proxy_server(), username.text(), password.text())
+    except (OSError, RuntimeError, ValueError):
+        QMessageBox.critical(parent, "Configurar proxy", "Não foi possível salvar. Confira os dados ou consulte a TI.")
+        return False
+    try:
+        migrate_proxy_credentials(default_config_path().with_name("runtime.env"), _proxy_server())
+    except (OSError, RuntimeError, ValueError):
+        QMessageBox.warning(parent, "Configurar proxy", "Credencial salva. A TI deve revisar o arquivo privado antigo.")
+    if updated:
+        QMessageBox.information(parent, "Configurar proxy", "Credencial salva. Reinicie o agente para aplicar.")
+    return True
 
 
 def _prepare_individual_proxy(*, interactive: bool) -> bool:
     from ssw import browser_transport
+    from modules.local_agent.desktop_prefs import load as load_desktop_prefs
+
+    if load_desktop_prefs()["ssw_connection"] == "direct":
+        browser_transport._individual_proxy_provider = lambda: None
+        logging.getLogger(__name__).info("SSW proxy mode: DIRECT")
+        return True
 
     for key in PROXY_SECRET_KEYS:
         os.environ.pop(key, None)
@@ -313,10 +364,30 @@ class AgentRuntime:
         self.client = AgentClient(
             settings, session=_proxy_session(settings.server_url), agent_version=INDIVIDUAL_AGENT_VERSION,
         )
-        self.executor = LocalAgentExecutor(self.client, registry)
+        self.current_task = None
+        self.current_context = None
+        from modules.local_agent.activity_history import load as load_history
+        self.history = load_history()
+        self.executor = LocalAgentExecutor(self.client, registry, on_event=self._on_event)
         self.remote_auth = WindowsRemoteAuthExecutor(self.client)
         self.poll_seconds = settings.poll_seconds
         self.status = "Conectando"
+
+    def _on_event(self, state, task, context):
+        from datetime import datetime, timezone
+        if state == "started":
+            self.current_task, self.current_context = task, context
+            self.status = "Executando"
+        else:
+            self.history.insert(0, {"at": datetime.now(timezone.utc).isoformat(),
+                                    "task": task, "state": state})
+            del self.history[30:]
+            from modules.local_agent.activity_history import save as save_history
+            try:
+                save_history(self.history)
+            except OSError:
+                logging.getLogger(__name__).warning("Não foi possível salvar o histórico local.")
+            self.current_task = self.current_context = None
 
     def run(self, update_status=None) -> None:
         while not self.stop_event.is_set():
@@ -423,7 +494,13 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=default_config_path())
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    mutex = _single_instance()
+    if args.once:
+        mutex = _single_instance()
+    else:
+        from modules.local_agent.desktop import establish_instance
+        _, server = establish_instance()
+        if server is None:
+            return 0
     _configure_logging()
     _prepare_playwright()
     if args.server_url or args.pair_code:
@@ -433,40 +510,36 @@ def main() -> int:
     elif args.config.is_file():
         config = load_config(args.config)
     elif args.config.with_name("enrollment.json").is_file():
-        config = _finish_enrollment(args.config, args.config.with_name("enrollment.json"), _proxy_session())
+        try:
+            config = _finish_enrollment(args.config, args.config.with_name("enrollment.json"), _proxy_session())
+        except Exception as exc:
+            from modules.local_agent.windows_proxy import ProxyResolutionError
+            if not args.once and isinstance(exc, ProxyResolutionError):
+                from PySide6.QtWidgets import QMessageBox
+                logging.getLogger(__name__).warning("Enrollment proxy failed: %s", exc)
+                QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
+            raise
     else:
         config = _interactive_pair(args.config)
     _apply_config(config)
-    proxy_ready = _prepare_individual_proxy(interactive=not args.once)
-    runtime = AgentRuntime()
+    proxy_ready = _prepare_individual_proxy(interactive=False)
+    try:
+        runtime = AgentRuntime()
+    except Exception as exc:
+        from modules.local_agent.windows_proxy import ProxyResolutionError
+        if not args.once and isinstance(exc, ProxyResolutionError):
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
+        raise
     runtime.remote_auth.proxy_needs_configuration = not proxy_ready
     if not proxy_ready:
         runtime.status = PROXY_STATUS
     if args.once:
         runtime.remote_auth.run_once() or runtime.executor.run_once()
         return 0
-    if _run_tray(runtime):
-        import tkinter as tk
-        from tkinter import messagebox
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            messagebox.showinfo("Nexus Local Agent", "Tarefas encerradas. Solicite à TI a revogação da autorização anterior antes de parear novamente. A configuração atual será preservada até a nova aprovação.", parent=root)
-        finally:
-            root.destroy()
-        pending = args.config.with_name("enrollment.json")
-        if pending.is_file():
-            _finish_enrollment(args.config, pending, _proxy_session())
-        else:
-            _interactive_pair(args.config)
-        # Restart manually to avoid sharing browser sessions across identities.
-        root = tk.Tk()
-        root.withdraw()
-        try:
-            messagebox.showinfo("Nexus Local Agent", "Autorização salva. Abra o agente novamente.", parent=root)
-        finally:
-            root.destroy()
-    _ = mutex
+    from modules.local_agent.desktop import run_desktop
+    from modules.local_agent.desktop_prefs import load as load_desktop_prefs
+    run_desktop(runtime, server, start_minimized=load_desktop_prefs()["start_minimized"])
     return 0
 
 

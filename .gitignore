@@ -86,3 +86,4 @@ data/nexus_local_agent.sqlite3-wal
 # Nexus Agent build artifacts
 /build/
 /dist/
+.pytest-tmp*/
