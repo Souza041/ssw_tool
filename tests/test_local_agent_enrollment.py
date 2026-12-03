@@ -11,8 +11,9 @@ def test_enrollment(tmp_path):
     assert repo.collect_enrollment(ref, token=token, tasks=tasks)['state'] == 'PENDING'
     with pytest.raises(LookupError):
         repo.collect_enrollment(ref, token=secrets.token_urlsafe(48), tasks=tasks)
-    with pytest.raises(RuntimeError):
-        repo.request_enrollment(usuario='jovino', machine_name='PC2', token=secrets.token_urlsafe(48), source='test')
+    second_token = secrets.token_urlsafe(48)
+    second_ref = repo.request_enrollment(usuario='jovino', machine_name='PC2', token=second_token, source='test')
+    assert repo.collect_enrollment(second_ref, token=second_token, tasks=tasks)['state'] == 'PENDING'
     repo.decide_enrollment(ref, approve=True, actor='admin')
     result = repo.collect_enrollment(ref, token=token, tasks=tasks)
     assert repo.collect_enrollment(ref, token=token, tasks=tasks) == result

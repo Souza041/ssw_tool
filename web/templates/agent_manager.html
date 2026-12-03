@@ -8,7 +8,7 @@
   <section><h2>Usuários e automações</h2>
     {% for user in users %}
     <article class="am-agent"><header class="am-agent-head"><div><h3>{{ user.identity_key }}</h3>
-      <p>{{ user.agent_count }} agente(s) ativo(s) · {% if user.disabled_at %}Conta desativada{% else %}Conta ativa ou legada{% endif %}</p></div></header>
+      <p>{{ user.agent_count }} agente(s) ativo(s) · {% if user.disabled_at %}Acesso suspenso{% else %}Acesso ativo{% endif %}</p></div></header>
       <p><strong>Permissões:</strong> {{ user.permissions | join(', ') if user.permissions else 'Nenhuma' }}</p>
       <form class="am-access-form" action="/admin/agent-access/permissions" method="post">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
@@ -16,13 +16,21 @@
         <button class="am-button am-primary" name="action" value="grant" type="submit">Conceder</button>
         <button class="am-button" name="action" value="remove" type="submit">Remover</button>
       </form>
-      {% if user.has_account %}<form class="am-account-form" action="/admin/agent-access/account" method="post">
-        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
-        <button class="am-button am-destructive" name="action" value="{{ 'enable' if user.disabled_at else 'disable' }}" type="submit">{{ 'Ativar conta Nexus' if user.disabled_at else 'Desativar conta Nexus' }}</button>
-      </form>{% endif %}
     </article>
     {% else %}<p>Nenhuma identidade cadastrada.</p>{% endfor %}
   </section>
+  <details><summary>Solicitações de pareamento{% if requests %} ({{ requests|length }}){% endif %}</summary>
+    <p>Confirme a identidade SSW com a pessoa solicitante antes de autorizar este computador.</p>
+    <table><thead><tr><th>Identidade informada</th><th>Computador</th><th>Referência</th><th>Solicitado em</th><th>Ação</th></tr></thead><tbody>
+    {% for item in requests %}<tr><td>{{ item.identity_key }}</td><td>{{ item.machine_name }}</td>
+      <td><code>{{ item.id }}</code></td><td>{{ item.created_at }}</td><td>
+      <form class="am-inline-actions" action="/admin/agent-manager/decision" method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="ref" value="{{ item.id }}">
+        <button class="am-button am-primary" name="action" value="approve" type="submit">Autorizar</button>
+        <button class="am-button am-destructive" name="action" value="reject" type="submit">Recusar</button>
+      </form></td></tr>{% else %}<tr><td colspan="5">Nenhuma solicitação pendente.</td></tr>{% endfor %}
+    </tbody></table>
+  </details>
   <details><summary>Sessões e agentes</summary>
     <p>Agentes legados continuam válidos durante a transição.</p>
     <table><thead><tr><th>Identidade</th><th>Computador</th><th>Versão</th><th>Último contato</th><th>Estado</th><th>Ação</th></tr></thead><tbody>
@@ -32,6 +40,14 @@
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent_id" value="{{ agent.agent_id }}">
         <button class="am-button am-destructive" type="submit">Revogar sessão</button></form>{% endif %}</td></tr>{% endfor %}
     </tbody></table>
+  </details>
+  <details><summary>Suspensões legadas</summary>
+    <p>Controles preservados para identidades registradas na migração anterior.</p>
+    {% for user in users if user.has_account %}<form class="am-account-form" action="/admin/agent-access/account" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
+      <span>{{ user.identity_key }}</span>
+      <button class="am-button am-destructive" name="action" value="{{ 'enable' if user.disabled_at else 'disable' }}" type="submit">{{ 'Reativar' if user.disabled_at else 'Suspender' }}</button>
+    </form>{% endfor %}
   </details>
   <details><summary>Auditoria de permissões</summary><table><thead><tr><th>Quando</th><th>Identidade</th><th>Administrador</th><th>Automação</th><th>Ação</th></tr></thead><tbody>
     {% for entry in permission_audit %}<tr><td>{{ entry.occurred_at }}</td><td>{{ entry.identity_key }}</td><td>{{ entry.actor }}</td>

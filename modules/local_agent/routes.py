@@ -5,9 +5,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
-import os
 from typing import Any
-from urllib.parse import urlencode
 
 from fastapi import Form, APIRouter, Header, HTTPException, Path as ApiPath, Query, Request, UploadFile, File
 from pydantic import BaseModel, ConfigDict, Field
@@ -746,85 +744,6 @@ class EnrollmentPoll(BaseModel):
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{64}$")
 
 
-class NexusLoginStart(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    challenge: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
-    callback_url: str = Field(max_length=100)
-    machine_name: str = Field(min_length=1, max_length=64)
-
-
-class NexusLoginExchange(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    request_id: str = Field(min_length=32, max_length=128)
-    code: str = Field(min_length=32, max_length=128)
-    verifier: str = Field(min_length=43, max_length=128)
-
-
-def _identity_feature():
-    if os.getenv("NEXUS_AGENT_IDENTITY_ENABLED", "false").strip().lower() not in {"1", "true", "yes"}:
-        raise HTTPException(503, "Login Nexus indisponível.")
-
-
-@router.post("/api/local-agent/v1/login/start", status_code=201)
-def nexus_login_start(body: NexusLoginStart, request: Request):
-    _identity_feature()
-    settings = _settings()
-    try:
-        request_id = _repository(settings).start_nexus_login(
-            challenge=body.challenge, callback_url=body.callback_url,
-            machine_name=body.machine_name,
-            source=request.client.host if request.client else "unknown")
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
-    except RuntimeError:
-        raise HTTPException(429, "Limite temporário de login excedido.") from None
-    return {"request_id": request_id,
-            "browser_url": f"/agent-login?{urlencode({'request_id': request_id})}"}
-
-
-@router.get("/agent-login")
-def nexus_login_form(request: Request, request_id: str = Query(..., min_length=32, max_length=128)):
-    from fastapi.templating import Jinja2Templates
-    _identity_feature()
-    if not _repository(_settings()).nexus_login_available(request_id):
-        raise HTTPException(410, "Solicitação de login expirada.")
-    csrf = secrets.token_urlsafe(32)
-    request.session["nexus_agent_login_csrf"] = csrf
-    return Jinja2Templates(directory="web/templates").TemplateResponse(request, "agent_login.html", {
-        "request_id": request_id, "csrf": csrf,
-    })
-
-
-@router.post("/agent-login")
-def nexus_login_submit(request: Request, request_id: str = Form(...),
-                       identity: str = Form(...), password: str = Form(...), csrf: str = Form(...)):
-    from fastapi.responses import RedirectResponse
-    _identity_feature()
-    expected = request.session.pop("nexus_agent_login_csrf", "")
-    if not expected or not secrets.compare_digest(expected, csrf):
-        raise HTTPException(403, "Formulário de login expirado.")
-    try:
-        callback, code = _repository(_settings()).authorize_nexus_login(
-            request_id=request_id, identity_key=identity, password=password,
-            source=request.client.host if request.client else "unknown")
-    except (PermissionError, ValueError):
-        raise HTTPException(401, "Credenciais Nexus inválidas.") from None
-    except RuntimeError:
-        raise HTTPException(429, "Limite temporário de tentativas excedido.") from None
-    return RedirectResponse(callback + "?" + urlencode({"request_id": request_id, "code": code}),
-                            status_code=303)
-
-
-@router.post("/api/local-agent/v1/login/exchange", status_code=201)
-def nexus_login_exchange(body: NexusLoginExchange):
-    _identity_feature()
-    try:
-        return _repository(_settings()).consume_nexus_login(
-            request_id=body.request_id, code=body.code, verifier=body.verifier)
-    except PermissionError:
-        raise HTTPException(401, "Código de login inválido ou expirado.") from None
-
-
 @router.post("/api/local-agent/v1/logout", status_code=204)
 def nexus_agent_logout(x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
                        authorization: str = Header("", alias="Authorization")):
@@ -880,7 +799,7 @@ def agent_manager(request: Request):
     from modules.local_agent.contracts import permission_revision
     from modules.local_agent.repository import utc_text, utc_now
     settings, repo = _admin(request)
-    _, agents = repo.enrollment_overview()
+    requests, agents = repo.enrollment_overview()
     users = repo.identity_access_overview()
     ceiling = individual_permission_ceiling(settings)
     for agent in agents:
@@ -901,6 +820,7 @@ def agent_manager(request: Request):
     return Jinja2Templates(directory="web/templates").TemplateResponse(
         request, "agent_manager.html", {
             "is_admin": True, "users": users, "agents": agents,
+            "requests": [item for item in requests if item["state"] == "PENDING" and item["expires_at"] >= utc_text(utc_now())],
             "grantable_tasks": sorted(ceiling),
             "permission_audit": repo.permission_audit(), "access_audit": repo.access_audit(),
             "now": utc_text(utc_now()),

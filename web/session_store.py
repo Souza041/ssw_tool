@@ -1,6 +1,5 @@
 import uuid
 import time
-import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -109,13 +108,14 @@ def obter_client(request: Request) -> Any | None:
         SESSOES_CRIADAS_EM.pop(session_id, None)
         request.session.clear()
         return None
-    if (getattr(client, "remote_authenticated", False)
-            and os.getenv("NEXUS_AGENT_IDENTITY_ENABLED", "false").strip().lower() in {"1", "true", "yes"}):
+    if getattr(client, "remote_authenticated", False):
         try:
             from modules.local_agent.config import load_server_settings
             from modules.local_agent.repository import LocalAgentRepository
-            repository = LocalAgentRepository(load_server_settings().database_path)
-            active = repository.agent_access_active(client.agent_id)
+            settings = load_server_settings()
+            repository = LocalAgentRepository(settings.database_path)
+            active = (client.agent_id in settings.tokens
+                      or repository.agent_access_active(client.agent_id))
         except Exception:
             active = False
         if not active:

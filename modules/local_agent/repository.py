@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -13,7 +12,6 @@ import threading
 import re
 from typing import Any, Iterator
 import uuid
-from urllib.parse import urlsplit
 
 from modules.local_agent.contracts import (
     checked_json_object,
@@ -26,7 +24,6 @@ from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS,
     MANUAL_ARTIFACT_KIND, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
 )
-from modules.local_agent.nexus_identity import hash_password, verify_password
 
 
 _schema_lock = threading.Lock()
@@ -1141,27 +1138,6 @@ class LocalAgentRepository:
             raise ValueError("Identidade de pareamento inválida.")
         return "/".join(parts)
 
-    def provision_nexus_account(self, *, identity_key: str, password: str) -> None:
-        identity = self._identity_key(identity_key)
-        encoded = hash_password(password)
-        timestamp = utc_text(utc_now())
-        with self._transaction(immediate=True) as db:
-            existed = db.execute("SELECT 1 FROM local_agent_nexus_accounts WHERE identity_key=?",
-                                 (identity,)).fetchone() is not None
-            db.execute("""
-                INSERT INTO local_agent_nexus_accounts (identity_key,password_hash,created_at)
-                VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET password_hash=excluded.password_hash
-            """, (identity, encoded, timestamp))
-            db.execute("""
-                INSERT OR IGNORE INTO local_agent_identity_permissions
-                    (identity_key,tasks_json,updated_at) VALUES (?, '[]', ?)
-            """, (identity, timestamp))
-            db.execute("""
-                INSERT INTO local_agent_access_audit
-                    (occurred_at,identity_key,agent_id,actor,action)
-                VALUES (?,?,NULL,'vps-admin',?)
-            """, (timestamp, identity, "reset-password" if existed else "provision-account"))
-
     def set_nexus_account_disabled(self, *, identity_key: str, disabled: bool,
                                    actor: str = "vps-admin") -> bool:
         identity = self._identity_key(identity_key)
@@ -1188,131 +1164,6 @@ class LocalAgentRepository:
                       "disable" if disabled else "enable"))
         return result.rowcount == 1
 
-    @staticmethod
-    def _checked_callback(value: str) -> str:
-        parsed = urlsplit(value)
-        if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1"
-                or parsed.username or parsed.password or parsed.path != "/callback"
-                or parsed.query or parsed.fragment or not parsed.port
-                or not 1024 <= parsed.port <= 65535):
-            raise ValueError("Callback local inválido.")
-        return value
-
-    def start_nexus_login(self, *, challenge: str, callback_url: str,
-                          machine_name: str, source: str) -> str:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge):
-            raise ValueError("Desafio de login inválido.")
-        callback = self._checked_callback(callback_url)
-        machine = re.sub(r"[^A-Za-z0-9._-]", "-", machine_name)[:64] or "windows"
-        now = utc_now()
-        request_id = secrets.token_urlsafe(32)
-        with self._transaction(immediate=True) as db:
-            count = db.execute("""
-                SELECT COUNT(*) FROM local_agent_login_flows
-                WHERE source=? AND created_at>=?
-            """, (source, utc_text(now - timedelta(minutes=10)))).fetchone()[0]
-            if count >= 30:
-                raise RuntimeError("Limite temporário de login excedido.")
-            db.execute("""
-                INSERT INTO local_agent_login_flows
-                    (request_id,code_challenge,callback_url,machine_name,source,created_at,expires_at)
-                VALUES (?,?,?,?,?,?,?)
-            """, (request_id, challenge, callback, machine, source,
-                  utc_text(now), utc_text(now + timedelta(minutes=5))))
-        return request_id
-
-    def nexus_login_available(self, request_id: str) -> bool:
-        with self._connect() as db:
-            row = db.execute("""
-                SELECT 1 FROM local_agent_login_flows
-                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
-                  AND code_hash IS NULL
-            """, (request_id, utc_text(utc_now()))).fetchone()
-        return row is not None
-
-    def authorize_nexus_login(self, *, request_id: str, identity_key: str,
-                              password: str, source: str) -> tuple[str, str]:
-        identity = self._identity_key(identity_key)
-        now = utc_now()
-        with self._transaction(immediate=True) as db:
-            count = db.execute("""
-                SELECT COUNT(*) FROM local_agent_login_audit
-                WHERE identity_key=? AND succeeded=0 AND occurred_at>=?
-            """, (identity, utc_text(now - timedelta(minutes=15)))).fetchone()[0]
-            if count >= 5:
-                raise RuntimeError("Limite temporário de tentativas excedido.")
-            flow = db.execute("""
-                SELECT callback_url FROM local_agent_login_flows
-                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
-                  AND code_hash IS NULL
-            """, (request_id, utc_text(now))).fetchone()
-            account = db.execute("""
-                SELECT password_hash FROM local_agent_nexus_accounts
-                WHERE identity_key=? AND disabled_at IS NULL
-            """, (identity,)).fetchone()
-            valid = bool(flow and account and verify_password(password, account["password_hash"]))
-            db.execute("""
-                INSERT INTO local_agent_login_audit
-                    (identity_key,source,occurred_at,succeeded) VALUES (?,?,?,?)
-            """, (identity, source[:128], utc_text(now), int(valid)))
-            if valid:
-                code = secrets.token_urlsafe(32)
-                db.execute("""
-                    UPDATE local_agent_login_flows SET identity_key=?, code_hash=?
-                    WHERE request_id=? AND code_hash IS NULL
-                """, (identity, hashlib.sha256(code.encode()).hexdigest(), request_id))
-                result = (flow["callback_url"], code)
-            else:
-                result = None
-        if result is None:
-            raise PermissionError("Credenciais Nexus inválidas.")
-        return result
-
-    def consume_nexus_login(self, *, request_id: str, code: str, verifier: str) -> dict[str, Any]:
-        if (not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", verifier)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", code)):
-            raise PermissionError("Código de login inválido.")
-        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        now = utc_now()
-        timestamp = utc_text(now)
-        with self._transaction(immediate=True) as db:
-            flow = db.execute("""
-                SELECT code_challenge,code_hash,identity_key,machine_name
-                FROM local_agent_login_flows
-                WHERE request_id=? AND expires_at>=? AND consumed_at IS NULL
-            """, (request_id, timestamp)).fetchone()
-            if (flow is None or not flow["code_hash"] or flow["code_challenge"] != challenge
-                    or not secrets.compare_digest(flow["code_hash"], hashlib.sha256(code.encode()).hexdigest())):
-                raise PermissionError("Código de login inválido ou expirado.")
-            account = db.execute("""
-                SELECT 1 FROM local_agent_nexus_accounts
-                WHERE identity_key=? AND disabled_at IS NULL
-            """, (flow["identity_key"],)).fetchone()
-            if account is None:
-                raise PermissionError("Conta Nexus indisponível.")
-            agent_id = "windows-" + secrets.token_hex(12)
-            token = secrets.token_urlsafe(48)
-            tasks = db.execute("""
-                SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?
-            """, (flow["identity_key"],)).fetchone()
-            if tasks is None:
-                raise PermissionError("Conta sem política de acesso.")
-            db.execute("""
-                INSERT INTO local_agent_credentials
-                    (agent_id,token_hash,tasks_json,machine_name,created_at,expires_at)
-                VALUES (?,?,?,?,?,?)
-            """, (agent_id, hashlib.sha256(token.encode()).hexdigest(), tasks["tasks_json"],
-                  flow["machine_name"], timestamp, utc_text(now + timedelta(days=30))))
-            db.execute("""
-                INSERT INTO local_agent_identity_agents (identity_key,agent_id,created_at)
-                VALUES (?,?,?)
-            """, (flow["identity_key"], agent_id, timestamp))
-            db.execute("""
-                UPDATE local_agent_login_flows SET consumed_at=? WHERE request_id=? AND consumed_at IS NULL
-            """, (timestamp, request_id))
-        return {"agent_id": agent_id, "token": token, "identity": flow["identity_key"],
-                "tasks": json.loads(tasks["tasks_json"]), "expires_at": utc_text(now + timedelta(days=30))}
-
     def logout_dynamic_agent(self, agent_id: str) -> bool:
         with self._connect() as db:
             active = db.execute("""
@@ -1332,10 +1183,6 @@ class LocalAgentRepository:
                 raise RuntimeError("Limite temporário de solicitações atingido.")
             if db.execute("SELECT COUNT(*) FROM local_agent_enrollment WHERE source=? AND created_at>=?", (source, utc_text(now-timedelta(minutes=10)))).fetchone()[0] >= 20:
                 raise RuntimeError("Limite temporário de solicitações atingido.")
-            if db.execute("SELECT 1 FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL", (identity,)).fetchone():
-                raise RuntimeError("Usuário já possui agente autorizado.")
-            if db.execute("SELECT 1 FROM local_agent_enrollment WHERE identity_key=? AND state IN ('PENDING','APPROVED') AND expires_at>=?", (identity, utc_text(now))).fetchone():
-                raise RuntimeError("Já existe solicitação em andamento.")
             ref = secrets.token_hex(12)
             db.execute("INSERT INTO local_agent_enrollment (id,identity_key,machine_name,token_hash,created_at,expires_at,state,source) VALUES (?,?,?,?,?,?,?,?)", (ref,identity,machine,digest,utc_text(now),utc_text(now+timedelta(minutes=15)),"PENDING",source))
         return ref
@@ -1346,8 +1193,6 @@ class LocalAgentRepository:
             row = db.execute("SELECT * FROM local_agent_enrollment WHERE id=? AND state='PENDING' AND expires_at>=?", (ref,now)).fetchone()
             if row is None:
                 raise LookupError("Solicitação indisponível.")
-            if approve and db.execute("SELECT 1 FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL", (row['identity_key'],)).fetchone():
-                raise RuntimeError("Usuário já possui agente autorizado.")
             db.execute("UPDATE local_agent_enrollment SET state=?, decided_by=?, decided_at=? WHERE id=?", ("APPROVED" if approve else "REJECTED",actor[:80],now,ref))
 
     def collect_enrollment(self, ref, *, token, tasks):
@@ -1361,23 +1206,24 @@ class LocalAgentRepository:
                 cred = db.execute("SELECT tasks_json FROM local_agent_credentials WHERE agent_id=? AND revoked_at IS NULL", (row['agent_id'],)).fetchone()
                 if cred is None:
                     return {"state":"REVOKED"}
-                return {"state":"ISSUED","agent_id":row['agent_id'],"tasks":json.loads(cred['tasks_json'])}
+                return {"state":"ISSUED","agent_id":row['agent_id'],"tasks":json.loads(cred['tasks_json']),"identity":row['identity_key']}
             if row['expires_at'] < now:
                 return {"state":"EXPIRED"}
             if row['state'] != 'APPROVED':
                 return {"state":row['state']}
-            if db.execute("SELECT 1 FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL", (row['identity_key'],)).fetchone():
-                raise RuntimeError("Usuário já possui agente autorizado.")
             checked = sorted({checked_task(t) for t in tasks})
             if not checked:
                 raise RuntimeError("Nenhuma tarefa autorizada.")
             agent = 'windows-' + secrets.token_hex(12)
-            db.execute("INSERT INTO local_agent_credentials (agent_id,token_hash,tasks_json,machine_name,created_at) VALUES (?,?,?,?,?)", (agent,digest,json.dumps(checked),row['machine_name'],now))
-            db.execute("INSERT INTO local_agent_user_bindings (identity_key,agent_id,created_at) VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET agent_id=excluded.agent_id,created_at=excluded.created_at,revoked_at=NULL WHERE local_agent_user_bindings.revoked_at IS NOT NULL", (row['identity_key'],agent,now))
+            policy = db.execute("SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?",
+                                (row['identity_key'],)).fetchone()
+            effective = json.loads(policy['tasks_json']) if policy else checked
+            db.execute("INSERT INTO local_agent_credentials (agent_id,token_hash,tasks_json,machine_name,created_at) VALUES (?,?,?,?,?)", (agent,digest,json.dumps(effective),row['machine_name'],now))
+            db.execute("INSERT OR IGNORE INTO local_agent_user_bindings (identity_key,agent_id,created_at) VALUES (?,?,?)", (row['identity_key'],agent,now))
             db.execute("INSERT OR IGNORE INTO local_agent_identity_permissions (identity_key,tasks_json,updated_at) VALUES (?,?,?)", (row['identity_key'], json.dumps(checked), now))
             db.execute("INSERT INTO local_agent_identity_agents (identity_key,agent_id,created_at) VALUES (?,?,?)", (row['identity_key'],agent,now))
             db.execute("UPDATE local_agent_enrollment SET state='ISSUED',agent_id=? WHERE id=?", (agent,ref))
-            return {"state":"ISSUED","agent_id":agent,"tasks":checked}
+            return {"state":"ISSUED","agent_id":agent,"tasks":effective,"identity":row['identity_key']}
 
     def enrollment_overview(self):
         with self._connect() as db:
@@ -1583,12 +1429,6 @@ class LocalAgentRepository:
         code = f"{secrets.token_hex(6).upper()}-{secrets.token_hex(6).upper()}"
         code_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
         with self._transaction(immediate=True) as db:
-            active = db.execute("""
-                SELECT 1 FROM local_agent_user_bindings
-                WHERE identity_key=? AND revoked_at IS NULL
-            """, (identity_key,)).fetchone()
-            if active is not None:
-                raise RuntimeError("Usuário já possui um agente ativo; revogue-o antes de parear novamente.")
             db.execute("""
                 INSERT INTO local_agent_pairings (
                     code_hash, identity_key, tasks_json, created_by, created_at, expires_at
@@ -1629,12 +1469,13 @@ class LocalAgentRepository:
             tasks = frozenset(json.loads(pairing["tasks_json"]))
             if grant_ceiling is not None:
                 tasks &= grant_ceiling
-            active = db.execute("""
-                SELECT 1 FROM local_agent_user_bindings
-                WHERE identity_key=? AND revoked_at IS NULL
+            existing_policy = db.execute("""
+                SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?
             """, (pairing["identity_key"],)).fetchone()
-            if active is not None:
-                raise RuntimeError("Usuário já possui um agente ativo.")
+            if existing_policy is not None:
+                tasks = frozenset(json.loads(existing_policy["tasks_json"]))
+                if grant_ceiling is not None:
+                    tasks &= grant_ceiling
             slug = re.sub(r"[^a-z0-9]+", "-", machine.casefold()).strip("-")[:32] or "windows"
             agent_id = f"{slug}-{secrets.token_hex(4)}"
             if not agent_id[0].isalpha():
@@ -1645,7 +1486,7 @@ class LocalAgentRepository:
                 ) VALUES (?, ?, ?, ?, ?)
             """, (agent_id, token_hash, json.dumps(sorted(tasks)), machine, timestamp))
             db.execute("""
-                INSERT INTO local_agent_user_bindings (
+                INSERT OR IGNORE INTO local_agent_user_bindings (
                     identity_key, agent_id, created_at
                 ) VALUES (?, ?, ?)
             """, (pairing["identity_key"], agent_id, timestamp))

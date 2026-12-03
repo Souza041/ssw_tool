@@ -261,7 +261,7 @@ def load_server_settings() -> ServerSettings:
             "NEXUS_SSW_REMOTE_AUTH_MAX_PENDING", 50, 1, 500
         ),
     )
-    if settings.enabled and not settings.tokens and not nexus_identity_enabled:
+    if settings.enabled and not settings.tokens and not settings.pairing_enabled and not nexus_identity_enabled:
         raise LocalAgentConfigurationError(
             "Local Agent habilitado sem tokens de agentes configurados."
         )
@@ -307,7 +307,7 @@ def load_server_settings() -> ServerSettings:
             and AGENT_ID_RE.fullmatch(settings.remote_auth_agent_id) is not None
             and settings.remote_auth_agent_id in settings.tokens
         )
-        if not settings.remote_auth_bindings and not legacy_agent_valid and not nexus_identity_enabled:
+        if not settings.remote_auth_bindings and not legacy_agent_valid and not settings.pairing_enabled and not nexus_identity_enabled:
             raise LocalAgentConfigurationError(
                 "Autenticação remota exige vínculos usuário/agente ou agente legado válido."
             )
