@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 from pathlib import Path
 import signal
@@ -23,6 +24,11 @@ from modules.local_agent.executor import (
     LocalAgentExecutor,
     register_builtin_handlers,
 )
+from modules.local_agent.executor_runtime import (
+    AlreadyRunningError,
+    acquire_single_instance,
+    configure_file_logging,
+)
 from modules.local_agent.remote_auth import RemoteAuthError, WindowsRemoteAuthExecutor
 from modules.local_agent.ssw_tasks import register_ssw_handlers
 
@@ -39,7 +45,20 @@ def main() -> int:
         "--env-file", type=Path,
         help="Arquivo privado fora do repositório, por exemplo em ProgramData.",
     )
+    parser.add_argument(
+        "--log-file", type=Path,
+        help="Log rotativo único (logging, stdout, stderr e exceções).",
+    )
     args = parser.parse_args()
+    try:
+        # Antes do log e da configuração; o handle vive até o fim de main().
+        instance_lock = acquire_single_instance()
+    except AlreadyRunningError as exc:
+        if sys.stderr is not None:
+            print(f"{exc} Encerrando sem iniciar.", file=sys.stderr)
+        return 3
+    if args.log_file:
+        configure_file_logging(args.log_file)
     if args.env_file:
         load_private_environment(args.env_file, project_root=PROJECT_ROOT)
     if os.getenv("NEXUS_LOCAL_AGENT_SSW_HANDLERS_ENABLED", "false").strip().lower() in {
@@ -55,6 +74,10 @@ def main() -> int:
             allowed_prefixes=SSW_RUNTIME_PREFIXES,
         )
     settings = load_executor_settings()
+    logging.getLogger("executor").info(
+        "Executor central iniciado (agente=%s, pid=%s, mutex=%s).",
+        settings.agent_id, os.getpid(), bool(instance_lock),
+    )
     registry = HandlerRegistry()
     register_builtin_handlers(registry)
     register_ssw_handlers(registry)
