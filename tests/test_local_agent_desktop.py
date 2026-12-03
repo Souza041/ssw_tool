@@ -15,12 +15,14 @@ def test_close_hides_window_without_stopping_worker(monkeypatch, tmp_path):
     from modules.local_agent import desktop_prefs
     monkeypatch.setattr(desktop_prefs, "path", lambda: tmp_path / "desktop.json")
     monkeypatch.setattr(AgentWindow, "check_release", lambda self: None)
+    monkeypatch.setattr(AgentWindow, "check_identity", lambda self: None)
     app = QApplication.instance() or QApplication([])
     runtime = SimpleNamespace(
         client=SimpleNamespace(settings=SimpleNamespace(agent_id="paired-test", server_url="https://nexus.invalid"),
-                               last_contact_at=None, last_latency_ms=None),
+                               last_contact_at=None, last_latency_ms=None, permissions=[]),
         status="Conectado", current_task=None, current_context=None, history=[],
-        stop_event=threading.Event(), remote_auth=SimpleNamespace(proxy_needs_configuration=False),
+        stop_event=threading.Event(), identity="rod/test",
+        remote_auth=SimpleNamespace(proxy_needs_configuration=False),
     )
     window = AgentWindow(runtime, None)
     window.show()

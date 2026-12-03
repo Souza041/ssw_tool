@@ -38,6 +38,8 @@ def _icon(color: str) -> QIcon:
 class Bridge(QObject):
     release = Signal(object)
     diagnostic = Signal(str)
+    logout_result = Signal(bool, str)
+    identity = Signal(str)
 
 
 class AgentWindow(QMainWindow):
@@ -48,6 +50,8 @@ class AgentWindow(QMainWindow):
         self.bridge = Bridge()
         self.bridge.release.connect(self._show_release)
         self.bridge.diagnostic.connect(self._show_diagnostic)
+        self.bridge.logout_result.connect(self._show_logout_result)
+        self.bridge.identity.connect(self._show_identity)
         self.release_data = None
         self._last_status = None
         self.setWindowTitle("Nexus Local Agent")
@@ -100,6 +104,7 @@ class AgentWindow(QMainWindow):
         self.timer.start(1000)
         self.refresh()
         QTimer.singleShot(0, self.check_release)
+        QTimer.singleShot(0, self.check_identity)
         self.release_timer = QTimer(self)
         self.release_timer.timeout.connect(self.check_release)
         self.release_timer.start(6 * 60 * 60 * 1000)
@@ -126,10 +131,13 @@ class AgentWindow(QMainWindow):
         card_layout.setSpacing(15)
         self.status = QLabel()
         self.pairing = QLabel(f"Pareamento: {self.runtime.client.settings.agent_id}")
+        self.identity = QLabel("Identidade: " + (self.runtime.identity or "Indisponível"))
         self.version = QLabel(f"Versão: {INDIVIDUAL_AGENT_VERSION}")
+        self.permissions = QLabel("Automações autorizadas: Indisponível")
         self.heartbeat = QLabel("Última comunicação: Indisponível")
         self.latency = QLabel("Latência: Indisponível")
-        for label in (self.status, self.pairing, self.version, self.heartbeat, self.latency):
+        for label in (self.status, self.identity, self.pairing, self.permissions,
+                      self.version, self.heartbeat, self.latency):
             card_layout.addWidget(label)
         layout.addWidget(card)
         layout.addStretch()
@@ -203,6 +211,9 @@ class AgentWindow(QMainWindow):
         form.addRow(self.notifications)
         layout.addLayout(form)
         layout.addWidget(QLabel("A conexão SSW e suas credenciais de proxy são configuradas separadamente."))
+        logout_button = QPushButton("Sair da conta Nexus")
+        logout_button.clicked.connect(self.logout)
+        layout.addWidget(logout_button)
         layout.addStretch()
         return page
 
@@ -272,6 +283,9 @@ class AgentWindow(QMainWindow):
     def refresh(self):
         status = self.runtime.status
         self.status.setText("Estado: " + status)
+        permissions = self.runtime.client.permissions
+        self.permissions.setText("Automações autorizadas: " +
+                                 (", ".join(permissions) if permissions else "Nenhuma ou indisponível"))
         self.heartbeat.setText("Última comunicação: " + (self.runtime.client.last_contact_at or "Indisponível"))
         latency = self.runtime.client.last_latency_ms
         self.latency.setText("Latência: " + (f"{latency} ms" if latency is not None else "Indisponível"))
@@ -294,12 +308,33 @@ class AgentWindow(QMainWindow):
     def check_release(self):
         def work():
             try:
-                response = self.runtime.client.session.get(self.runtime.client.settings.server_url + "/api/local-agent/v1/release", timeout=15)
+                from modules.local_agent.windows_app import _proxy_session
+                response = _proxy_session(self.runtime.client.settings.server_url).get(
+                    self.runtime.client.settings.server_url + "/api/local-agent/v1/release", timeout=15)
                 response.raise_for_status()
                 self.bridge.release.emit(response.json())
             except Exception:
                 self.bridge.release.emit(None)
         threading.Thread(target=work, daemon=True).start()
+
+    def check_identity(self):
+        def work():
+            try:
+                from modules.local_agent.windows_app import _proxy_session
+                response = _proxy_session(self.runtime.client.settings.server_url).get(
+                    self.runtime.client.settings.server_url + "/api/local-agent/v1/me",
+                    headers=self.runtime.client.headers, timeout=15)
+                response.raise_for_status()
+                identity = response.json().get("identity", "")
+                if isinstance(identity, str):
+                    self.bridge.identity.emit(identity)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_identity(self, identity):
+        self.runtime.identity = identity
+        self.identity.setText("Identidade: " + (identity or "Indisponível"))
 
     def _show_release(self, data):
         self.release_data = data if isinstance(data, dict) and data.get("available") else None
@@ -334,7 +369,8 @@ class AgentWindow(QMainWindow):
                 url = urljoin(self.runtime.client.settings.server_url, data["download_url"])
                 if urlsplit(url).scheme != "https" or urlsplit(url).netloc != urlsplit(self.runtime.client.settings.server_url).netloc:
                     raise ValueError("Origem do download inválida")
-                response = self.runtime.client.session.get(url, stream=True, timeout=60)
+                from modules.local_agent.windows_app import _proxy_session
+                response = _proxy_session(self.runtime.client.settings.server_url).get(url, stream=True, timeout=60)
                 response.raise_for_status()
                 digest, size = hashlib.sha256(), 0
                 temporary = Path(destination + ".part")
@@ -387,6 +423,30 @@ class AgentWindow(QMainWindow):
         self.runtime.stop_event.set()
         self.tray.hide()
         QApplication.instance().quit()
+
+    def logout(self):
+        if self.runtime.current_task:
+            QMessageBox.information(self, "Sair da conta", "Aguarde a conclusão da tarefa em andamento.")
+            return
+        def work():
+            self.runtime.stop_event.set()
+            self.worker.join()
+            try:
+                response = self.runtime.client.session.post(
+                    self.runtime.client.settings.server_url + "/api/local-agent/v1/logout",
+                    headers=self.runtime.client.headers, timeout=20)
+                if response.status_code not in (204, 401, 403):
+                    response.raise_for_status()
+                self.runtime.config_path.unlink(missing_ok=True)
+                self.bridge.logout_result.emit(True, "Sessão Nexus encerrada.")
+            except Exception:
+                self.bridge.logout_result.emit(False, "Não foi possível confirmar o logout no servidor. Reinicie o agente para tentar novamente.")
+        threading.Thread(target=work, name="nexus-logout", daemon=True).start()
+
+    def _show_logout_result(self, completed, message):
+        QMessageBox.information(self, "Sair da conta Nexus", message)
+        if completed:
+            self.quit()
 
 
 def establish_instance(name="NexusLocalAgentDesktop"):

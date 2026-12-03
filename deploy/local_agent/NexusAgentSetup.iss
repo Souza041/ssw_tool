@@ -4,6 +4,9 @@
 #ifndef SourceRoot
   #define SourceRoot "."
 #endif
+#ifndef OutputLabel
+  #define OutputLabel MyAppVersion
+#endif
 
 [Setup]
 AppId={{C80DEBF4-04D8-4D5D-961B-C6007B7F2CB2}
@@ -12,7 +15,7 @@ AppVersion={#MyAppVersion}
 AppPublisher=Rodobras
 DefaultDirName={localappdata}\Programs\Nexus Local Agent
 DefaultGroupName=Nexus Local Agent
-OutputDir={#SourceRoot}\dist\installer\{#MyAppVersion}
+OutputDir={#SourceRoot}\dist\installer\{#OutputLabel}
 OutputBaseFilename=NexusAgentSetup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes

@@ -235,6 +235,19 @@ def _interactive_pair(config_path: Path) -> dict:
     return result["config"]
 
 
+def _nexus_login(config_path: Path) -> dict:
+    from modules.local_agent.desktop_login import login_with_browser
+    from modules.local_agent.windows_proxy import ProxyResolutionError
+    try:
+        session = _proxy_session()
+    except ProxyResolutionError as exc:
+        from PySide6.QtWidgets import QMessageBox
+        logging.getLogger(__name__).warning("Nexus login proxy failed: %s", exc)
+        QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
+        raise
+    return login_with_browser(config_path, OFFICIAL_SERVER, session)
+
+
 def _finish_enrollment(config_path, pending, session, root=None):
     import json
     import time
@@ -266,6 +279,7 @@ def _apply_config(config: dict) -> None:
         "NEXUS_LOCAL_AGENT_REQUEST_TIMEOUT_SECONDS": "15",
         "NEXUS_LOCAL_AGENT_ALLOW_INSECURE_HTTP": "false",
         "NEXUS_SSW_REMOTE_AUTH_ENABLED": "true",
+        "NEXUS_LOCAL_AGENT_IDENTITY": str(config.get("identity") or ""),
     })
     for key in PROXY_SECRET_KEYS:
         os.environ.pop(key, None)
@@ -371,6 +385,7 @@ class AgentRuntime:
         self.executor = LocalAgentExecutor(self.client, registry, on_event=self._on_event)
         self.remote_auth = WindowsRemoteAuthExecutor(self.client)
         self.poll_seconds = settings.poll_seconds
+        self.identity = os.getenv("NEXUS_LOCAL_AGENT_IDENTITY", "")
         self.status = "Conectando"
 
     def _on_event(self, state, task, context):
@@ -397,10 +412,15 @@ class AgentRuntime:
                 if not worked and not self.stop_event.is_set():
                     worked = self.executor.run_once()
                 self.status = PROXY_STATUS if self.remote_auth.proxy_needs_configuration else "Conectado"
-            except (AgentProtocolError, RemoteAuthError, requests.RequestException):
+            except (AgentProtocolError, RemoteAuthError, requests.RequestException) as exc:
                 logging.getLogger(__name__).warning("Agent communication failed")
                 worked = False
-                self.status = "Desconectado"
+                detail = str(exc)
+                self.status = ("Sessão expirada" if "HTTP 401" in detail else
+                               "Acesso revogado" if "HTTP 403" in detail else
+                               "Muitas solicitações" if "HTTP 429" in detail else
+                               "Conflito de sessão" if "HTTP 409" in detail else
+                               "Desconectado")
             except Exception:
                 logging.getLogger(__name__).warning("Agent runtime failed")
                 worked = False
@@ -509,6 +529,17 @@ def main() -> int:
         config = pair(args.server_url, args.pair_code, args.config)
     elif args.config.is_file():
         config = load_config(args.config)
+        from datetime import datetime, timezone
+        try:
+            expired = bool(config.get("expires_at") and
+                           datetime.fromisoformat(config["expires_at"]) <= datetime.now(timezone.utc))
+        except (TypeError, ValueError):
+            expired = True
+        if expired and not args.once:
+            try:
+                config = _nexus_login(args.config)
+            except RuntimeError:
+                return 1
     elif args.config.with_name("enrollment.json").is_file():
         try:
             config = _finish_enrollment(args.config, args.config.with_name("enrollment.json"), _proxy_session())
@@ -520,11 +551,15 @@ def main() -> int:
                 QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
             raise
     else:
-        config = _interactive_pair(args.config)
+        try:
+            config = _nexus_login(args.config)
+        except RuntimeError:
+            return 1
     _apply_config(config)
     proxy_ready = _prepare_individual_proxy(interactive=False)
     try:
         runtime = AgentRuntime()
+        runtime.config_path = args.config
     except Exception as exc:
         from modules.local_agent.windows_proxy import ProxyResolutionError
         if not args.once and isinstance(exc, ProxyResolutionError):

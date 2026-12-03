@@ -29,6 +29,7 @@ class AgentClient:
         self.session = session or requests.Session()
         self.agent_version = agent_version
         self.permission_revision: str | None = None
+        self.permissions: list[str] = []
         self.last_contact_at: str | None = None
         self.last_latency_ms: int | None = None
         self.headers = {
@@ -49,6 +50,9 @@ class AgentClient:
             )
             response.raise_for_status()
             data = response.json()
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            raise AgentProtocolError(f"Servidor Nexus HTTP {code}.") from exc
         except (requests.RequestException, ValueError) as exc:
             raise AgentProtocolError(f"Falha de comunicação com a VPS: {type(exc).__name__}.") from exc
         if not isinstance(data, dict):
@@ -87,6 +91,7 @@ class AgentClient:
         ):
             raise AgentProtocolError("A tarefa não pertence às permissões sincronizadas.")
         self.permission_revision = revision
+        self.permissions = sorted(tasks)
         return response
 
     def heartbeat(

@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = "",
+    [string]$BuildLabel = "",
     [string]$Python = "py",
     [string]$Iscc = ""
 )
@@ -20,6 +21,8 @@ if ($Version -and $Version -ne $protocolVersion) {
     throw "A versão do instalador deve corresponder à versão anunciada pelo agente ($protocolVersion)."
 }
 $Version = $protocolVersion
+if (-not $BuildLabel) { $BuildLabel = $Version }
+if ($BuildLabel -notmatch '^[A-Za-z0-9._-]+$') { throw "BuildLabel inválido." }
 & $pythonExe -m pip install --disable-pip-version-check -r (Join-Path $root "requirements.txt") -r (Join-Path $root "requirements-agent.txt")
 $env:PLAYWRIGHT_BROWSERS_PATH = $browserRoot
 & $pythonExe -m playwright install chromium
@@ -46,10 +49,10 @@ if ([string]::IsNullOrWhiteSpace($Iscc)) {
 if ([string]::IsNullOrWhiteSpace($Iscc) -or -not (Test-Path $Iscc)) {
     throw "Inno Setup 6 (ISCC.exe) não encontrado. O NexusAgent.exe foi gerado; instale o Inno Setup e execute novamente."
 }
-& $Iscc "/DMyAppVersion=$Version" "/DSourceRoot=$root" (Join-Path $root "deploy\local_agent\NexusAgentSetup.iss")
-$installer = Join-Path $root "dist\installer\$Version\NexusAgentSetup-$Version.exe"
+& $Iscc "/DMyAppVersion=$Version" "/DOutputLabel=$BuildLabel" "/DSourceRoot=$root" (Join-Path $root "deploy\local_agent\NexusAgentSetup.iss")
+$installer = Join-Path $root "dist\installer\$BuildLabel\NexusAgentSetup-$Version.exe"
 if (-not (Test-Path $installer)) { throw "Inno Setup não gerou NexusAgentSetup.exe." }
 Get-FileHash -Algorithm SHA256 $agentExe, $installer | ForEach-Object {
     "{0}  {1}" -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf)
-} | Set-Content -Encoding ascii (Join-Path $root "dist\installer\$Version\SHA256SUMS.txt")
+} | Set-Content -Encoding ascii (Join-Path $root "dist\installer\$BuildLabel\SHA256SUMS.txt")
 Write-Host "OK: artefatos reproduzíveis em dist\installer. Nenhum segredo foi incorporado."
