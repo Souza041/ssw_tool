@@ -91,7 +91,10 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
             job.result_file = result
             job.status = "done"
 
-            add_log(job, "Processamento finalizado com sucesso.")
+            if job.module == "OP001 Transporte" and job.error:
+                add_log(job, f"Planilha processada. {job.error}")
+            else:
+                add_log(job, "Processamento finalizado com sucesso.")
 
         except Exception as exc:
             job.status = "error"

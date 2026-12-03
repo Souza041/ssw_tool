@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from openpyxl import Workbook, load_workbook
-from requests import Timeout
+from requests import HTTPError, Timeout
 
 from modules.local_agent import ssw_tasks
 from modules.local_agent.executor import ExecutionContext
@@ -95,6 +95,75 @@ def test_transporte_fallback_recusa_cadastro_invalido_sem_envio(transporte, xml,
     transporte.client.get.return_value.text = xml
     with pytest.raises(ValueError, match=message):
         executar_transporte(transporte, "012.345.678-90")
+    transporte.client.post.assert_not_called()
+
+
+def _fixture_cadastro(nome):
+    return (Path(__file__).parent / "fixtures/op001" / nome).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("documento", "normalizado"), [
+    ("01.234.567/0001-89", "01234567000189"),
+    ("012.345.678-90", "01234567890"),
+])
+def test_fallback_reproduz_consultas_de_cep_e_filial_do_har(transporte, documento, normalizado):
+    transporte.consultar_lista_clientes.return_value = []
+    transporte.client.get.side_effect = [
+        SimpleNamespace(text=_fixture_cadastro(name))
+        for name in ("emit_sem_elementos_localidade.xml", "cep_coleta.xml", "filial_coleta.xml")
+    ]
+    assert executar_transporte(transporte, documento)["sucesso"]
+    paths = [call.args[0] for call in transporte.client.get.call_args_list]
+    assert paths == ["/bin/ssw0017"] * 3
+    params = [call.kwargs["params"] for call in transporte.client.get.call_args_list]
+    for item in params:
+        assert item.pop("dummy")
+    assert params == [
+        {"ajax": "S", "emit": normalizado},
+        {"ajax": "S", "cep": "00000000", "id": "44", "num": "1", "emit_cgc": normalizado},
+        {"ajax": "S", "fil_lemb": "", "cgc_lemb": normalizado, "cep_lemb": "00000000",
+         "peso_lemb": "250,000", "merc_lemb": "1"},
+    ]
+    transporte.client.post.assert_called_once()
+    payload = transporte.client.post.call_args.args[1]
+    assert (payload["f35"], payload["cid_col"], payload["fil_col"]) == (normalizado, "São José / SC", "ABC")
+    assert transporte.client.post.call_args.kwargs["retries"] == 1
+
+
+@pytest.mark.parametrize(("cep_xml", "filial_xml", "message", "requests_count"), [
+    ("<cep/>", None, "Cadastro do remetente: ausente/ausente", 2),
+    ("<cep><_3>Curitiba / PR</_3><_4>COL</_4></cep>", None, "CURITIBA/PR", 2),
+    ("<cep><_3>São José / SC</_3><_4>COL</_4></cep>", "<fil_lemb><_1>ERRO</_1></fil_lemb>", "filial de coleta", 3),
+    ("<cep><_3>São José / SC</_3><_4>COL</_4></cep>", "<fil_lemb><_1>ABC</_1><_1>DEF</_1></fil_lemb>", "filial de coleta", 3),
+])
+def test_emit_incompleto_sem_confirmacao_complementar_nao_autoriza_envio(
+    transporte, cep_xml, filial_xml, message, requests_count,
+):
+    responses = [_fixture_cadastro("emit_sem_elementos_localidade.xml"), cep_xml]
+    if filial_xml:
+        responses.append(filial_xml)
+    transporte.client.get.side_effect = [SimpleNamespace(text=xml) for xml in responses]
+    transporte.consultar_lista_clientes.return_value = []
+    with pytest.raises(ValueError, match=message):
+        executar_transporte(transporte, "01.234.567/0001-89")
+    assert transporte.client.get.call_count == requests_count
+    transporte.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("etapa", ["cadastro", "CEP", "filial"])
+def test_transporte_oculta_documento_na_falha_http_das_consultas(transporte, etapa):
+    transporte.consultar_lista_clientes.return_value = []
+    respostas = {
+        "cadastro": [],
+        "CEP": ["emit_sem_elementos_localidade.xml"],
+        "filial": ["emit_sem_elementos_localidade.xml", "cep_coleta.xml"],
+    }
+    transporte.client.get.side_effect = [
+        SimpleNamespace(text=_fixture_cadastro(nome)) for nome in respostas[etapa]
+    ] + [HTTPError("HTTP 503 em /bin/ssw0017?emit_cgc=01234567000189")]
+    with pytest.raises(ValueError, match=f"Falha HTTP na consulta .*{etapa}") as error:
+        executar_transporte(transporte, "01.234.567/0001-89")
+    assert "01234567000189" not in str(error.value)
     transporte.client.post.assert_not_called()
 
 

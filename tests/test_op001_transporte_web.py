@@ -9,6 +9,7 @@ from fastapi import HTTPException
 
 from modules.local_agent import config, delegation, repository
 from web import routes
+from web import jobs
 from web.jobs import Job
 
 
@@ -126,3 +127,21 @@ def test_transporte_remoto_exibe_aviso_operacional_e_entrega_planilha(monkeypatc
     finally:
         if job.private_results:
             job.private_results.cleanup()
+
+
+def test_transporte_com_zero_coletas_nao_publica_log_de_sucesso(monkeypatch):
+    monkeypatch.setattr(jobs.automation_metrics, "finished", Mock())
+    monkeypatch.setattr(jobs.threading, "Thread", lambda target, **_: SimpleNamespace(start=target))
+    job = Job(id="job", module="OP001 Transporte", owner="session")
+    files = [{"url": "/jobs/job/arquivos/0"}]
+
+    def finish(current):
+        current.error = "Nenhuma coleta gerada. Falharam 2 linhas. Confira a planilha."
+        current.result_files = files
+        return files
+
+    jobs.executar_job(job, finish)
+    assert job.status == "done" and job.result_files == files
+    logs = "\n".join(job.logs.queue)
+    assert "Nenhuma coleta gerada" in logs
+    assert "finalizado com sucesso" not in logs

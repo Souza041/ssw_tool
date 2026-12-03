@@ -486,6 +486,29 @@ class OP001Coleta:
             "local_entrega": get("ent"),
         }
 
+    def _consultar_localidade_coleta(self, documento: str, cep: str, numero: str) -> str:
+        response = self.client.get("/bin/ssw0017", params={
+            "ajax": "S", "cep": cep, "id": "44",  # CEP de coleta no formulário OP001.
+            "emit_cgc": documento, "num": numero, "dummy": dummy(),
+        })
+        root = ET.fromstring(response.text)
+        if (root.tag != "cep" or len(root.findall("_3")) != 1 or len(root.findall("_4")) != 1
+                or root.findtext("_0", "").strip() == "MENSAGEM" or root.findtext("_4", "").strip() != "COL"):
+            raise ValueError("O SSW não confirmou a localidade pelo CEP de coleta.")
+        return root.findtext("_3", "").strip()
+
+    def _consultar_filial_coleta(self, documento: str, cep: str, peso: str, mercadoria: str) -> str:
+        response = self.client.get("/bin/ssw0017", params={
+            "ajax": "S", "fil_lemb": "", "cgc_lemb": documento, "cep_lemb": cep,
+            "peso_lemb": peso, "merc_lemb": mercadoria, "dummy": dummy(),
+        })
+        root = ET.fromstring(response.text)
+        filial = root.findtext("_1", "").strip()
+        if (root.tag != "fil_lemb" or not len(root) or root[0].tag != "_1"
+                or len(root.findall("_1")) != 1 or not re.fullmatch(r"[A-Z0-9]{3}", filial)):
+            raise ValueError("O SSW não confirmou a filial de coleta.")
+        return filial
+
 
     def definir_mercadoria_cliente(self, cnpj_destinatario: str) -> dict:
         cnpj = re.sub(r"\D", "", str(cnpj_destinatario))
@@ -558,6 +581,8 @@ class OP001Coleta:
         documento = normalizar_documento(documento_cliente)
 
         log = progress if progress is not None else print
+        peso_calculo = "250,000"
+        mercadoria = self.definir_mercadoria_cliente(cnpj_destinatario)
 
         try:
             cliente = self.selecionar_cliente_por_destino(
@@ -594,7 +619,10 @@ class OP001Coleta:
                 f"[OP001] Consultando cadastro pelo {tipo_documento}."
             )
 
-            remetente = self.consultar_cliente(documento)
+            try:
+                remetente = self.consultar_cliente(documento)
+            except RequestException:
+                raise ValueError("Falha HTTP na consulta do cadastro pelo documento.") from None
 
             if not remetente.get("nome"):
                 raise CadastroClienteNaoEncontrado(
@@ -604,10 +632,12 @@ class OP001Coleta:
             cidade_esperada = " ".join(normalizar_texto(municipio_destino or "").split())
             uf_esperada = normalizar_texto(uf_destino)
             cidade_encontrada, uf_encontrada, conflito = _localidade_cadastro(remetente)
-            localidade = (
-                f"Planilha: {_exibir_localidade(cidade_esperada, uf_esperada)}. "
-                f"Cadastro do remetente: {_exibir_localidade(cidade_encontrada, uf_encontrada)}."
-            )
+
+            def localidade():
+                return (
+                    f"Planilha: {_exibir_localidade(cidade_esperada, uf_esperada)}. "
+                    f"Cadastro do remetente: {_exibir_localidade(cidade_encontrada, uf_encontrada)}."
+                )
 
             documento_retornado = remetente.get("documento")
             if documento_retornado:
@@ -616,35 +646,63 @@ class OP001Coleta:
                 except ValueError:
                     documento_confirmado = False
                 if not documento_confirmado:
-                    raise ValueError(f"O documento retornado pelo cadastro diverge da planilha. {localidade}")
+                    raise ValueError(f"O documento retornado pelo cadastro diverge da planilha. {localidade()}")
 
             if conflito:
-                raise ValueError(f"Município ou UF conflitante na resposta do cadastro. {localidade}")
+                raise ValueError(f"Município ou UF conflitante na resposta do cadastro. {localidade()}")
+            cep = remetente.get("cep") or ""
+            cep_valido = re.fullmatch(r"[0-9]{5}-?[0-9]{3}", cep)
+            if ((not cidade_encontrada or not uf_encontrada) and cep_valido
+                    and remetente.get("endereco") and cidade_esperada and uf_esperada):
+                try:
+                    cidade_uf = self._consultar_localidade_coleta(documento, cep, remetente.get("numero") or "")
+                except RequestException:
+                    raise ValueError(f"Falha HTTP na consulta do CEP de coleta. {localidade()}") from None
+                except ValueError as exc:
+                    raise ValueError(f"{exc} {localidade()}") from None
+                cidade_cep, uf_cep, _ = _localidade_cadastro({"cidade_uf": cidade_uf})
+                if (cidade_encontrada and cidade_encontrada != cidade_cep) or (uf_encontrada and uf_encontrada != uf_cep):
+                    raise ValueError(f"Município ou UF do CEP conflitante com o cadastro. {localidade()}")
+                remetente["cidade_uf"] = cidade_uf
+                cidade_encontrada, uf_encontrada = cidade_cep, uf_cep
+
             if not all((cidade_esperada, cidade_encontrada)) or not all(
                 re.fullmatch(r"[A-Z]{2}", uf) for uf in (uf_esperada, uf_encontrada)
             ):
-                raise ValueError(f"Município ou UF ausente ou inválido. {localidade}")
+                raise ValueError(f"Município ou UF ausente ou inválido. {localidade()}")
             if (cidade_encontrada, uf_encontrada) != (cidade_esperada, uf_esperada) and not documento_retornado:
                 raise ValueError(
                     "Município ou UF divergente e a resposta não confirmou o documento. "
-                    f"{localidade}"
+                    f"{localidade()}"
                 )
 
             if not all(
                 remetente.get(campo)
-                for campo in ("endereco", "cep", "filial")
+                for campo in ("endereco", "cep")
             ):
                 raise ValueError(
                     "Cadastro localizado pelo documento, "
-                    f"mas possui dados insuficientes para coleta. {localidade}"
+                    f"mas possui dados insuficientes para coleta. {localidade()}"
                 )
+
+            if not remetente.get("filial"):
+                if not cep_valido:
+                    raise ValueError(f"CEP inválido para consultar a filial de coleta. {localidade()}")
+                try:
+                    remetente["filial"] = self._consultar_filial_coleta(
+                        documento, cep, peso_calculo, mercadoria["id_cod_merc"],
+                    )
+                except RequestException:
+                    raise ValueError(f"Falha HTTP na consulta da filial de coleta. {localidade()}") from None
+                except ValueError as exc:
+                    raise ValueError(f"{exc} {localidade()}") from None
 
             cnpj_remetente = documento
 
             if (cidade_encontrada, uf_encontrada) == (cidade_esperada, uf_esperada):
                 log("[OP001] Cadastro localizado pelo documento. Município e UF confirmados.")
             else:
-                log(f"[OP001] Documento confirmado pelo cadastro do remetente. {localidade}")
+                log(f"[OP001] Documento confirmado pelo cadastro do remetente. {localidade()}")
 
         else:
             cnpj_remetente = cliente["cnpj"]
@@ -652,8 +710,6 @@ class OP001Coleta:
         destinatario = self.consultar_destinatario(cnpj_destinatario)
 
         print("[DESTINATARIO]", destinatario)
-
-        mercadoria = self.definir_mercadoria_cliente(cnpj_destinatario)
 
         id_cidade_entrega = ""
 
@@ -765,7 +821,7 @@ class OP001Coleta:
             "id_qtde_vol": "1",
             "id_peso": "1,000",
             "id_m3": "1,0000",
-            "id_peso_calculo": "250,000",
+            "id_peso_calculo": peso_calculo,
 
             "id_cod_merc": mercadoria["id_cod_merc"],
             "aux_mercadoria": mercadoria["aux_mercadoria"],

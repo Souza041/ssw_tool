@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Estrutura dos elementos observada nas duas consultas reais. Valores sintéticos.
+     Os atributos não foram incluídos na primeira captura anonimizada. -->
+<emit>
+  <_0/>
+  <_1/>
+  <_2/>
+  <_3/>
+  <nome_curva>Cliente Teste</nome_curva>
+  <ende>Rua Teste</ende>
+  <num>1</num>
+  <bair>Bairro Teste</bair>
+  <ddd>00</ddd>
+  <fone>000000000</fone>
+  <cep>00000000</cep>
+  <set>1</set>
+  <lemb/>
+  <pag>1</pag>
+  <lat>0</lat>
+  <lng>0</lng>
+  <comple/>
+  <nome>Cliente Teste</nome>
+</emit>
