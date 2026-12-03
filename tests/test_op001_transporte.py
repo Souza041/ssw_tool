@@ -1,3 +1,4 @@
+import base64
 import io
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,8 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from requests import Timeout
 
+from modules.local_agent import ssw_tasks
+from modules.local_agent.executor import ExecutionContext
 from operations.op001.batch_transporte import processar_planilha_transporte
 from operations.op001.coleta import CadastroClienteNaoEncontrado, OP001Coleta
 from ssw.browser_transport import SSWUncertainResultError
@@ -93,6 +96,101 @@ def test_transporte_fallback_recusa_cadastro_invalido_sem_envio(transporte, xml,
     with pytest.raises(ValueError, match=message):
         executar_transporte(transporte, "012.345.678-90")
     transporte.client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(("documento", "normalizado"), [
+    ("012.345.678-90", "01234567890"), ("01234567890", "01234567890"),
+    ("01.234.567/0001-89", "01234567000189"), ("01234567000189", "01234567000189"),
+])
+def test_transporte_le_documento_da_coluna_g_e_localidade_composta(tmp_path, transporte, documento, normalizado):
+    transporte.consultar_lista_clientes.return_value = []
+    transporte.client.get.return_value.text = (
+        "<cadastro><nome>Cliente</nome><cidade_uf>São  José/SC</cidade_uf>"
+        "<ende>Rua Teste</ende><cep>00000000</cep><fil>FLN</fil></cadastro>"
+    )
+    source, target = tmp_path / "entrada.xlsx", tmp_path / "saida.xlsx"
+    workbook = Workbook()
+    workbook.active.append([
+        "CNPJ_DESTINATARIO", "NUMERO DO TRANSPORTE", "ORDEM DE VENDA / ORDEM INVERSA",
+        "COLETA EXISTENTE", None, "Cliente", "DOCUMENTO CLIENTE", "Município Destino", "UF Destino",
+    ])
+    workbook.active.append(["59123456000199", "123", "456", None, None, "Cliente", documento, "São José", "sc"])
+    workbook.save(source)
+    processar_planilha_transporte(transporte, source, target)
+    with io.BytesIO(target.read_bytes()) as result:
+        assert load_workbook(result).active["AG2"].value == "OK"
+    transporte.client.get.assert_called_once()
+    assert transporte.client.get.call_args.kwargs["params"]["emit"] == normalizado
+    transporte.client.post.assert_called_once()
+    payload = transporte.client.post.call_args.args[1]
+    assert payload["f35"] == normalizado and payload["f48"] == "59123456000199"
+    assert payload["cid_col"] == "São  José/SC"
+
+
+@pytest.mark.parametrize(("localidade_xml", "cgc_xml", "erro"), [
+    ("<cid>Curitiba</cid><uf>PR</uf>", "", "divergente"),
+    ("<cid>Curitiba</cid><uf>PR</uf>", "<cgc>012.345.678-90</cgc>", None),
+    ("<cid>São José</cid><uf>SC</uf>", "<cgc>999.999.999-99</cgc>", "documento retornado"),
+    ("<cid>São José</cid><uf>SC</uf>", "<cgc>123</cgc>", "documento retornado"),
+    ("<cid>São José</cid><uf>SC</uf>", "<cgc>01234567890</cgc><cgc>123</cgc>", "ambíguo"),
+    ("<cid>Curitiba</cid><uf>PR</uf><cidade_uf>São José/SC</cidade_uf>", "<cgc>01234567890</cgc>", "conflitante"),
+    ("<uf>PR</uf>", "<cgc>01234567890</cgc>", "ausente"),
+    ("<cid>São José</cid>", "", "ausente"),
+    ("<cid>012.345.678-90</cid><uf>PR</uf>", "", "divergente"),
+])
+def test_transporte_confirma_identidade_antes_de_aceitar_localidade_divergente(transporte, localidade_xml, cgc_xml, erro):
+    transporte.consultar_lista_clientes.return_value = []
+    transporte.client.get.return_value.text = (
+        f"<cadastro><nome>Cliente</nome>{localidade_xml}{cgc_xml}"
+        "<ende>Rua Teste</ende><cep>00000000</cep><fil>FLN</fil></cadastro>"
+    )
+    if erro:
+        with pytest.raises(ValueError, match=erro) as failure:
+            executar_transporte(transporte, "012.345.678-90")
+        message = str(failure.value)
+        if erro != "ambíguo":
+            assert "Planilha: SAO JOSE/SC" in message
+            assert "Cadastro do remetente:" in message
+        if erro == "divergente":
+            assert any(found in message for found in ("CURITIBA/PR", "inválido/PR"))
+        assert "012.345.678-90" not in message and "99999999999" not in message
+        transporte.client.post.assert_not_called()
+    else:
+        assert executar_transporte(transporte, "012.345.678-90")["sucesso"]
+        transporte.client.post.assert_called_once()
+        assert transporte.client.post.call_args.args[1]["cid_col"] == "Curitiba"
+
+
+@pytest.mark.parametrize(("falhas", "aviso"), [(10, "Nenhuma coleta gerada"), (9, "Resultado parcial"), (0, "")])
+def test_handler_transporte_relata_resultado_operacional_sem_perder_planilha(monkeypatch, falhas, aviso):
+    input_data = io.BytesIO()
+    workbook = Workbook()
+    workbook.active.append([
+        "CNPJ_DESTINATARIO", "NUMERO DO TRANSPORTE", "ORDEM DE VENDA / ORDEM INVERSA",
+        "COLETA EXISTENTE", None, "Cliente", "DOCUMENTO CLIENTE", "Município Destino", "UF Destino",
+    ])
+    for n in range(10):
+        workbook.active.append(["59123456000199", str(n + 1), "456", None, None, "Cliente", "01234567890", "São José", "SC"])
+    workbook.save(input_data)
+    lease = Mock()
+    client = Mock()
+    client.acquire_operation.return_value = lease
+    monkeypatch.setattr(ssw_tasks, "_authenticated_client", lambda _: client)
+    operation = Mock()
+    operation.salvar_coleta_transporte.side_effect = (
+        [ValueError("Cadastro divergente")] * falhas + [{"sucesso": True, "coleta": "789"}] * (10 - falhas)
+    )
+    monkeypatch.setattr("operations.op001.coleta.OP001Coleta", lambda _: operation)
+    result = ssw_tasks._op001({
+        "dominio": "ROD", "usuario": "alice", "unidade": "CWB", "session_binding": "a" * 48,
+        "filename": "entrada.xlsx", "workbook_base64": base64.b64encode(input_data.getvalue()).decode(),
+    }, ExecutionContext(lambda *_: None), task=ssw_tasks.TASK_OP001_TRANSPORTE)
+    assert result["success"] is (falhas == 0)
+    assert result["operational_warning"].startswith(aviso)
+    with io.BytesIO(base64.b64decode(result["workbook_base64"])) as output:
+        sheet = load_workbook(output).active
+        assert [sheet[f"AG{i}"].value for i in range(2, 12)] == ["ERRO"] * falhas + ["OK"] * (10 - falhas)
+    lease.release.assert_called_once()
 
 
 def test_transporte_documento_incompleto_e_falha_de_busca_nao_sao_fallbacks(transporte):

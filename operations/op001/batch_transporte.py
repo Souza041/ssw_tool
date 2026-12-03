@@ -76,11 +76,23 @@ def validar_colunas(df: pd.DataFrame) -> None:
         )
 
 
+def aviso_resultado_transporte(resumo: dict[str, int]) -> str:
+    if not resumo["ok"] and resumo["erros"]:
+        return f"Nenhuma coleta gerada. Falharam {resumo['erros']} linhas. Confira a planilha."
+    if resumo["erros"]:
+        return f"Resultado parcial: {resumo['ok']} coletas geradas e {resumo['erros']} linhas com erro."
+    if not resumo["ok"]:
+        return "Processamento concluído sem novas coletas."
+    return ""
+
+
 def processar_planilha_transporte(
     op001: OP001Coleta,
     input_file: Path,
     output_file: Path,
     job=None,
+    *,
+    resumo: dict[str, int] | None = None,
 ) -> Path:
     df = pd.read_excel(input_file, dtype=str).fillna("")
     df = normalizar_colunas(df)
@@ -97,6 +109,7 @@ def processar_planilha_transporte(
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
     total = len(df)
+    contagem = {"ok": 0, "erros": 0, "ignorados": 0}
 
     if job:
         set_progress(job, 0, total)
@@ -111,6 +124,7 @@ def processar_planilha_transporte(
         coleta_existente = str(ws[f"D{linha_excel}"].value or "").strip()
 
         if coleta_existente:
+            contagem["ignorados"] += 1
             ws[f"AG{linha_excel}"] = "IGNORADO"
             ws[f"AH{linha_excel}"] = f"Linha ignorada. Coleta já existente: {coleta_existente}"
 
@@ -124,6 +138,7 @@ def processar_planilha_transporte(
         tipo_coleta = str(row.get(COLUNA_TIPO_COLETA, "")).strip().upper()
 
         if tipo_coleta in TIPOS_IGNORAR:
+            contagem["ignorados"] += 1
             ws[f"AG{linha_excel}"] = "IGNORADO"
             ws[f"AH{linha_excel}"] = f"Tipo de coleta ignorado: {tipo_coleta}"
 
@@ -168,17 +183,23 @@ def processar_planilha_transporte(
             ws[f"D{linha_excel}"] = coleta_gerada
 
             # Colunas AG/AH recebem status e mensagem
-            ws[f"AG{linha_excel}"] = "OK" if resultado.get("sucesso") else "ERRO"
+            sucesso = bool(resultado.get("sucesso"))
+            contagem["ok" if sucesso else "erros"] += 1
+            ws[f"AG{linha_excel}"] = "OK" if sucesso else "ERRO"
             ws[f"AH{linha_excel}"] = resultado.get("mensagem", "")
 
             if job:
-                add_log(job, f"Coleta gerada: {coleta_gerada}")
+                if sucesso:
+                    add_log(job, f"Coleta gerada: {coleta_gerada}")
+                else:
+                    add_log(job, f"Linha {index + 1}: coleta não gerada. Confira a planilha.")
 
         except Exception as exc:
             from ssw.browser_transport import SSWUncertainResultError
             if isinstance(exc, SSWUncertainResultError):
                 wb.save(output_file)
                 raise
+            contagem["erros"] += 1
             ws[f"AG{linha_excel}"] = "ERRO"
             ws[f"AH{linha_excel}"] = str(exc)
 
@@ -191,5 +212,12 @@ def processar_planilha_transporte(
         wb.save(output_file)
 
     wb.save(output_file)
+    if resumo is not None:
+        resumo.update(contagem)
+    if job:
+        add_log(job, (
+            f"Planilha gerada | {contagem['ok']} coletas | "
+            f"{contagem['erros']} erros | {contagem['ignorados']} ignoradas."
+        ))
 
     return output_file

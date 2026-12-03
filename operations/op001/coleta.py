@@ -42,6 +42,30 @@ def normalizar_documento(documento: str) -> str:
         )
 
     return documento
+
+
+def _localidade_cadastro(cadastro: dict) -> tuple[str, str, bool]:
+    cidade = " ".join(normalizar_texto(cadastro.get("cidade") or "").split())
+    uf = normalizar_texto(cadastro.get("uf") or "")
+    localidade = " ".join(normalizar_texto(cadastro.get("cidade_uf") or "").split())
+    match = re.fullmatch(r"(.+?)\s*[/\-]\s*([A-Z]{2})", localidade)
+    if match:
+        cidade_composta, uf_composta = match.groups()
+        conflito = bool(
+            (cidade and cidade != cidade_composta) or (uf and uf != uf_composta)
+        )
+        return cidade or cidade_composta, uf or uf_composta, conflito
+    return cidade, uf, False
+
+
+def _exibir_localidade(cidade: str, uf: str) -> str:
+    def seguro(valor: str) -> str:
+        digitos = re.sub(r"\D", "", valor)
+        return "inválido" if len(digitos) >= 11 else (" ".join(valor.split())[:80] or "ausente")
+
+    return f"{seguro(cidade)}/{seguro(uf)}"
+
+
 class OP001Coleta:
     def __init__(self, client: SSWClient) -> None:
         self.client = client
@@ -411,7 +435,7 @@ class OP001Coleta:
         )
 
         root = ET.fromstring(response.text)
-        if any(len(root.findall(tag)) > 1 for tag in ("nome", "cid", "uf")):
+        if any(len(list(root.iter(tag))) > 1 for tag in ("nome", "cid", "uf", "cidade_uf", "cgc")):
             raise ValueError("A consulta por documento retornou um cadastro ambíguo.")
 
         def get(tag: str) -> str:
@@ -433,6 +457,7 @@ class OP001Coleta:
             "cidade": get("cid"),
             "uf": get("uf"),
             "cidade_uf": get("cidade_uf"),
+            "documento": get("cgc"),
             "filial": get("fil"),
             "credito": get("credito"),
         }
@@ -576,25 +601,33 @@ class OP001Coleta:
                     "Cadastro não localizado pelo documento."
                 )
 
-            cidade_esperada = normalizar_texto(
-                municipio_destino
-            )
+            cidade_esperada = " ".join(normalizar_texto(municipio_destino or "").split())
             uf_esperada = normalizar_texto(uf_destino)
-
-            cidade_encontrada = normalizar_texto(
-                remetente.get("cidade") or ""
-            )
-            uf_encontrada = normalizar_texto(
-                remetente.get("uf") or ""
+            cidade_encontrada, uf_encontrada, conflito = _localidade_cadastro(remetente)
+            localidade = (
+                f"Planilha: {_exibir_localidade(cidade_esperada, uf_esperada)}. "
+                f"Cadastro do remetente: {_exibir_localidade(cidade_encontrada, uf_encontrada)}."
             )
 
-            if (
-                cidade_encontrada != cidade_esperada
-                or uf_encontrada != uf_esperada
+            documento_retornado = remetente.get("documento")
+            if documento_retornado:
+                try:
+                    documento_confirmado = normalizar_documento(documento_retornado) == documento
+                except ValueError:
+                    documento_confirmado = False
+                if not documento_confirmado:
+                    raise ValueError(f"O documento retornado pelo cadastro diverge da planilha. {localidade}")
+
+            if conflito:
+                raise ValueError(f"Município ou UF conflitante na resposta do cadastro. {localidade}")
+            if not all((cidade_esperada, cidade_encontrada)) or not all(
+                re.fullmatch(r"[A-Z]{2}", uf) for uf in (uf_esperada, uf_encontrada)
             ):
+                raise ValueError(f"Município ou UF ausente ou inválido. {localidade}")
+            if (cidade_encontrada, uf_encontrada) != (cidade_esperada, uf_esperada) and not documento_retornado:
                 raise ValueError(
-                    "Cadastro localizado pelo documento, "
-                    "mas município ou UF divergente da planilha."
+                    "Município ou UF divergente e a resposta não confirmou o documento. "
+                    f"{localidade}"
                 )
 
             if not all(
@@ -603,23 +636,15 @@ class OP001Coleta:
             ):
                 raise ValueError(
                     "Cadastro localizado pelo documento, "
-                    "mas possui dados insuficientes para coleta."
+                    f"mas possui dados insuficientes para coleta. {localidade}"
                 )
 
             cnpj_remetente = documento
 
-            cliente = {
-                "cnpj": documento,
-                "nome": remetente["nome"],
-                "cidade": (
-                    f"{remetente['cidade']} / {remetente['uf']}"
-                ),
-            }
-
-            log(
-                "[OP001] Cadastro localizado pelo documento. "
-                "Município e UF confirmados."
-            )
+            if (cidade_encontrada, uf_encontrada) == (cidade_esperada, uf_esperada):
+                log("[OP001] Cadastro localizado pelo documento. Município e UF confirmados.")
+            else:
+                log(f"[OP001] Documento confirmado pelo cadastro do remetente. {localidade}")
 
         else:
             cnpj_remetente = cliente["cnpj"]

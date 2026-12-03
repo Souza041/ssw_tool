@@ -557,8 +557,10 @@ def test_both_op001_handlers_keep_the_existing_contract(task, monkeypatch):
         open=lambda unidade: opened.append(unidade),
     ))
 
-    def process(*, op001, input_file, output_file, job):
+    def process(*, op001, input_file, output_file, job, resumo=None):
         assert input_file.read_bytes() == b"synthetic workbook"
+        if resumo is not None:
+            resumo.update(ok=1, erros=0, ignorados=0)
         output_file.write_bytes(b"mocked result")
         return output_file
 

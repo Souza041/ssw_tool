@@ -406,7 +406,9 @@ def _op001(payload: dict[str, Any], context: ExecutionContext, *, task: str) -> 
     try:
         from operations.op001.coleta import OP001Coleta
         from operations.op001.batch import processar_planilha_nfd
-        from operations.op001.batch_transporte import processar_planilha_transporte
+        from operations.op001.batch_transporte import (
+            aviso_resultado_transporte, processar_planilha_transporte,
+        )
 
         with TemporaryDirectory(prefix="nexus-op001-") as temporary:
             root = Path(temporary)
@@ -416,17 +418,21 @@ def _op001(payload: dict[str, Any], context: ExecutionContext, *, task: str) -> 
             op001 = OP001Coleta(client)
             op001.open(unidade=clean["unidade"])
             job = _RemoteJobProgress(context)
+            outcome = {"success": True}
             if task == TASK_OP001_NFD:
                 result_file = processar_planilha_nfd(
                     op001=op001, input_file=input_file, output_file=output_file, job=job,
                 )
             else:
+                resumo = {}
                 result_file = processar_planilha_transporte(
-                    op001=op001, input_file=input_file, output_file=output_file, job=job,
+                    op001=op001, input_file=input_file, output_file=output_file, job=job, resumo=resumo,
                 )
+                warning = aviso_resultado_transporte(resumo)
+                outcome = {"success": not warning, "operational_warning": warning}
             artifact = Path(result_file).read_bytes()
             return {
-                "success": True,
+                **outcome,
                 "filename": Path(result_file).name,
                 "workbook_base64": base64.b64encode(artifact).decode("ascii"),
             }

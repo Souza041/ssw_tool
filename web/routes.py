@@ -29,7 +29,7 @@ from operations.op535.workflow import executar_op535
 from ssw.client import SSWClient
 from ssw.settings import settings as ssw_settings
 
-from operations.op001.batch_transporte import processar_planilha_transporte
+from operations.op001.batch_transporte import aviso_resultado_transporte, processar_planilha_transporte
 
 from web.jobs import (
     JOBS, _expire_manual_results, add_log, criar_job, executar_job, set_progress,
@@ -869,6 +869,10 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
                 raise RuntimeError("O artefato OP001 excede o limite permitido.")
             original_name = Path(str(result.get("filename") or "op001_processado.xlsx")).name
             if job.owner is not None:
+                warning = result.get("operational_warning")
+                if (job.module == "OP001 Transporte" and result.get("success") is False
+                        and isinstance(warning, str) and warning):
+                    job.error = warning[:4000]
                 return _op001_transporte_result(job, original_name, artifact)
             filename = f"{job.id}_{original_name}"
             output = Path("downloads") / filename
@@ -916,12 +920,15 @@ def executar_op001_transporte_job(
         input_file = root / ("entrada" + Path(filename).suffix)
         input_file.write_bytes(content)
         output_name = f"transporte_processado_{filename}"
+        resumo = {}
         arquivo_saida = processar_planilha_transporte(
             op001=op001,
             input_file=input_file,
             output_file=root / "resultado.xlsx",
             job=job,
+            resumo=resumo,
         )
+        job.error = aviso_resultado_transporte(resumo) or None
         add_log(job, f"Planilha final gerada: {output_name}")
         return _op001_transporte_result(job, output_name, arquivo_saida.read_bytes())
 

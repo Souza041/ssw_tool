@@ -43,8 +43,9 @@ def test_transporte_jobs_and_downloads_are_private(monkeypatch, tmp_path, delega
     else:
         monkeypatch.setattr(routes, "OP001Coleta", Mock())
 
-        def process(*, input_file, output_file, **_):
+        def process(*, input_file, output_file, resumo, **_):
             assert input_file.read_bytes() == b"planilha"
+            resumo.update(ok=1, erros=0, ignorados=0)
             output_file.write_bytes(b"planilha")
             return output_file
 
@@ -109,3 +110,19 @@ def test_transporte_keeps_legitimate_queue_wait(monkeypatch):
     routes.executar_job_remoto_op001(job, "remote", "OP001")
     store.assert_called_once_with(job, "resultado.xlsx", b"planilha")
     remote.request_cancel.assert_not_called()
+
+
+def test_transporte_remoto_exibe_aviso_operacional_e_entrega_planilha(monkeypatch):
+    warning = "Nenhuma coleta gerada. Falharam 10 linhas. Confira a planilha."
+    fake_remote(monkeypatch, {"status": "SUCCEEDED", "result": {
+        "success": False, "operational_warning": warning, "filename": "resultado.xlsx",
+        "workbook_base64": base64.b64encode(b"planilha").decode(),
+    }})
+    job = Job(id="job", module="OP001 Transporte", owner="session")
+    try:
+        files = routes.executar_job_remoto_op001(job, "remote", "OP001")
+        assert files[0]["url"] == "/jobs/job/arquivos/0"
+        assert job.error == warning
+    finally:
+        if job.private_results:
+            job.private_results.cleanup()
