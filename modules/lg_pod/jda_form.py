@@ -98,10 +98,18 @@ class JDAForm(HTMLParser):
 
     def append_pod_page(self, fragment):
         prefix = '/DATA/pod_table_list/pod_table_row/'
-        existing = {(c.path, c.name) for c in self.controls if c.path.startswith(prefix)}
+        existing = {}
+        for c in self.controls:
+            if c.path.startswith(prefix):
+                existing.setdefault(c.path, set()).add((c.name, c.value, c.checkbox, c.options))
         incoming = [c for c in fragment.controls if c.path.startswith(prefix)]
-        if any((c.path,c.name) in existing for c in incoming):
-            raise ValueError('Paginação repetiu caminhos de comprovantes.')
+        repeated = {}
+        for c in incoming:
+            if c.path in existing:
+                repeated.setdefault(c.path, set()).add((c.name, c.value, c.checkbox, c.options))
+        if any(existing[path] != fields for path, fields in repeated.items()):
+            raise ValueError('Paginação repetiu caminhos com campos de comprovantes divergentes.')
+        incoming = [c for c in incoming if c.path not in repeated]
         positions = [i for i,c in enumerate(self.controls) if c.path.startswith('/DATA/pod_table_list')]
         insertion = positions[-1]+1 if positions else len(self.controls)
         self.controls[insertion:insertion] = [replace(c,original='',fresh=True) for c in incoming]

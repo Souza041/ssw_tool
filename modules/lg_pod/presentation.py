@@ -3,6 +3,7 @@ from datetime import date, datetime
 import html
 import re
 from .repository import now
+from .portal import COVERAGE_WARNING
 
 ACTIVE = {'AGUARDANDO', 'EXECUTANDO'}
 LABELS = {
@@ -69,7 +70,7 @@ def overview(report):
     total = int(match[2]) if match else int(found[1]) if found else None
     # Somente uma execução concluída permite inferir o total pelo relatório final.
     if r['status'] in {'CONCLUIDA', 'COM_PENDENCIAS'}:
-        total = sum(c.values())
+        total = None if COVERAGE_WARNING in message else sum(c.values())
     percent = min(100, int(done * 100 / total)) if total else None
     nf = re.search(r'Consultando NF\s+(\d+)', message)
     return dict(active=active, done=done, total=total, percent=percent,

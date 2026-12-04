@@ -5,7 +5,7 @@ import uuid
 from .config import validate_period, Settings
 from .repository import Repository
 from .db_worker import error_code, safe_error_message
-from .portal import Portal
+from .portal import COVERAGE_WARNING, PaginationChanged, Portal
 from .parser import eligibility, invoice_from_filename, Row
 
 logger = logging.getLogger(__name__)
@@ -52,14 +52,23 @@ def matching_mapped(pod, nf, carrier):
 
 def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda message: None):
     progress('Consultando comprovantes e carregando páginas.')
-    rows = portal.search(start, end)
+    try:
+        rows = portal.search(start, end)
+        pagination_issue = getattr(portal, 'pagination_issue', None)
+    except PaginationChanged as exc:
+        rows = []
+        pagination_issue = exc
     progress(f'{len(rows)} comprovantes encontrados; conferindo histórico.')
-    problems = False
+    problems = pagination_issue is not None
+    if pagination_issue is not None:
+        progress(f'{COVERAGE_WARNING} {pagination_issue}')
     visible_ids = {row.pod_id for row in rows}
+    pending_ids = set(pagination_issue.pending_ids) if pagination_issue is not None else set()
     # Uma escrita incerta continua visível mesmo se o POD saiu da consulta.
     for old in repo.unresolved(settings.user, settings.carrier, run_id):
         if old['pod_id'] in visible_ids:
             continue
+        pending_ids.discard(old['pod_id'])
         missing = Row('pod', {'ID_POD': old['pod_id'], 'IMAGE_NAME': old['arquivo'],
                               'STATUS': 'A_CONFERIR'})
         repo.item(run_id, settings, missing, old['nf'],
@@ -67,6 +76,9 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
                   'POD de execução anterior fora desta consulta. Inclua o período original para conferir ou retomar.',
                   Row('invoice', {'KEY_CODE': old['chave_nota'], 'LD_NF_SERIE': old['serie']}))
         problems = True
+    for pod_id in sorted(pending_ids):
+        repo.item(run_id, settings, Row('pod', {'ID_POD': pod_id}), '', 'ERRO_CONSULTA',
+                  'Identidade ou seleção conflitante na paginação. Conferir comprovante no portal.')
     for position, original in enumerate(rows, 1):
         nf, reason = eligibility(original, settings.carrier)
         previous = repo.previous(settings.user, settings.carrier, original.pod_id, run_id)
@@ -95,7 +107,14 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             nf = previous['nf']
         if not dry_run:
             # Revalidação imediatamente antes de cada mutação; não usar posição da linha.
-            current = portal.refresh_pod(original.pod_id)
+            try:
+                current = portal.refresh_pod(original.pod_id)
+            except PaginationChanged as exc:
+                repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
+                          f'Comprovante não pôde ser revalidado. {COVERAGE_WARNING} {exc}',
+                          Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+                problems = True
+                continue
         else:
             current = original
         if not current or current.filename != original.filename:
@@ -136,11 +155,24 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             repo.assert_lock()
             try:
                 message = portal.map(current, invoice)
+            except PaginationChanged as exc:
+                if portal.mutation_attempted is not False:
+                    mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
+                repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA',
+                          f'Mapeamento não iniciado. {COVERAGE_WARNING} {exc}', invoice)
+                problems = True
+                continue
             except Exception as exc:
                 mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
             repo.item(run_id, settings, current, nf, 'MAPEADO', message, invoice)
             # Se a consulta falhar aqui, MAPEADO permanece gravado e permite retomada.
-            current = portal.refresh_pod(original.pod_id)
+            try:
+                current = portal.refresh_pod(original.pod_id)
+            except PaginationChanged as exc:
+                repo.item(run_id, settings, current, nf, 'MAPEADO',
+                          f'Mapeamento confirmado; aprovação pendente. {COVERAGE_WARNING} {exc}', invoice)
+                problems = True
+                continue
             if not current or not matching_mapped(current, nf, settings.carrier):
                 repo.item(run_id, settings, original, nf, 'CONFERIR',
                           'Portal retornou sucesso, mas o vínculo MAPPED com a NF não pôde ser confirmado.', invoice)
@@ -154,7 +186,7 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
         except Exception as exc:
             mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, approval=True)
         repo.item(run_id, settings, current, nf, 'ENVIADO', message + ' — enviado para aprovação LG.', invoice)
-    return problems
+    return problems or bool(getattr(portal, 'coverage_warning', None))
 
 
 def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, portal_factory=Portal):
@@ -185,8 +217,12 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
                 portal.login()
                 problems = process(repo, portal, run_id, settings, start, end, dry_run, progress)
                 progress('Consultas finalizadas; encerrando sessão HTTP.')
-            repo.run_status(run_id, 'COM_PENDENCIAS' if problems else 'CONCLUIDA',
-                            'Simulação sem alterações no portal.' if dry_run else 'Processamento finalizado.', True)
+            message = ('Simulação sem alterações no portal.' if dry_run else
+                       'Processamento encerrado com pendências.' if problems else 'Processamento finalizado.')
+            coverage = getattr(portal, 'coverage_warning', None)
+            if coverage:
+                message += f' {COVERAGE_WARNING} {coverage}'
+            repo.run_status(run_id, 'COM_PENDENCIAS' if problems else 'CONCLUIDA', message, True)
     except Exception as exc:
         code = error_code(exc)
         logger.error('LG POD: execução %s interrompida (%s, codigo=%s). Causa: %s',

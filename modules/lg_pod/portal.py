@@ -14,12 +14,20 @@ from .config import PROFILES, today
 from .parser import parse_html, choose_invoice, mapping_success, approval_success, eligibility, invoice_from_filename
 
 
+COVERAGE_WARNING = 'Cobertura incompleta da consulta de comprovantes.'
+
+
 class PortalError(RuntimeError):
     pass
 
 
 class PaginationChanged(PortalError):
     """Resposta de leitura válida, mas sem uma paginação consistente."""
+
+    def __init__(self, message, *, rows=None, pending_ids=()):
+        super().__init__(message)
+        self.rows = rows
+        self.pending_ids = pending_ids
 
 
 class TransientReadError(PortalError):
@@ -107,6 +115,8 @@ class Portal:
         self._sleep = sleep_fn or time.sleep
         self.on_retry = None
         self._login_trace = None
+        self.pagination_issue = None
+        self.coverage_warning = None
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -354,6 +364,7 @@ class Portal:
 
     def search(self, start, end):
         self.start,self.end = start,end
+        self.pagination_issue = None
         if self.form is None:
             raise PortalError('Faça login no portal LG antes da consulta.')
         self.form.set('FROM_CREATION_DATE_DC',start.strftime('%d/%m/%Y'))
@@ -363,11 +374,20 @@ class Portal:
             self.action('SearchLeft_button')
             try:
                 return self.load_pods()
-            except PaginationChanged:
+            except PaginationChanged as exc:
                 if attempt == self.READ_ATTEMPTS - 1:
-                    raise
-                logger.warning('LG POD: lista mudou; reiniciando consulta de comprovantes (%s/%s).',
-                               attempt + 2, self.READ_ATTEMPTS)
+                    return self._accept_partial_pods(exc)
+                logger.warning('LG POD: reiniciando consulta de comprovantes (%s/%s): %s',
+                               attempt + 2, self.READ_ATTEMPTS, exc)
+
+    def _accept_partial_pods(self, issue):
+        self.pagination_issue = issue
+        self.coverage_warning = self.coverage_warning or str(issue)
+        logger.warning('LG POD: %s %s', COVERAGE_WARNING, issue)
+        if issue.rows is None:
+            raise issue
+        self.doc.pods = issue.rows
+        return list(issue.rows)
 
     @staticmethod
     def _total(doc, key):
@@ -385,13 +405,10 @@ class Portal:
             raise PortalError('Contagem de comprovantes acima de LG_POD_MAX_REGISTROS.')
         for _ in range(self.settings.max_records//50+3):
             rows = self.doc.pods
-            identifiers = [r.pod_id for r in rows]
-            if any(not k.isdigit() for k in identifiers) or len(set(identifiers)) != len(identifiers):
-                raise PortalError('IDs ausentes ou duplicados na paginação de comprovantes.')
             if len(rows)==total:
-                return list(rows)
+                return self._unique_pods(rows, total)
             if len(rows)>total:
-                raise PortalError('Contagem de comprovantes inconsistente.')
+                raise PaginationChanged('Contagem de comprovantes inconsistente.')
             offset = len(rows)
             form,doc = self.action('SYS_REFRESH',offset=offset)
             received_total = self._total(doc,'RECORD_COUNT')
@@ -401,13 +418,57 @@ class Portal:
                                         f'Total esperado/recebido: {total}/{received_total}; '
                                         f'posição esperada/recebida: {offset}/{received_offset}.')
             if not doc.pods:
-                raise PortalError('A paginação não avançou.')
-            self.form.append_pod_page(form)
+                raise PaginationChanged('A paginação não avançou.')
+            try:
+                self.form.append_pod_page(form)
+            except ValueError as exc:
+                raise PaginationChanged(str(exc)) from None
             self.doc.pods.extend(doc.pods)
-        raise PortalError('Limite de paginação atingido.')
+        raise PaginationChanged('Limite de paginação atingido.')
+
+    def _unique_pods(self, rows, total):
+        by_id, by_path, conflicting_paths, missing = {}, {}, set(), 0
+        for row in rows:
+            if by_path.setdefault(row.path, row.values) != row.values:
+                conflicting_paths.add(row.path)
+            if row.pod_id.isascii() and row.pod_id.isdecimal():
+                by_id.setdefault(row.pod_id, []).append(row)
+            else:
+                missing += 1
+
+        selectors = {}
+        for control in self.form.controls:
+            if control.name == 'SELECTED_KEY_LEFT' and control.checkbox:
+                selectors.setdefault(control.value, set()).add(control.path)
+
+        safe, pending, discard_paths = [], [], set()
+        duplicates = 0
+        for pod_id, group in by_id.items():
+            row = group[0]
+            paths = {candidate.path for candidate in group}
+            if (selectors.get(pod_id) != paths or paths & conflicting_paths
+                    or any(candidate.values != row.values for candidate in group)):
+                pending.append(pod_id)
+                continue
+            safe.append(row)
+            duplicates += len(group) - 1
+            discard_paths.update(paths - {row.path})
+
+        if missing or pending or duplicates:
+            # Somente réplicas equivalentes podem sair do formulário. Os offsets
+            # da consulta já foram verificados com todas as linhas recebidas.
+            self.form.controls = [control for control in self.form.controls if control.path not in discard_paths]
+            raise PaginationChanged(
+                f'{len(safe)} IDs validados de {total} linhas informadas pelo portal. '
+                f'Linhas sem ID válido: {missing}. IDs conflitantes ou sem seleção válida: {len(pending)}. '
+                f'Duplicatas equivalentes: {duplicates}.', rows=safe, pending_ids=tuple(pending))
+        return list(safe)
 
     def refresh_pod(self, pod_id):
-        return next((r for r in self.search(self.start,self.end) if r.pod_id==pod_id),None)
+        row = next((r for r in self.search(self.start,self.end) if r.pod_id==pod_id),None)
+        if row is None and self.pagination_issue is not None:
+            raise self.pagination_issue
+        return row
 
     def find_invoice(self, nf):
         self.form.set('FROM_NF_ISSUE_DATE_DC',self.settings.invoice_start.strftime('%d/%m/%Y'))
@@ -421,13 +482,15 @@ class Portal:
 
     def map(self, pod, invoice):
         self.mutation_attempted = False
+        self.pagination_issue = None
         for attempt in range(self.READ_ATTEMPTS):
             try:
                 rows = self.load_pods()
                 break
-            except PaginationChanged:
+            except PaginationChanged as exc:
                 if attempt == self.READ_ATTEMPTS - 1:
-                    raise
+                    rows = self._accept_partial_pods(exc)
+                    break
                 logger.warning('LG POD: lista mudou antes de mapear NF %s; refazendo consultas (%s/%s).',
                                invoice.nf, attempt + 2, self.READ_ATTEMPTS)
                 # Descartar todas as páginas antigas. A busca da esquerda pode
@@ -437,6 +500,8 @@ class Portal:
                 if refreshed.key != invoice.key:
                     raise PortalError('A identidade da nota mudou durante a nova consulta.')
         current = next((r for r in rows if r.pod_id==pod.pod_id),None)
+        if current is None and self.pagination_issue is not None:
+            raise self.pagination_issue
         if (not current or current.filename!=pod.filename
                 or eligibility(current,self.settings.carrier)[0]!=invoice.nf
                 or current.values.get('NOTAS_MAPEADAS', '').strip()):
@@ -456,8 +521,11 @@ class Portal:
             nf = invoice_from_filename(pod.filename)
         except ValueError:
             raise PortalError('Nome do comprovante não identifica uma NF válida para aprovação.') from None
-        current = next((r for r in self.doc.pods if r.pod_id==pod.pod_id),None)
-        if (not current or current.filename!=pod.filename or current.status!='MAPPED'
+        matches = [row for row in self.doc.pods if row.pod_id == pod.pod_id]
+        if len(matches) != 1:
+            raise PortalError('Comprovante ausente ou ambíguo antes do envio para aprovação.')
+        current = matches[0]
+        if (current.filename!=pod.filename or current.status!='MAPPED'
                 or current.values.get('POD_STATUS')!='2'
                 or current.values.get('P_CARR_CD')!=self.settings.carrier
                 or current.values.get('NOTAS_MAPEADAS','').strip()!=nf

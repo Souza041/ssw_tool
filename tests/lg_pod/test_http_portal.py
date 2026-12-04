@@ -373,11 +373,15 @@ class PaginationTests(unittest.TestCase):
             self.assertEqual(refresh.find('COMPONENT_NBR').get('Value'),'undefined')
         self.assertEqual(session.actions(),['SearchLeft_button','SYS_REFRESH'])
 
-    def test_duplicate_id_fails_before_any_map(self):
+    def test_equivalent_duplicate_is_retried_and_deduplicated(self):
         session=ReplaySession();self.prepare(session,duplicate=True)
         with Portal(SETTINGS,session_factory=lambda:session) as portal:
             portal.login()
-            with self.assertRaisesRegex(PortalError,'duplicados'):portal.search(*PERIOD)
+            self.assertEqual([r.pod_id for r in portal.search(*PERIOD)], ['1717057'])
+            self.assertIn('Duplicatas equivalentes: 1', portal.coverage_warning)
+            xml=ET.fromstring(portal.form.xml('btnApprove', selected_left='1717057'))
+            self.assertEqual(len(xml.findall('.//SELECTED_KEY_LEFT[@Checked="true"]')), 1)
+        self.assertEqual(session.actions().count('SYS_REFRESH'), 3)
         self.assertNotIn('Map',session.actions())
 
     def test_changed_total_is_not_silently_accepted(self):
