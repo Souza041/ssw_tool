@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import re
 from datetime import date, timedelta
 from types import SimpleNamespace
 
@@ -461,6 +462,43 @@ def test_debitos_keeps_legacy_csv_input_with_transfer_limit(nexus, monkeypatch):
     assert accepted.status_code == 303
     nexus.finish_job()
     assert parsed[0]["NF"].tolist() == [123]
+
+
+def test_debitos_entra_no_catalogo_sem_conceder_acesso_automatico(nexus, monkeypatch):
+    task = MANUAL_SSW_ROUTES["/debitos"]
+    flag = "NEXUS_SSW_DEBITOS_ENABLED"
+    http = nexus.http
+    monkeypatch.setattr(agent_routes, "is_admin", lambda _: True)
+    nexus.repo.change_identity_permission(
+        identity_key="rod/alice", actor="test", task=task, grant=False, ceiling=nexus.ceiling,
+    )
+    monkeypatch.setenv(flag, "false")
+    blocked = http.get("/admin/agent-manager")
+    assert blocked.status_code == 200 and f'value="{task}"' not in blocked.text
+    data = FORM_DATA["/debitos"]
+    files = {"arquivo_excel": ("entrada.csv", b"NF,Valor\n123,10\n")}
+    assert http.post("/debitos", data=data, files=files).status_code == 503
+
+    monkeypatch.setenv(flag, "true")
+    available = http.get("/admin/agent-manager")
+    assert available.status_code == 200 and f'value="{task}"' in available.text
+    csrf = re.search(r'name="csrf" value="([^"]+)"', available.text)[1]
+    assert "allowlist" in http.post("/debitos", data=data, files=files).json()["detail"]
+    assert nexus.repo.list_jobs() == []
+    grant = http.post("/admin/agent-access/permissions", data={
+        "identity": "rod/alice", "task": task, "action": "grant", "csrf": csrf,
+    }, follow_redirects=False)
+    assert grant.status_code == 303
+    assert task in nexus.alice.claim(["system.ping", task])["permissions"]["tasks"]
+
+    http.get("/synthetic-login/bob")
+    monkeypatch.setattr(browser_transport, "browser_session_snapshot", lambda: [
+        {**nexus.state, "session_binding": "b" * 48},
+    ])
+    assert task not in nexus.bob.claim(["system.ping", task])["permissions"]["tasks"]
+    denied = http.post("/debitos", data=data, files=files)
+    assert denied.status_code == 409 and "allowlist" in denied.json()["detail"]
+    assert nexus.repo.list_jobs() == []
 
 
 @pytest.mark.parametrize("mode", ["op506", "completo"])

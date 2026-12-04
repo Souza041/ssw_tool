@@ -184,14 +184,28 @@ sudo supervisorctl status ssw_web
 | Métricas OP455 manual | `ssw.manual.metricas_op455` |
 | Débitos | `ssw.manual.debitos` — após autorização de homologação |
 
-**Débitos.** Mantenha `NEXUS_SSW_DEBITOS_ENABLED=false` na VPS e a tarefa fora
-das três listas em produção até aprovação explícita. Durante a homologação
-autorizada, use um agente individual específico, confira os modos completo,
-OP475 e OP506 e a retomada da planilha. Se o transporte sinalizar resultado
-incerto, concilie os lançamentos no SSW antes de qualquer reenvio. Quando o
-lease ainda estiver válido e o upload concluir, a tela disponibiliza a planilha
-parcial. Uma perda de lease também exige conciliação e pode impedir a entrega
-da planilha. O job tem uma tentativa e não é repetido automaticamente.
+**Débitos.** O Nexus Local Agent 0.2.10 já inclui `ssw.manual.debitos`.
+A liberação é opcional e feita na VPS, no arquivo privado carregado por
+`ssw_web`. Após aprovação, defina `NEXUS_SSW_DEBITOS_ENABLED=true` e acrescente
+`ssw.manual.debitos` a `NEXUS_SSW_DELEGATED_TASKS`,
+`NEXUS_LOCAL_AGENT_ALLOWED_TASKS` e `NEXUS_LOCAL_AGENT_PAIRED_TASKS`,
+preservando os itens já ativos. O Local Agent e a delegação SSW precisam estar
+habilitados. Drene os jobs em andamento e reinicie `ssw_web` para ler o arquivo.
+
+No Nexus Access Center, selecione **OP475 + OP506 · Débitos** e use **Conceder**
+apenas nas identidades aprovadas. A concessão vale para os dispositivos
+vinculados à identidade. Pareamentos e sincronizações não concedem a
+permissão automaticamente. Use a rota `/debitos` com sessão SSW autenticada
+no agente individual. Os modos completo, somente OP475 e somente OP506 e a
+retomada pela coluna `LANÇ` utilizam a implementação existente.
+
+Para retirar o acesso de uma identidade, use **Remover** no Access Center.
+Para suspender a automação, aguarde os jobs em andamento, volte
+`NEXUS_SSW_DEBITOS_ENABLED` para `false` e reinicie `ssw_web`.
+Se o transporte sinalizar resultado incerto, concilie os lançamentos no SSW
+antes de qualquer reenvio. Quando o lease ainda estiver válido e o upload
+concluir, a tela disponibiliza a planilha parcial. O job tem uma tentativa
+e não é repetido automaticamente.
 
 **Arquivos.** As planilhas de entrada de Débitos e Comprovantes têm limite de
 1 MiB, sujeito também ao limite JSON da fila com a expansão do base64.
