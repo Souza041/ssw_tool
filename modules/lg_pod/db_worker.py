@@ -1,6 +1,4 @@
-"""Uma única thread possui a conexão e executa consultas e keepalive em série.
-Somente as leituras de histórico autorizadas podem reconectar e repetir após GET_LOCK.
-"""
+"""Serializa consultas e keepalive na conexão que possui o lock da conta."""
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 import logging
 import os
@@ -31,10 +29,11 @@ def safe_error_message(exc):
 
 
 class DatabaseWorker:
-    def __init__(self, factory, lock_name, interval=5.0, timeout=150.0):
+    def __init__(self, factory, lock_name, interval=5.0, timeout=150.0, *, account=None):
         if interval <= 0 or timeout <= 0:
             raise ValueError('Intervalos do banco devem ser positivos.')
         self.factory, self.lock_name = factory, lock_name
+        self.account = account
         self.interval, self.timeout = interval, timeout
         self.submission_lock = threading.Lock()
         self.jobs = queue.Queue()
@@ -79,14 +78,69 @@ class DatabaseWorker:
                     seconds, self.interval)
         return True
 
-    def _verify(self, conn):
+    def _verify(self, conn, operation=None):
         row = self._sql(conn, 'SELECT IS_USED_LOCK(%s) = CONNECTION_ID() AS ok',
-                        (self.lock_name,), one=True)
+                        (self.lock_name,), one=True, operation=operation)
         if not row or row['ok'] != 1:
             raise RuntimeError('Bloqueio MySQL perdido; nenhuma nova ação será enviada ao portal.')
 
+    def _account_activity(self, conn, run_id):
+        # O lock é do login, inclusive quando o mesmo login é usado com outro transportador.
+        rows = self._sql(conn, """SELECT other.id, other.status, other.finalizado_em
+            FROM lg_pod_execucoes active_run
+            LEFT JOIN lg_pod_execucoes other
+                ON LOWER(TRIM(other.portal_user))=LOWER(TRIM(active_run.portal_user))
+                AND other.id<>active_run.id
+                AND (other.status='EXECUTANDO' OR (
+                    other.status NOT IN ('AGUARDANDO','BLOQUEADA')
+                    AND other.finalizado_em>=active_run.iniciado_em
+                ))
+            WHERE active_run.id=%s AND active_run.status='EXECUTANDO'
+                AND active_run.portal_user=%s AND active_run.transportador=%s""",
+                         (run_id, *self.account), operation='verificar_execucao_ativa')
+        if not rows:
+            raise RuntimeError('A execução LG POD deixou de estar ativa ou não corresponde à conta bloqueada.')
+        return frozenset((row['id'], row['status'], row['finalizado_em']) for row in rows if row['id'] is not None)
+
     def _run(self):
         conn, locked, pending = None, False, None
+        execution_id = baseline = None
+
+        def recover(exc, operation):
+            nonlocal conn, locked
+            if not locked or execution_id is None or error_code(exc) != 2013 or self.stopping.is_set():
+                raise exc
+            # PyMySQL pode já ter fechado o socket ao reportar 2013.
+            if getattr(conn, 'open', True):
+                conn.close()
+            conn, locked = None, False
+            self.last_success = None
+            conn = self.factory()
+            if self.stopping.is_set():
+                raise exc
+            locked = self._acquire_lock(conn)
+            if not locked:
+                raise RuntimeError('Não foi possível readquirir o bloqueio MySQL da conta.') from None
+            self._verify(conn, 'verificar_lock_reconexao')
+            activity = self._account_activity(conn, execution_id)
+            if activity != baseline or any(status == 'EXECUTANDO' for _, status, _ in activity):
+                raise RuntimeError('Outra execução LG POD pode ter assumido a conta; continuidade bloqueada.') from None
+            # A intenção fica gravada até a confirmação do portal. Isso cobre
+            # também o intervalo entre registrar a intenção e iniciar o HTTP.
+            if self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
+                LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes'):
+                raise RuntimeError('Mutação do portal pendente; confira o item antes de retomar.') from None
+            if self.stopping.is_set():
+                raise exc
+            logger.warning('LG POD MySQL: bloqueio e execução verificados após falha em %s.', operation)
+
+        def verify(operation):
+            try:
+                self._verify(conn, operation)
+            except OperationalError as exc:
+                recover(exc, operation)
+
         try:
             conn = self.factory()  # Criada, usada e fechada nesta mesma thread.
             self.ready.set_result(True)
@@ -95,7 +149,7 @@ class DatabaseWorker:
                     job = self.jobs.get(timeout=self.interval if locked else 0.5)
                 except queue.Empty:
                     if locked:
-                        self._verify(conn)  # Atividade mesmo enquanto o portal demora.
+                        verify('keepalive')
                     continue
                 if job is None:
                     break
@@ -106,36 +160,19 @@ class DatabaseWorker:
                 elif kind == 'assert':
                     if not locked:
                         raise RuntimeError('Bloqueio de execução não adquirido.')
-                    self._verify(conn)
+                    verify('assert_lock')
                     result = None
                 else:
                     try:
                         result = self._sql(conn, sql, params, one, operation=operation)
                     except OperationalError as exc:
-                        if (not locked or not active_run or operation not in {'unresolved', 'previous'}
-                                or error_code(exc) != 2013 or self.stopping.is_set()):
+                        if not active_run or active_run != execution_id or operation not in {'unresolved', 'previous'}:
                             raise
-                        # PyMySQL pode já ter fechado o socket ao reportar o erro 2013.
-                        if getattr(conn, 'open', True):
-                            conn.close()
-                        conn, locked = None, False
-                        self.last_success = None
-                        conn = self.factory()
-                        if self.stopping.is_set():
-                            raise
-                        locked = self._acquire_lock(conn)
-                        if not locked:
-                            raise RuntimeError('Não foi possível readquirir o bloqueio MySQL da conta.') from None
-                        self._verify(conn)
-                        # Outra execução pode ter adquirido e liberado o bloqueio nesse intervalo.
-                        active = self._sql(conn, "SELECT 1 AS ok FROM lg_pod_execucoes WHERE id=%s AND status='EXECUTANDO'",
-                                           (active_run,), one=True, operation='verificar_execucao_ativa')
-                        if not active or active['ok'] != 1:
-                            raise RuntimeError('A execução LG POD deixou de estar ativa durante a reconexão.') from None
-                        if self.stopping.is_set():
-                            raise
-                        logger.warning('LG POD MySQL: bloqueio restabelecido; repetindo leitura %s uma vez.', operation)
+                        recover(exc, operation)
                         result = self._sql(conn, sql, params, one, operation=operation)
+                    if operation == 'progresso' and execution_id is None and locked and self.account:
+                        baseline = self._account_activity(conn, active_run)
+                        execution_id = active_run
                 pending.set_result(result)
                 pending = None
         except BaseException as exc:

@@ -24,7 +24,7 @@ class Repository:
         factory = connection_factory or ((lambda: connection) if connection is not None else connect)
         self.account = account
         lock_name = account_lock(account[0]) if account else self.LOCK
-        self.worker = DatabaseWorker(factory, lock_name, interval=heartbeat_interval)
+        self.worker = DatabaseWorker(factory, lock_name, interval=heartbeat_interval, account=account)
         self.locked = False
 
     def __enter__(self):
@@ -50,8 +50,10 @@ class Repository:
             (run_id, settings.user, settings.carrier, actor[:100], start, end, dry_run, now()))
 
     def run_status(self, run_id, status, message='', finished=False):
+        progress = status == 'EXECUTANDO' and self.locked and self.account is not None
         self.query('UPDATE lg_pod_execucoes SET status=%s,mensagem=%s,finalizado_em=%s WHERE id=%s',
-                   (status, message[:1000], now() if finished else None, run_id))
+                   (status, message[:1000], now() if finished else None, run_id),
+                   operation='progresso' if progress else None, active_run=run_id if progress else None)
 
     def interrupt_old(self, current):
         self.assert_lock()
