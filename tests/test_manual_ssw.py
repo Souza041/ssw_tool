@@ -44,7 +44,8 @@ class AgentHTTP:
 
 
 @pytest.fixture
-def nexus(tmp_path, monkeypatch):
+def nexus(tmp_path, monkeypatch, request):
+    agent_version = getattr(request, "param", INDIVIDUAL_AGENT_VERSION)
     db = tmp_path / "queue.sqlite"
     repo = LocalAgentRepository(db, max_payload_bytes=4 * 1024 * 1024)
     tasks = ",".join(sorted(MANUAL_SSW_TASKS | {"system.ping", GCE_QUERY_TASK}))
@@ -122,7 +123,7 @@ def nexus(tmp_path, monkeypatch):
         def agent_client(agent):
             return AgentClient(SimpleNamespace(
                 server_url="http://testserver", agent_id=agent["agent_id"], token=agent["token"], request_timeout_seconds=2,
-            ), session=AgentHTTP(http), agent_version=INDIVIDUAL_AGENT_VERSION)
+            ), session=AgentHTTP(http), agent_version=agent_version)
 
         alice, bob = [agent_client(agent) for agent in agents]
         executor = LocalAgentExecutor(alice, registry)
@@ -138,7 +139,7 @@ def nexus(tmp_path, monkeypatch):
         def finish_job():
             job, operation, args, kwargs = pending.pop()
             offer = bob._post("/api/local-agent/v1/claim", {
-                "capabilities": ["system.ping", *MANUAL_SSW_TASKS], "agent_version": INDIVIDUAL_AGENT_VERSION,
+                "capabilities": ["system.ping", *MANUAL_SSW_TASKS], "agent_version": agent_version,
             })
             assert offer["job"] is None
             assert executor.run_once()
@@ -316,6 +317,35 @@ def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, p
         assert http.get(f"/jobs/{job.id}/stream").status_code == 404
     else:
         assert path == "/api/metricas/refresh"
+
+
+@pytest.mark.parametrize("nexus", ["0.2.10"], indirect=True)
+def test_backend_accepts_op930_result_with_0210_contract(nexus, monkeypatch):
+    """A 0.2.10 não enviava o indicador op930_partial."""
+    assert nexus.alice.agent_version == "0.2.10"
+    scope = []
+
+    def legacy_collect(task, _client, _params, root, job):
+        assert task == MANUAL_SSW_ROUTES["/incidentes-op930"]
+        for name, body in (("auditoria.xlsx", b"legacy-audit"), ("volume.xlsx", b"legacy-volume")):
+            dest = root / name
+            dest.write_bytes(body)
+            job.result_files.append({"path": dest, "periodo": "OP930"})
+        return {}
+
+    def publish(**kwargs):
+        scope.append((kwargs["arquivo_auditoria"].read_bytes(), kwargs["arquivo_volume"].read_bytes()))
+
+    monkeypatch.setattr(ssw_tasks, "_collect_manual_ssw", legacy_collect)
+    monkeypatch.setattr(incidents, "publicar_incidentes", publish)
+    response = nexus.http.post("/incidentes-op930", data={**REPORT_INPUT, "timeout": 321}, follow_redirects=False)
+    assert response.status_code == 303
+    nexus.finish_job()
+    assert scope == [(b"legacy-audit", b"legacy-volume")]
+    remote = nexus.repo.get_job(nexus.repo.list_jobs()[0]["id"])
+    assert remote["status"] == "SUCCEEDED"
+    assert remote["attempts"] == 1 and "op930_partial" not in remote["result"]
+    assert nexus.transport.valid
 
 
 def test_manual_route_offline_expired_revoked_no_capability_and_gate(nexus, monkeypatch):
