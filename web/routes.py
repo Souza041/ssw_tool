@@ -753,7 +753,7 @@ def job_stream(request: Request, job_id: str):
                     "progress": job.progress,
                     "total": job.total,
                 }
-                if job.owner and job.error:
+                if (job.owner or job.module == "OP930") and job.error:
                     payload["warning"] = job.error
 
                 yield f"data: {json.dumps(payload)}\n\n"

@@ -3,14 +3,45 @@ import unicodedata
 from datetime import datetime, timedelta
 from html import unescape
 from urllib.parse import unquote
+import time
 
+import requests
+
+from ssw.browser_transport import SSWBrowserAuthenticationError, SSWUncertainResultError
 from ssw.client import SSWClient
 from ssw.utils import dummy
 
 
 class OP101History:
-    def __init__(self, client: SSWClient) -> None:
+    def __init__(self, client: SSWClient, *, check_cancel=lambda: None) -> None:
         self.client = client
+        self.check_cancel = check_cancel
+
+    @staticmethod
+    def transient(exc):
+        if isinstance(exc, SSWUncertainResultError):
+            return exc.reason in {"request_timeout", "connection_interrupted", "dns_resolution", "transport_failure"}
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return status in {500, 502, 503, 504} or (
+            isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError))
+            and not isinstance(exc, (requests.exceptions.ProxyError, requests.exceptions.SSLError))
+        )
+
+    def _read(self, request, path, *args, **kwargs):
+        # GET de sequencial e POSTs P1/O apenas consultam. O retry é da leitura
+        # que falhou, sem repetir as demais etapas do CTRC.
+        for attempt in range(3):
+            self.check_cancel()
+            try:
+                return request(path, *args, retries=1, **kwargs)
+            except (requests.RequestException, SSWUncertainResultError) as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                exc.op101_endpoint = path
+                if status in {401, 403}:
+                    raise SSWBrowserAuthenticationError("Sessão SSW não confirmada na OP101.") from exc
+                if attempt == 2 or not self.transient(exc):
+                    raise
+                time.sleep(0.25 * (attempt + 1))
 
     @staticmethod
     def split_ctrc(serie_numero: str) -> tuple[str, str]:
@@ -45,7 +76,7 @@ class OP101History:
         hoje = datetime.now()
         data_inicial = hoje - timedelta(days=dias_busca)
 
-        response = self.client.get(
+        response = self._read(self.client.get,
             "/bin/ssw0385",
             params={
                 "dd_select": "ctrc",
@@ -95,7 +126,7 @@ class OP101History:
         hoje = datetime.now()
         data_inicial = hoje - timedelta(days=730)
 
-        response = self.client.post(
+        response = self._read(self.client.post,
             "/bin/ssw0053",
             {
                 "act": "P1",
@@ -120,7 +151,7 @@ class OP101History:
         hoje = datetime.now()
         data_inicial = hoje - timedelta(days=730)
 
-        response = self.client.post(
+        response = self._read(self.client.post,
             "/bin/ssw0053",
             {
                 "act": "O",

@@ -176,7 +176,7 @@ FORM_DATA = {
 
 
 @pytest.mark.parametrize(("path", "complete_lg"), [
-    *((path, False) for path in FORM_DATA), ("/documentos-lg/executar", True),
+    *((path, False) for path in FORM_DATA), ("/documentos-lg/executar", True), ("/incidentes-op930", True),
 ])
 def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, path, complete_lg):
     task = MANUAL_SSW_ROUTES[path]
@@ -219,6 +219,8 @@ def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, p
     def collect_incidents(client, *, output_dir, publicar, **kwargs):
         assert client.session is nexus.transport
         events.append(kwargs)
+        if complete_lg:
+            kwargs["job"].op930_partial = True
         audit, volume = output_dir / "auditoria.xlsx", output_dir / "volume.xlsx"
         audit.write_bytes(b"audit")
         volume.write_bytes(b"volume")
@@ -232,6 +234,7 @@ def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, p
 
     monkeypatch.setattr(incidents, "executar_incidentes_op930", collect_incidents)
     monkeypatch.setattr(incidents, "publicar_incidentes", publish_incidents)
+    monkeypatch.setenv("LOCALAPPDATA", str(nexus.repo.database_path.parent))
 
     def collect_lg(job, client, config, root, *, import_report):
         assert client.session is nexus.transport and config["data_final"] == date(2026, 11, 27)
@@ -271,7 +274,7 @@ def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, p
     )
     http = nexus.http
     data = FORM_DATA[path].copy()
-    if complete_lg:
+    if path == "/documentos-lg/executar" and complete_lg:
         data.update(modo="completo", inicio455="2026-11-21", fim455="2026-11-27",
                     inicio930="2026-11-21", fim930="2026-11-27")
     response = http.post(path, data=data, files=files, headers={"X-CSRF-Token": "test"}, follow_redirects=False)
@@ -285,13 +288,18 @@ def test_manual_route_through_real_lease_and_binary_upload(nexus, monkeypatch, p
                 assert events[0][key] == expected[key]
         if "timeout" in expected:
             assert events[0]["timeout_seconds"] == expected["timeout"]
-    if path in {"/op535", "/incidentes-op930", "/documentos-lg/executar", "/api/metricas/refresh"}:
+    partial_incidents = path == "/incidentes-op930" and complete_lg
+    if path in {"/op535", "/incidentes-op930", "/documentos-lg/executar", "/api/metricas/refresh"} and not partial_incidents:
         assert events[-1] == {
             "/op535": "tax", "/incidentes-op930": "publish",
             "/documentos-lg/executar": "import OP930" if complete_lg else "import OP435",
             "/api/metricas/refresh": "snapshot",
         }[path]
     job = next(iter(jobs.JOBS.values()))
+    if partial_incidents:
+        assert "publish" not in events
+        assert len(job.result_files) == 2
+        assert "Relatório parcial" in job.error
     remote = nexus.repo.get_job(nexus.repo.list_jobs()[0]["id"])
     assert remote["status"] == "SUCCEEDED" and remote["attempts"] == 1
     assert remote["task"] == task and remote["target_agent_id"] == nexus.alice.settings.agent_id

@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import logging
 import platform
 import threading
 import time
+from uuid import UUID
 from typing import Any, Callable
 
 import requests
@@ -16,10 +18,72 @@ from modules.local_agent.remote_auth import response_proof
 
 
 Handler = Callable[[dict[str, Any], "ExecutionContext"], dict[str, Any]]
+logger = logging.getLogger(__name__)
+OP930_TASK = "ssw.manual.incidentes_op930"
 
 
 class AgentProtocolError(RuntimeError):
-    pass
+    def __init__(self, message, *, category="protocol", endpoint="-", status=None, job_id=None):
+        super().__init__(message)
+        self.category, self.endpoint, self.status, self.job_id = category, endpoint, status, job_id
+
+    @property
+    def transient(self):
+        return self.category in {"timeout", "connection", "dns"} or self.status in {500, 502, 503, 504}
+
+
+def failure_category(exc):
+    from ssw.browser_transport import SSWBrowserAuthenticationError, SSWUncertainResultError
+
+    if isinstance(exc, AgentProtocolError):
+        return exc.category
+    if isinstance(exc, SSWBrowserAuthenticationError):
+        return "session_expired"
+    if isinstance(exc, SSWUncertainResultError):
+        return {"request_timeout": "timeout", "connection_interrupted": "connection",
+                "dns_resolution": "dns", "proxy_auth_required": "proxy", "proxy_connection": "proxy",
+                "tls_validation": "tls"}.get(exc.reason, "transport")
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "tls"
+    if isinstance(exc, (requests.exceptions.Timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "connection"
+    return "http" if isinstance(exc, requests.HTTPError) else "internal"
+
+
+def log_failure(stage, exc, *, job_id=None, target=logger):
+    # Mensagens de bibliotecas podem conter URLs, cookies e argumentos SQL.
+    # Use apenas dados estruturados e a localização da última chamada Python.
+    cause = exc
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+    trace = cause.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    location = "-"
+    if trace is not None:
+        code = trace.tb_frame.f_code
+        location = f"{code.co_filename.replace(chr(92), '/').rsplit('/', 1)[-1]}:{trace.tb_lineno}"
+    reference = job_id or getattr(exc, "job_id", None)
+    try:
+        reference = str(UUID(str(reference))) if reference else "-"
+    except ValueError:
+        reference = "-"
+    response = getattr(exc, "response", None)
+    if response is None:
+        response = getattr(cause, "response", None)
+    status = getattr(exc, "status", None) or getattr(response, "status_code", None)
+    endpoint = getattr(exc, "endpoint", "-") if isinstance(exc, AgentProtocolError) else "-"
+    source_endpoint = getattr(exc, "op101_endpoint", None) or getattr(cause, "op101_endpoint", None)
+    if source_endpoint in {"/bin/ssw0385", "/bin/ssw0053"}:
+        endpoint = source_endpoint
+    target.warning("Falha do agente etapa=%s job=%s endpoint=%s status=%s categoria=%s excecao=%s causa=%s origem=%s",
+                   stage, reference, endpoint,
+                   status if type(status) is int else "-", failure_category(exc), type(exc).__name__,
+                   type(cause).__name__, location)
 
 
 class AgentClient:
@@ -41,6 +105,10 @@ class AgentClient:
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
+        endpoint = path if path in {
+            "/api/local-agent/v1/" + name for name in
+            ("claim", "heartbeat", "logs", "complete", "remote-auth/claim", "remote-auth/complete", "logout")
+        } else "-"
         try:
             response = self.session.post(
                 f"{self.settings.server_url}{path}",
@@ -52,11 +120,15 @@ class AgentClient:
             data = response.json()
         except requests.HTTPError as exc:
             code = exc.response.status_code if exc.response is not None else 0
-            raise AgentProtocolError(f"Servidor Nexus HTTP {code}.") from exc
+            raise AgentProtocolError(f"Servidor Nexus HTTP {code}.", endpoint=endpoint,
+                                     category={401: "unauthorized", 403: "forbidden", 407: "proxy"}.get(code, "http"),
+                                     status=code, job_id=payload.get("job_id")) from exc
         except (requests.RequestException, ValueError) as exc:
-            raise AgentProtocolError(f"Falha de comunicação com a VPS: {type(exc).__name__}.") from exc
+            raise AgentProtocolError(f"Falha de comunicação com a VPS: {type(exc).__name__}.",
+                                     endpoint=endpoint, category=failure_category(exc),
+                                     job_id=payload.get("job_id")) from exc
         if not isinstance(data, dict):
-            raise AgentProtocolError("Resposta inválida da VPS.")
+            raise AgentProtocolError("Resposta inválida da VPS.", endpoint=endpoint, job_id=payload.get("job_id"))
         self.last_contact_at = datetime.now(timezone.utc).isoformat()
         self.last_latency_ms = round((time.monotonic() - started) * 1000)
         return data
@@ -144,9 +216,14 @@ class AgentClient:
                 allow_redirects=False,
             )
             if response.status_code != 204:
-                raise AgentProtocolError("A VPS rejeitou a transferência do relatório GCE.")
-        except requests.RequestException:
-            raise AgentProtocolError("Falha de comunicação durante a transferência GCE.") from None
+                raise AgentProtocolError("A VPS rejeitou a transferência do relatório GCE.",
+                                         endpoint="/api/local-agent/v1/gce-reports/{job_id}/{kind}",
+                                         job_id=job_id, category="proxy" if response.status_code == 407 else "http",
+                                         status=response.status_code)
+        except requests.RequestException as exc:
+            raise AgentProtocolError("Falha de comunicação durante a transferência GCE.",
+                                     endpoint="/api/local-agent/v1/gce-reports/{job_id}/{kind}",
+                                     category=failure_category(exc), job_id=job_id) from exc
 
     def remote_auth_complete(
         self,
@@ -210,6 +287,7 @@ class ExecutionContext:
         self._log_callback = log_callback
         self._gce_upload = gce_upload
         self._lock = threading.Lock()
+        self.on_confirmed: Callable[[], None] | None = None
 
     def log(self, message: str, level: str = "INFO") -> None:
         safe = checked_log_message(message, maximum_bytes=4096)
@@ -250,12 +328,14 @@ class _Heartbeat:
         lease_token: str,
         context: ExecutionContext,
         lease_seconds: int,
+        *, tolerate_transient: bool = False,
     ) -> None:
         self.client = client
         self.job_id = job_id
         self.lease_token = lease_token
         self.context = context
         self.interval = max(1, min(10, lease_seconds // 3))
+        self.grace = min(30, lease_seconds / 2) if tolerate_transient else 0
         self.stop_event = threading.Event()
         self.lost_lease = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -268,15 +348,24 @@ class _Heartbeat:
         self.thread.join(timeout=self.interval + 1)
 
     def _run(self) -> None:
-        while not self.stop_event.wait(self.interval):
+        last_confirmed = time.monotonic()
+        wait = self.interval
+        while not self.stop_event.wait(wait):
             progress = self.context.progress_snapshot()
+            started = time.monotonic()
             try:
                 state = self.client.heartbeat(
                     self.job_id, self.lease_token, progress.current, progress.total
                 )
                 if state.get("cancellation_requested"):
                     self.context.cancel_event.set()
-            except AgentProtocolError:
+                    return
+                last_confirmed, wait = started, self.interval
+            except AgentProtocolError as exc:
+                log_failure("heartbeat", exc, job_id=self.job_id)
+                if exc.transient and time.monotonic() + 2 < last_confirmed + self.grace:
+                    wait = 2
+                    continue
                 self.lost_lease.set()
                 self.context.cancel_event.set()
                 return
@@ -307,8 +396,14 @@ class LocalAgentExecutor:
         def log_callback(level: str, message: str) -> None:
             buffered_logs.append({"level": level, "message": message})
             if len(buffered_logs) >= 10:
-                self.client.logs(job_id, lease_token, list(buffered_logs))
-                buffered_logs.clear()
+                try:
+                    self.client.logs(job_id, lease_token, list(buffered_logs))
+                except AgentProtocolError as exc:
+                    log_failure("logs", exc, job_id=job_id)
+                    if task != OP930_TASK or not exc.transient:
+                        raise
+                finally:
+                    buffered_logs.clear()
 
         def upload(kind: str, content: bytes) -> None:
             self.client.upload_gce_report(job_id, lease_token, kind, content)
@@ -316,6 +411,8 @@ class LocalAgentExecutor:
         context = ExecutionContext(
             log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_TASKS else None,
         )
+        context.job_id = job_id
+        context.agent_scope = str(getattr(getattr(self.client, "settings", None), "agent_id", ""))
         if self.on_event:
             try:
                 self.on_event("started", task, context)
@@ -327,6 +424,7 @@ class LocalAgentExecutor:
             lease_token,
             context,
             int(response.get("lease_seconds") or 120),
+            tolerate_transient=task == OP930_TASK,
         )
         heartbeat.start()
         succeeded = False
@@ -342,6 +440,7 @@ class LocalAgentExecutor:
             succeeded = True
             context.log("Handler concluído com sucesso.")
         except BaseException as exc:
+            log_failure("handler", exc, job_id=job_id)
             error_message = f"{type(exc).__name__}: falha no handler"
             try:
                 context.log(error_message, "ERROR")
@@ -365,29 +464,36 @@ class LocalAgentExecutor:
             )
             if final_state.get("cancellation_requested"):
                 context.cancel_event.set()
-        except AgentProtocolError:
+        except AgentProtocolError as exc:
             # A conclusão abaixo preserva o comportamento fail-closed do lease.
-            pass
+            log_failure("heartbeat_final", exc, job_id=job_id)
 
         if buffered_logs:
             try:
                 self.client.logs(job_id, lease_token, buffered_logs)
-            except AgentProtocolError:
-                pass
-        self.client.complete(
+            except AgentProtocolError as exc:
+                log_failure("logs_finais", exc, job_id=job_id)
+        completion = self.client.complete(
             job_id,
             lease_token,
             succeeded=succeeded,
             result=result if succeeded else {},
             error_message=error_message,
         )
+        if (succeeded and isinstance(completion, dict) and completion.get("status") == "SUCCEEDED"
+                and context.on_confirmed):
+            try:
+                context.on_confirmed()
+            except OSError as exc:
+                log_failure("limpeza_retomada", exc, job_id=job_id)
         return True
 
     def run_forever(self, *, poll_seconds: int, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
             try:
                 worked = self.run_once()
-            except AgentProtocolError:
+            except AgentProtocolError as exc:
+                log_failure("poll", exc)
                 worked = False
             if not worked:
                 stop_event.wait(poll_seconds)

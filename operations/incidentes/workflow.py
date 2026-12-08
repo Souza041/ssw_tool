@@ -48,6 +48,7 @@ def executar_incidentes_op930(
     log_func=None,
     importar_mysql: bool = False,
     publicar=None,
+    checkpoint=None,
 ) -> Path:
     def log(msg: str):
         if log_func:
@@ -80,7 +81,8 @@ def executar_incidentes_op930(
 
     if job:
         from web.jobs import set_progress
-        set_progress(job, 0, total)
+        # Uma etapa fica em aberto até sabermos a quantidade de consultas OP101.
+        set_progress(job, 0, total + 1)
 
     for grupo, cnpjs in grupos.items():
         for cnpj in cnpjs:
@@ -104,7 +106,7 @@ def executar_incidentes_op930(
 
                 if job:
                     from web.jobs import set_progress
-                    set_progress(job, atual, total)
+                    set_progress(job, atual, total + 1)
 
                 continue
 
@@ -114,7 +116,7 @@ def executar_incidentes_op930(
 
                 if job:
                     from web.jobs import set_progress
-                    set_progress(job, atual, total)
+                    set_progress(job, atual, total + 1)
 
                 continue
 
@@ -127,7 +129,7 @@ def executar_incidentes_op930(
 
                 if job:
                     from web.jobs import set_progress
-                    set_progress(job, atual, total)
+                    set_progress(job, atual, total + 1)
 
                 continue
 
@@ -218,7 +220,7 @@ def executar_incidentes_op930(
 
             if job:
                 from web.jobs import set_progress
-                set_progress(job, atual, total)
+                set_progress(job, atual, total + 1)
 
     if not bases:
         raise ValueError("Nenhuma base gerada.")
@@ -363,13 +365,22 @@ def executar_incidentes_op930(
     # ---------------------------------------------------------
     log("Iniciando enriquecimento pela OP101...")
 
-    op101_history = OP101History(client)
+    check_cancel = getattr(getattr(job, "context", None), "raise_if_cancelled", lambda: None)
+    op101_history = OP101History(client, check_cancel=check_cancel)
+
+    def progresso_op101(processados, quantidade):
+        if job:
+            from web.jobs import set_progress
+            set_progress(job, total + processados, total + quantidade + 1)
 
     base_enriquecida = enriquecer_base_com_op101(
         df=base_final,
         op101=op101_history,
         job=job,
         log_func=log_func,
+        checkpoint=checkpoint,
+        progress=progresso_op101,
+        check_cancel=check_cancel,
     )
 
     validar_quantidade_linhas(
@@ -379,7 +390,24 @@ def executar_incidentes_op930(
         log=log,
     )
 
-    log("Enriquecimento OP101 finalizado.")
+    pendentes = int((base_enriquecida["STATUS_OP101"] != "OK").sum())
+    interrompida = base_enriquecida.attrs.get("op101_interrompida", False)
+    parcial = bool(pendentes or falhas_extracao)
+    if parcial:
+        resumo = f"{pendentes} registro(s) OP101 pendente(s) e {len(falhas_extracao)} falha(s) de extração OP930."
+        log(f"Relatório parcial: {resumo} Publicação no dashboard suspensa.")
+        if job is not None:
+            job.op930_partial = True
+            job.error = f"Relatório parcial. {resumo}"
+    else:
+        log("Enriquecimento OP101 finalizado.")
+
+    if interrompida:
+        arquivo_parcial = consolidado_dir / "incidentes_op930_parcial.xlsx"
+        base_enriquecida.to_excel(arquivo_parcial, index=False)
+        if publicar is not None:
+            publicar(arquivo_parcial, arquivo_volume)
+        return arquivo_parcial
 
     base_enriquecida = preparar_base_analitica(
         base_enriquecida
@@ -463,7 +491,7 @@ def executar_incidentes_op930(
     # ---------------------------------------------------------
     arquivo_auditoria = (
         auditoria_dir
-        / "incidentes_op930_auditoria.xlsx"
+        / ("incidentes_op930_parcial.xlsx" if parcial else "incidentes_op930_auditoria.xlsx")
     )
 
     exportar_incidentes(
@@ -515,6 +543,11 @@ def executar_incidentes_op930(
 
     if publicar is not None:
         publicar(arquivo_auditoria, arquivo_volume)
+        if not parcial and job:
+            set_progress(job, total + quantidade_esperada + 1, total + quantidade_esperada + 1)
+        return arquivo_auditoria
+
+    if parcial:
         return arquivo_auditoria
 
     resultado_publicacao = publicar_incidentes(
@@ -532,6 +565,9 @@ def executar_incidentes_op930(
         "Resultado final da publicacao: "
         f"{resultado_publicacao}"
     )
+
+    if job:
+        set_progress(job, total + quantidade_esperada + 1, total + quantidade_esperada + 1)
 
     return arquivo_auditoria
 

@@ -91,7 +91,9 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
             job.result_file = result
             job.status = "done"
 
-            if job.module == "OP001 Transporte" and job.error:
+            if job.module == "OP930" and job.error:
+                add_log(job, job.error)
+            elif job.module == "OP001 Transporte" and job.error:
                 add_log(job, f"Planilha processada. {job.error}")
             else:
                 add_log(job, "Processamento finalizado com sucesso.")
@@ -294,6 +296,9 @@ def _finish_manual_result(job, task, result, root, files):
 
         if len(files) != 2:
             raise RuntimeError("Arquivos de publicação OP930 incompletos.")
+        if result.get("op930_partial") is True:
+            job.error = "Relatório parcial. A auditoria está disponível para download e o dashboard não foi atualizado."
+            return files
         # Os publishers usam nomes com extensão. A exposição web continua por índice.
         audit, volume = (root / "auditoria.xlsx", root / "volume.xlsx")
         (root / "0").rename(audit)

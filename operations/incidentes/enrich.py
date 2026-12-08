@@ -1,9 +1,12 @@
 from datetime import datetime
 
 import pandas as pd
+import requests
 
 from operations.incidentes.debit_validator import validar_debito
 from operations.incidentes.op101_history import OP101History
+from modules.local_agent.executor import failure_category, log_failure
+from ssw.browser_transport import SSWBrowserAuthenticationError, SSWBrowserTransportError
 
 
 def encontrar_coluna_ctrc(df: pd.DataFrame) -> str:
@@ -44,6 +47,9 @@ def enriquecer_base_com_op101(
     op101: OP101History,
     job=None,
     log_func=None,
+    checkpoint=None,
+    progress=None,
+    check_cancel=lambda: None,
 ) -> pd.DataFrame:
     def log(msg: str) -> None:
         if log_func:
@@ -60,8 +66,15 @@ def enriquecer_base_com_op101(
     total = len(base)
 
     historicos_cache: dict[str, dict] = {}
+    falhas_cache: dict[str, str] = {}
+    falhas_consecutivas = 0
+    base["STATUS_OP101"] = "PENDENTE"
+    base.attrs["op101_interrompida"] = False
 
-    for indice, row in base.iterrows():
+    for posicao, (indice, row) in enumerate(base.iterrows(), 1):
+        check_cancel()
+        if progress:
+            progress(posicao - 1, total)
         ctrc = str(row.get(coluna_ctrc, "")).strip()
 
         if not ctrc:
@@ -96,15 +109,22 @@ def enriquecer_base_com_op101(
             continue
 
         log(
-            f"Consultando OP101 {indice + 1}/{total} | CTRC={ctrc}"
+            f"Consultando OP101 {posicao}/{total} | CTRC={ctrc}"
         )
 
+        mensagem = falhas_cache.get(ctrc)
+        interromper = False
         try:
+            if mensagem is not None:
+                raise ValueError(mensagem)
             if ctrc not in historicos_cache:
-                historicos_cache[ctrc] = op101.consultar_historico(
-                    serie_numero_ctrc=ctrc,
-                    limite=5,
-                )
+                historico = checkpoint.load(ctrc) if checkpoint else None
+                if historico is None:
+                    historico = op101.consultar_historico(serie_numero_ctrc=ctrc, limite=5)
+                    if checkpoint:
+                        checkpoint.save(ctrc, historico)
+                    falhas_consecutivas = 0
+                historicos_cache[ctrc] = historico
 
             historico = historicos_cache[ctrc]
 
@@ -294,8 +314,25 @@ def enriquecer_base_com_op101(
             ] = decisao["regra"]
 
         except Exception as exc:
+            check_cancel()
+            if mensagem is None:
+                categoria = failure_category(exc)
+                transitoria = OP101History.transient(exc)
+                falhas_consecutivas = falhas_consecutivas + 1 if transitoria else 0
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                interromper = (
+                    isinstance(exc, SSWBrowserAuthenticationError)
+                    or categoria in {"session_expired", "proxy", "tls"}
+                    or status in {401, 403, 407, 429}
+                    or not isinstance(exc, (ValueError, requests.RequestException, SSWBrowserTransportError))
+                    or falhas_consecutivas >= 3
+                )
+                log_failure("op101_consulta", exc, job_id=getattr(job, "agent_job_id", None))
+                mensagem = ("Sessão SSW expirada." if categoria == "session_expired" else
+                            "Falha na consulta OP101 (" + categoria + ").")
+                falhas_cache[ctrc] = mensagem
             base.at[indice, "STATUS_OP101"] = "ERRO"
-            base.at[indice, "ERRO_OP101"] = str(exc)
+            base.at[indice, "ERRO_OP101"] = mensagem
 
             base.at[
                 indice,
@@ -330,7 +367,7 @@ def enriquecer_base_com_op101(
             base.at[
                 indice,
                 "MOTIVO_VALIDACAO_DEBITO",
-            ] = str(exc)
+            ] = mensagem
 
             base.at[
                 indice,
@@ -348,7 +385,15 @@ def enriquecer_base_com_op101(
             ] = "NAO_IDENTIFICADO"
 
             log(
-                f"Erro OP101 | CTRC={ctrc} | erro={exc}"
+                f"Erro OP101 | CTRC={ctrc} | {mensagem}"
             )
+        if progress:
+            progress(posicao, total)
+        if interromper:
+            base.attrs["op101_interrompida"] = True
+            break
+
+    if progress and not base.attrs["op101_interrompida"]:
+        progress(total, total)
 
     return base

@@ -18,7 +18,7 @@ import requests
 from modules.local_agent.config import load_executor_settings
 from modules.local_agent.executor import (
     AgentClient, AgentProtocolError, HandlerRegistry, LocalAgentExecutor,
-    register_builtin_handlers,
+    log_failure, register_builtin_handlers,
 )
 from modules.local_agent.remote_auth import RemoteAuthError, WindowsRemoteAuthExecutor
 from modules.local_agent.ssw_tasks import register_ssw_handlers
@@ -400,7 +400,7 @@ class AgentRuntime:
                     worked = self.executor.run_once()
                 self.status = PROXY_STATUS if self.remote_auth.proxy_needs_configuration else "Conectado"
             except (AgentProtocolError, RemoteAuthError, requests.RequestException) as exc:
-                logging.getLogger(__name__).warning("Agent communication failed")
+                log_failure("poll", exc, target=logging.getLogger(__name__))
                 worked = False
                 detail = str(exc)
                 self.status = ("Sessão expirada" if "HTTP 401" in detail else

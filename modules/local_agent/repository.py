@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
 import sqlite3
 import threading
+import time
 import re
 from typing import Any, Iterator
 import uuid
@@ -28,6 +30,28 @@ from modules.local_agent.config import (
 
 _schema_lock = threading.Lock()
 _initialized_databases: dict[Path, tuple[int, int]] = {}
+_LOCK_WINDOW = 4.0
+_LOCK_SLICE_MS = 250
+_BODY_TIMEOUT_MS = 2000
+logger = logging.getLogger(__name__)
+
+
+def _acquire_sqlite(stage, operation):
+    """Repete apenas preparação sem efeitos ou um BEGIN ainda não adquirido."""
+    deadline = time.monotonic() + _LOCK_WINDOW
+    while True:
+        try:
+            return operation()
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            if (code & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("SQLite Local Agent ocupado etapa=%s codigo=%s janela_s=%s",
+                               stage, code, _LOCK_WINDOW)
+                raise
+            time.sleep(min(0.05, remaining))
 
 
 def utc_now() -> datetime:
@@ -82,14 +106,22 @@ class LocalAgentRepository:
                     self._initialize()
                     _initialized_databases[self.database_path] = file_identity
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        # SQLite só espera pelo lock até 2s. Nenhum corpo de transação é repetido.
-        connection = sqlite3.connect(str(self.database_path), timeout=2)
+    def _configured_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(str(self.database_path), timeout=_LOCK_SLICE_MS / 1000)
         try:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys=ON")
             connection.execute("PRAGMA synchronous=FULL")
+            connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        connection = _acquire_sqlite("configuracao", self._configured_connection)
+        try:
             yield connection
         finally:
             connection.close()
@@ -97,7 +129,9 @@ class LocalAgentRepository:
     @contextmanager
     def _transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         with self._connect() as connection, connection:
-            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            connection.execute(f"PRAGMA busy_timeout={_LOCK_SLICE_MS}")
+            _acquire_sqlite("begin", lambda: connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN"))
+            connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")
             yield connection
 
     def _initialize(self) -> None:

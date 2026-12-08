@@ -637,16 +637,32 @@ def _collect_manual_ssw(task, client, params, root, job):
         return {"interrupted": getattr(job, "interrupted", False)}
     if task == "ssw.manual.incidentes_op930":
         from operations.incidentes.workflow import executar_incidentes_op930
+        from operations.incidentes.checkpoint import OP101Checkpoint
+        from modules.local_agent.windows_credentials import default_config_path
+
+        # A mesma identidade, unidade e período podem retomar após novo login.
+        checkpoint = OP101Checkpoint(
+            default_config_path().parent / "op930-checkpoints",
+            (getattr(job.context, "agent_scope", ""), str(client.dominio).casefold(),
+             str(client.usuario).casefold(), client.unidade,
+             params["data_inicial"], params["data_final"]),
+        )
+        job.agent_job_id = getattr(job.context, "job_id", None)
+        job.op930_partial = False
 
         def publicar(auditoria, volume):
+            label = "Auditoria parcial" if job.op930_partial else f"{params['data_inicial']} até {params['data_final']}"
             job.result_files = [
-                {"path": auditoria, "periodo": f"{params['data_inicial']} até {params['data_final']}"},
+                {"path": auditoria, "periodo": label},
                 {"path": volume, "periodo": "Volume OP930"},
             ]
 
         timeout = params.pop("timeout")
-        executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job, publicar=publicar, **params)
-        return {}
+        executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job,
+                                  publicar=publicar, checkpoint=checkpoint, **params)
+        if not job.op930_partial:
+            job.context.on_confirmed = checkpoint.clear
+        return {"op930_partial": job.op930_partial}
 
     from web.documentos_lg import configurar
     from modules.documentos_lg.service import executar
