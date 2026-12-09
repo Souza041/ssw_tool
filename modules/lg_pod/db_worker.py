@@ -106,7 +106,7 @@ class DatabaseWorker:
         conn, locked, pending = None, False, None
         execution_id = baseline = None
 
-        def recover(exc, operation):
+        def recover(exc, operation, *, item_pod=None):
             nonlocal conn, locked
             if not locked or execution_id is None or error_code(exc) != 2013 or self.stopping.is_set():
                 raise exc
@@ -127,13 +127,78 @@ class DatabaseWorker:
                 raise RuntimeError('Outra execução LG POD pode ter assumido a conta; continuidade bloqueada.') from None
             # A intenção fica gravada até a confirmação do portal. Isso cobre
             # também o intervalo entre registrar a intenção e iniciar o HTTP.
-            if self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
-                WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
-                LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes'):
+            if item_pod is None:
+                pending_intent = self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                    WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
+                    LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes')
+            else:
+                # Só a chamada síncrona de registro de um item pode reconciliar
+                # a própria intenção. Keepalive/assert jamais entram aqui.
+                pending_intent = self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                    WHERE execucao_id=%s AND pod_id<>%s
+                    AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO') LIMIT 1""",
+                    (execution_id, item_pod), one=True, operation='verificar_outras_intencoes')
+            if pending_intent:
                 raise RuntimeError('Mutação do portal pendente; confira o item antes de retomar.') from None
             if self.stopping.is_set():
                 raise exc
             logger.warning('LG POD MySQL: bloqueio e execução verificados após falha em %s.', operation)
+
+        def item_snapshot(run_id, pod_id):
+            return self._sql(conn, 'SELECT * FROM lg_pod_itens WHERE execucao_id=%s AND pod_id=%s',
+                             (run_id, pod_id), one=True, operation='reconciliar_item')
+
+        def write_item(sql, params):
+            # A chave única (execucao_id, pod_id) identifica a escrita exata.
+            # Capturar o estado anterior sob o lock antes de enviar o UPSERT.
+            run_id, user, carrier, pod_id, filename, nf, serie, key, status, stage, message, stamp = params
+            if not locked or run_id != execution_id or self.account != (user, carrier):
+                raise RuntimeError('Registro de item sem execução/conta ativa.')
+            try:
+                before = item_snapshot(run_id, pod_id)
+            except OperationalError as exc:
+                recover(exc, 'reconciliar_item')
+                before = item_snapshot(run_id, pod_id)
+            if before and (before['portal_user'], before['transportador'], before['arquivo']) != (user, carrier, filename):
+                raise RuntimeError('Identidade do item no banco diverge da escrita solicitada.')
+            expected = dict(execucao_id=run_id, portal_user=user, transportador=carrier,
+                            pod_id=pod_id, arquivo=filename, nf=nf,
+                            serie=serie or (before['serie'] if before else ''),
+                            chave_nota=key or (before['chave_nota'] if before else ''),
+                            status_portal=status, etapa=stage, mensagem=message,
+                            atualizado_em=stamp.replace(microsecond=0))
+            if before:
+                expected['id'] = before['id']
+                allowed = {
+                    'MAPEAMENTO_SOLICITADO': {'MAPEADO', 'CONFERIR', 'ERRO_CONSULTA'},
+                    'ENVIO_SOLICITADO': {'ENVIADO', 'CONFERIR', 'MAPEADO'},
+                }
+                if before['etapa'] in allowed and (
+                    stage not in allowed[before['etapa']]
+                    or any(before[field] != expected[field] for field in ('nf', 'serie', 'chave_nota'))
+                ):
+                    raise RuntimeError('Transição ou identidade de intenção do item divergente.')
+            if self.stopping.is_set():
+                raise RuntimeError('Conexão LG POD encerrada antes da escrita.')
+            try:
+                return self._sql(conn, sql, params, operation='item')
+            except OperationalError as exc:
+                logger.warning('LG POD MySQL: escrita sem confirmação; execução=%s POD=%s etapa=%s codigo=%s.',
+                               run_id, pod_id, stage, error_code(exc))
+                recover(exc, 'item', item_pod=pod_id)
+                after = item_snapshot(run_id, pod_id)
+                if after and all(after.get(k) == v for k, v in expected.items()):
+                    logger.warning('LG POD [%s]: escrita do item %s confirmada após reconexão; etapa=%s.', run_id, pod_id, stage)
+                    return after['id']
+                if after != before:
+                    raise RuntimeError('Estado do item divergiu durante a reconciliação; nenhuma escrita será repetida.') from exc
+                if self.stopping.is_set():
+                    raise exc
+                # A escrita não aparece e o estado anterior foi comprovado.
+                # Repetir apenas o UPSERT de auditoria, nunca a chamada LG.
+                result = self._sql(conn, sql, params, operation='item_reconciliado')
+                logger.warning('LG POD [%s]: registro do item %s recuperado; etapa=%s.', run_id, pod_id, stage)
+                return result
 
         def verify(operation):
             try:
@@ -162,14 +227,28 @@ class DatabaseWorker:
                         raise RuntimeError('Bloqueio de execução não adquirido.')
                     verify('assert_lock')
                     result = None
+                elif operation == 'item' and active_run == execution_id and execution_id is not None:
+                    result = write_item(sql, params)
                 else:
                     try:
                         result = self._sql(conn, sql, params, one, operation=operation)
                     except OperationalError as exc:
-                        if not active_run or active_run != execution_id or operation not in {'unresolved', 'previous'}:
+                        if not active_run or active_run != execution_id or operation not in {'unresolved', 'previous', 'progresso'}:
                             raise
                         recover(exc, operation)
-                        result = self._sql(conn, sql, params, one, operation=operation)
+                        if operation == 'progresso':
+                            current = self._sql(conn, 'SELECT status,mensagem,finalizado_em FROM lg_pod_execucoes WHERE id=%s',
+                                                (active_run,), one=True, operation='reconciliar_progresso')
+                            if not current or current['status'] != 'EXECUTANDO' or current['finalizado_em'] is not None:
+                                raise RuntimeError('Estado da execução divergiu durante a reconciliação do progresso.') from exc
+                            if current['mensagem'] == params[1]:
+                                result = None
+                            elif not self.stopping.is_set():
+                                result = self._sql(conn, sql, params, one, operation='progresso_reconciliado')
+                            else:
+                                raise exc
+                        else:
+                            result = self._sql(conn, sql, params, one, operation=operation)
                     if operation == 'progresso' and execution_id is None and locked and self.account:
                         baseline = self._account_activity(conn, active_run)
                         execution_id = active_run

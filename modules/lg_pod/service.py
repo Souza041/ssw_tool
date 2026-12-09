@@ -5,7 +5,7 @@ import uuid
 from .config import validate_period, Settings
 from .repository import Repository
 from .db_worker import error_code, safe_error_message
-from .portal import COVERAGE_WARNING, PaginationChanged, Portal
+from .portal import COVERAGE_WARNING, PaginationChanged, Portal, RecoverablePortalError
 from .parser import eligibility, invoice_from_filename, Row
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,21 @@ def failure_detail(exc, settings):
     if '<html' in text.lower() or '<?xml' in text.lower():
         text = 'Resposta do portal inválida; conteúdo omitido.'
     return type(exc).__name__ + ': ' + safe_error_message(RuntimeError(text))
+
+
+def restore_session(repo, portal):
+    # Se o banco ou a exclusividade da conta falharem, não prosseguir.
+    repo.assert_lock()
+    portal.reconnect()
+    repo.assert_lock()
+
+
+def read_with_reconnect(repo, portal, action, *args):
+    try:
+        return action(*args)
+    except RecoverablePortalError:
+        restore_session(repo, portal)
+        return action(*args)
 
 
 def mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, *, approval=False):
@@ -40,6 +55,11 @@ def mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, 
     except Exception as journal_exc:
         logger.error('LG POD: falha ao registrar item: %s', failure_detail(journal_exc, settings))
         raise RuntimeError(message + ' Não foi possível atualizar o item no banco.') from exc
+    if isinstance(exc, RecoverablePortalError):
+        # O comprovante está isolado de forma durável. Mesmo que o portal
+        # ainda mostre MAPPED ou PENDING, não repetir a alteração incerta.
+        restore_session(repo, portal)
+        return
     raise RuntimeError(message) from exc
 
 
@@ -53,7 +73,7 @@ def matching_mapped(pod, nf, carrier):
 def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda message: None):
     progress('Consultando comprovantes e carregando páginas.')
     try:
-        rows = portal.search(start, end)
+        rows = read_with_reconnect(repo, portal, portal.search, start, end)
         pagination_issue = getattr(portal, 'pagination_issue', None)
     except PaginationChanged as exc:
         rows = []
@@ -108,7 +128,7 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
         if not dry_run:
             # Revalidação imediatamente antes de cada mutação; não usar posição da linha.
             try:
-                current = portal.refresh_pod(original.pod_id)
+                current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
             except PaginationChanged as exc:
                 repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
                           f'Comprovante não pôde ser revalidado. {COVERAGE_WARNING} {exc}',
@@ -141,7 +161,7 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             progress(f'Consultando NF {nf} — comprovante {position}/{len(rows)}.')
             repo.item(run_id, settings, current, nf, 'CONSULTANDO', 'Consultando a identidade da NF no portal.')
             try:
-                invoice = portal.find_invoice(nf)
+                invoice = read_with_reconnect(repo, portal, portal.find_invoice, nf)
             except ValueError as exc:
                 repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA', str(exc))
                 problems = True
@@ -164,10 +184,12 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
                 continue
             except Exception as exc:
                 mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
+                problems = True
+                continue
             repo.item(run_id, settings, current, nf, 'MAPEADO', message, invoice)
             # Se a consulta falhar aqui, MAPEADO permanece gravado e permite retomada.
             try:
-                current = portal.refresh_pod(original.pod_id)
+                current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
             except PaginationChanged as exc:
                 repo.item(run_id, settings, current, nf, 'MAPEADO',
                           f'Mapeamento confirmado; aprovação pendente. {COVERAGE_WARNING} {exc}', invoice)
@@ -185,6 +207,8 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             message = portal.approve(current)
         except Exception as exc:
             mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, approval=True)
+            problems = True
+            continue
         repo.item(run_id, settings, current, nf, 'ENVIADO', message + ' — enviado para aprovação LG.', invoice)
     return problems or bool(getattr(portal, 'coverage_warning', None))
 
@@ -213,8 +237,12 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
             progress('Iniciando cliente HTTP requests.')
             with portal_factory(settings) as portal:
                 portal.on_retry = retry_progress
+                portal.before_mutation = repo.assert_lock
                 progress('Autenticando no portal LG.')
-                portal.login()
+                try:
+                    portal.login()
+                except RecoverablePortalError:
+                    restore_session(repo, portal)
                 problems = process(repo, portal, run_id, settings, start, end, dry_run, progress)
                 progress('Consultas finalizadas; encerrando sessão HTTP.')
             message = ('Simulação sem alterações no portal.' if dry_run else

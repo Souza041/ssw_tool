@@ -30,10 +30,15 @@ class PaginationChanged(PortalError):
         self.pending_ids = pending_ids
 
 
+class RecoverablePortalError(PortalError):
+    """Falha transitória de transporte; nunca autoriza repetir uma mutação."""
+
+
 class TransientReadError(PortalError):
-    def __init__(self, reason, retry_after=None):
+    def __init__(self, reason, retry_after=None, *, reconnectable=False):
         super().__init__(reason)
         self.retry_after = retry_after
+        self.reconnectable = reconnectable
 
 
 def transport_reason(exc):
@@ -102,6 +107,7 @@ class Portal:
     ACTIONS = {'SearchLeft_button', 'SearchRight_button', 'SYS_REFRESH', 'Map', 'btnApprove'}
     MAX_RESPONSE_BYTES = 16 * 1024 * 1024
     READ_ATTEMPTS = 3
+    MAX_SESSION_RECOVERIES = 3
 
     def __init__(self, settings, session_factory=None, *, sleep_fn=None):
         self.settings = settings
@@ -117,6 +123,8 @@ class Portal:
         self._login_trace = None
         self.pagination_issue = None
         self.coverage_warning = None
+        self.session_recoveries = 0
+        self.before_mutation = None
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -149,6 +157,28 @@ class Portal:
             self.session.close()
         self.form = self.doc = None
 
+    def reconnect(self):
+        # Orçamento por execução, nunca por comprovante. Não reutilizar cookies
+        # nem formulários após uma interrupção de transporte.
+        if self.session_recoveries >= self.MAX_SESSION_RECOVERIES:
+            raise PortalError('Limite de recuperação de sessão LG atingido.')
+        self.session_recoveries += 1
+        self.__exit__()
+        self.session = None
+        self.failed = False
+        self.workflow_url = None
+        self.mutation_attempted = None
+        self.pagination_issue = None
+        delay = 15 * self.session_recoveries
+        logger.warning('LG POD [%s]: recuperação de sessão %s/%s em %ss; nenhum POST de alteração será repetido.',
+                       self.settings.operation, self.session_recoveries, self.MAX_SESSION_RECOVERIES, delay)
+        self._sleep(delay)
+        self.__enter__()
+        self.login()
+        if self.start is not None and self.end is not None:
+            self.search(self.start, self.end)
+        logger.info('LG POD [%s]: sessão restabelecida.', self.settings.operation)
+
     @staticmethod
     def _origin(url):
         parsed = urlsplit(url)
@@ -174,7 +204,8 @@ class Portal:
                 if attempt == limit:
                     suffix = (f'Limite de {limit} tentativa(s) de consulta atingido.' if read_only else
                               'Não houve repetição automática desta operação.')
-                    raise PortalError(f'Falha HTTP em {label}: {exc}. {suffix}') from None
+                    error = RecoverablePortalError if exc.reconnectable else PortalError
+                    raise error(f'Falha HTTP em {label}: {exc}. {suffix}') from None
                 delay = min(self.settings.read_retry_max_delay_s,
                             self.settings.read_retry_delay_s * 2 ** (attempt - 1))
                 if exc.retry_after is not None:
@@ -206,6 +237,10 @@ class Portal:
                 if trace is not None:
                     trace.update(status=None, path=None)
                 if method == 'POST' and label in {'Map', 'btnApprove'}:
+                    # A preparação do formulário pode demorar. Verificar o lock
+                    # novamente imediatamente antes do POST, não só antes de map().
+                    if self.before_mutation is not None:
+                        self.before_mutation()
                     # Marcar antes da chamada: um timeout não prova que o servidor não recebeu.
                     self.mutation_attempted = True
                 response = self.session.request(method,url,data=data,headers=headers,
@@ -277,7 +312,7 @@ class Portal:
                 reason, transient = transport_reason(exc)
                 if transient and isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
                                                    requests.exceptions.ChunkedEncodingError)):
-                    raise TransientReadError(f'{type(exc).__name__}: {reason}') from None
+                    raise TransientReadError(f'{type(exc).__name__}: {reason}', reconnectable=True) from None
                 raise PortalError(f'Falha HTTP em {label}: {type(exc).__name__}: {reason}. Não houve repetição automática.') from None
         self.failed = True
         raise PortalError('Limite de redirecionamentos do portal atingido.')
