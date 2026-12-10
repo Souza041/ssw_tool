@@ -40,6 +40,7 @@ class DatabaseWorker:
         self.ready = Future()
         self.failure = None
         self.last_success = None
+        self.sql_metrics = {}
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._run, name='lg-pod-mysql', daemon=True)
         self.thread.start()
@@ -52,6 +53,9 @@ class DatabaseWorker:
     def _sql(self, conn, sql, params=(), one=False, *, operation=None):
         started = time.monotonic()
         idle = 0.0 if self.last_success is None else started-self.last_success
+        label = operation or ' '.join(sql.split()[:5])
+        metric = self.sql_metrics.setdefault(label, {'calls': 0, 'seconds': 0.0, 'errors': 0})
+        metric['calls'] += 1
         try:
             with conn.cursor() as cur:
                 cur.execute(sql, params)
@@ -62,10 +66,13 @@ class DatabaseWorker:
             self.last_success = time.monotonic()
             return result
         except Exception as exc:
+            metric['errors'] += 1
             logger.error('LG POD MySQL: %s; codigo=%s; consulta=%.1fs; desde_ultimo_sucesso=%.1fs; operacao=%s',
                          type(exc).__name__, error_code(exc), time.monotonic()-started, idle,
                          operation or ' '.join(sql.split()[:5]))
             raise
+        finally:
+            metric['seconds'] += time.monotonic() - started
 
     def _acquire_lock(self, conn):
         row = self._sql(conn, 'SELECT GET_LOCK(%s,0) AS ok', (self.lock_name,), True)
@@ -275,6 +282,11 @@ class DatabaseWorker:
                     conn.close()
                 except Exception:
                     logger.warning('LG POD: conexão não pôde ser fechada normalmente.')
+            if self.account:
+                for label, metric in sorted(self.sql_metrics.items()):
+                    logger.warning('LG POD PERF SQL operacao=%s chamadas=%d erros=%d total_s=%.2f media_s=%.3f',
+                                   label, metric['calls'], metric['errors'], metric['seconds'],
+                                   metric['seconds'] / metric['calls'])
             while True:
                 try:
                     job = self.jobs.get_nowait()

@@ -99,6 +99,15 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
     for pod_id in sorted(pending_ids):
         repo.item(run_id, settings, Row('pod', {'ID_POD': pod_id}), '', 'ERRO_CONSULTA',
                   'Identidade ou seleção conflitante na paginação. Conferir comprovante no portal.')
+    prepare = getattr(portal, 'prepare_pod_search', None)
+    if callable(prepare):
+        # Agrupar dias na ordem da primeira ocorrência, preservando a ordem
+        # interna de cada dia. A fila de descoberta continua única e global.
+        groups = {}
+        for row in rows:
+            period = portal.pod_search_period(row, start, end)
+            groups.setdefault(period, []).append(row)
+        rows = [row for group in groups.values() for row in group]
     for position, original in enumerate(rows, 1):
         nf, reason = eligibility(original, settings.carrier)
         previous = repo.previous(settings.user, settings.carrier, original.pod_id, run_id)
@@ -125,8 +134,18 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             continue
         if resume:
             nf = previous['nf']
-        if not dry_run:
-            # Revalidação imediatamente antes de cada mutação; não usar posição da linha.
+        if not dry_run and callable(prepare):
+            try:
+                read_with_reconnect(repo, portal, prepare, original, start, end)
+            except PaginationChanged as exc:
+                repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
+                          f'Consulta do dia incompleta. {COVERAGE_WARNING} {exc}',
+                          Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+                problems = True
+                continue
+        if not dry_run and (resume or not callable(prepare)):
+            # Retomada exige leitura nova do vínculo. Clientes legados
+            # mantêm a revalidação anterior.
             try:
                 current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
             except PaginationChanged as exc:
@@ -238,13 +257,18 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
             with portal_factory(settings) as portal:
                 portal.on_retry = retry_progress
                 portal.before_mutation = repo.assert_lock
-                progress('Autenticando no portal LG.')
                 try:
-                    portal.login()
-                except RecoverablePortalError:
-                    restore_session(repo, portal)
-                problems = process(repo, portal, run_id, settings, start, end, dry_run, progress)
-                progress('Consultas finalizadas; encerrando sessão HTTP.')
+                    progress('Autenticando no portal LG.')
+                    try:
+                        portal.login()
+                    except RecoverablePortalError:
+                        restore_session(repo, portal)
+                    problems = process(repo, portal, run_id, settings, start, end, dry_run, progress)
+                    progress('Consultas finalizadas; encerrando sessão HTTP.')
+                finally:
+                    log_performance = getattr(portal, 'log_performance', None)
+                    if callable(log_performance):
+                        log_performance()
             message = ('Simulação sem alterações no portal.' if dry_run else
                        'Processamento encerrado com pendências.' if problems else 'Processamento finalizado.')
             coverage = getattr(portal, 'coverage_warning', None)

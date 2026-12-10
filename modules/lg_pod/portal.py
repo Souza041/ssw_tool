@@ -8,6 +8,7 @@ import uuid
 import time
 import math
 from dataclasses import dataclass
+from datetime import datetime
 import requests
 from .jda_form import JDAForm
 from .config import PROFILES, today
@@ -125,6 +126,7 @@ class Portal:
         self.coverage_warning = None
         self.session_recoveries = 0
         self.before_mutation = None
+        self.http_metrics = {}
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -193,7 +195,7 @@ class Portal:
         limit = self.settings.read_attempts if read_only else 1
         for attempt in range(1, limit + 1):
             try:
-                result = self._http_once(method, url, data=data, headers=headers, follow=follow, label=label)
+                result = self._timed_http_once(method, url, data=data, headers=headers, follow=follow, label=label)
                 if attempt > 1:
                     message = f'Comunicação HTTP em {label} restabelecida na tentativa {attempt}/{limit}.'
                     logger.info('LG POD [%s]: %s', self.settings.operation, message)
@@ -220,6 +222,43 @@ class Portal:
                     self.on_retry(message)
                 self._sleep(delay)
                 self.failed = False
+
+    def _timed_http_once(self, method, url, **kwargs):
+        label = kwargs.get('label', 'requisição')
+        started = time.monotonic()
+        metric = self.http_metrics.setdefault(label, {'calls': 0, 'seconds': 0.0, 'errors': 0})
+        metric['calls'] += 1
+        try:
+            return self._http_once(method, url, **kwargs)
+        except Exception:
+            metric['errors'] += 1
+            raise
+        finally:
+            metric['seconds'] += time.monotonic() - started
+
+    def log_performance(self):
+        for label, metric in sorted(self.http_metrics.items()):
+            logger.warning('LG POD PERF [%s] HTTP acao=%s chamadas=%d erros=%d total_s=%.2f media_s=%.3f',
+                           self.settings.operation, label, metric['calls'], metric['errors'],
+                           metric['seconds'], metric['seconds'] / metric['calls'])
+
+    @staticmethod
+    def pod_search_period(pod, start, end):
+        # A data de criação vem do POD, não da NF. Sem data confiável,
+        # conservar a pesquisa original; nunca ampliar o período solicitado.
+        raw = pod.values.get('POD_CREATION_DATE', '')
+        if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', raw):
+            return start, end
+        try:
+            day = datetime.strptime(raw, '%d/%m/%Y').date()
+        except ValueError:
+            return start, end
+        return (day, day) if start <= day <= end else (start, end)
+
+    def prepare_pod_search(self, pod, start, end):
+        target = self.pod_search_period(pod, start, end)
+        if (self.start, self.end) != target or self.pagination_issue is not None:
+            self.search(*target)
 
     def _http_once(self, method, url, *, data=None, headers=None, follow=False, label='requisição'):
         trace = self._login_trace
@@ -540,7 +579,7 @@ class Portal:
         if (not current or current.filename!=pod.filename
                 or eligibility(current,self.settings.carrier)[0]!=invoice.nf
                 or current.values.get('NOTAS_MAPEADAS', '').strip()):
-            raise PortalError('O comprovante mudou desde a busca da NF; mapeamento interrompido.')
+            raise PaginationChanged('O comprovante mudou desde a busca da NF; mapeamento interrompido.')
         selected = choose_invoice(self.doc.invoices,invoice.nf,self.settings.carrier,
                                   self._total(self.doc,'MPTable_RECORD_COUNT'))
         if selected.key != invoice.key:
