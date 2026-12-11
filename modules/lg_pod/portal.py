@@ -195,6 +195,11 @@ class Portal:
         target = urlsplit(url)
         read_only = (method == 'POST' and label in {'SearchLeft_button', 'SearchRight_button', 'SYS_REFRESH'}
                      and target.path == '/base/view.x2ps' and parse_qs(target.query).get('action') == [label])
+        read_only = read_only or (
+            method == 'GET' and label == 'abertura do mapeamento' and url == self.workflow_url
+            and target.path == '/base/start.x2ps'
+            and parse_qs(target.query).get('START_WORKFLOW') == ['tiWPodMap']
+        )
         limit = self.settings.read_attempts if read_only else 1
         for attempt in range(1, limit + 1):
             if attempt > 1:

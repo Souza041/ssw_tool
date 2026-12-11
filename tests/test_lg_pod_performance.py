@@ -135,7 +135,8 @@ def test_comparative_metrics_keep_read_retry_and_never_retry_mutation(profile, c
 
 
 @pytest.mark.parametrize("profile", ["SC", "PR", "SP"])
-def test_progress_counts_query_and_historical_pods_once(profile):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_progress_counts_query_and_historical_pods_once(profile, interrupt):
     from collections import Counter
     from modules.lg_pod.portal import RecoverablePortalError
     from modules.lg_pod.presentation import overview
@@ -166,6 +167,8 @@ def test_progress_counts_query_and_historical_pods_once(profile):
             self.search(self.start, self.end)
 
         def find_invoice(self, nf):
+            if interrupt and nf == "0008":
+                raise RuntimeError("interrupção simulada")
             if nf == "0001" and not self.session_recoveries:
                 raise RecoverablePortalError("simulated")
             return Row("invoice", {"LD_NF_NO": nf, "KEY_CODE": nf})
@@ -187,12 +190,19 @@ def test_progress_counts_query_and_historical_pods_once(profile):
                                   "counts": Counter(states.values())}))
 
     portal = SimulatedPortal(settings)
+    if interrupt:
+        with pytest.raises(RuntimeError, match="interrupção simulada"):
+            process(repo, portal, "run", settings, START, END, False, progress)
+        assert readings[-1]["done"] == 7
+        assert readings[-1]["percent"] == 22
+        assert maps == approvals == [str(i) for i in range(1, 8)]
+        return
     assert process(repo, portal, "run", settings, START, END, False, progress)
     assert portal.session_recoveries == 1
     assert maps == approvals == [str(i) for i in range(1, 32)]
     assert Counter(states.values()) == {"ENVIADO": 31, "CONFERIR": 18, "MAPEADO": 3}
-    assert all(view["total"] == 52 and view["done"] <= view["total"] for view in readings[1:])
-    assert readings[-1]["position"] == 31
+    assert all(view["total"] == 31 and view["done"] <= 31 for view in readings[1:])
+    assert (readings[-1]["done"], readings[-1]["historical"], readings[-1]["percent"]) == (31, 21, 100)
 
 
 def test_old_progress_with_historical_items_has_no_false_percentage():
@@ -200,6 +210,20 @@ def test_old_progress_with_historical_items_has_no_false_percentage():
 
     view = overview({"run": {"status": "EXECUTANDO", "mensagem": "Consultando NF 1 — comprovante 20/31."},
                      "counts": {"ENVIADO": 19, "MAPEADO": 14, "CONFERIR": 18, "ENVIO_SOLICITADO": 1}})
-    assert view["done"] == 37
+    assert view["done"] is None
     assert view["percent"] is None
     assert view["total"] is None
+
+
+@pytest.mark.parametrize("profile", ["SC", "PR", "SP"])
+def test_module_open_retries_only_the_workflow_get(profile):
+    from modules.lg_pod.config import Settings
+    from modules.lg_pod.portal import TransientReadError
+
+    settings = Settings("test", "pw", f"ROBR_{profile}", START, operation=profile, read_attempts=2)
+    portal = Portal(settings, sleep_fn=lambda _: None)
+    portal.workflow_url = settings.base_url + "/base/start.x2ps?START_WORKFLOW=tiWPodMap"
+    portal._http_once = Mock(side_effect=[TransientReadError("timeout"), "ok"])
+    assert portal._http("GET", portal.workflow_url, label="abertura do mapeamento") == "ok"
+    assert portal._http_once.call_count == 2
+    assert portal.http_metrics["abertura do mapeamento"]["retries"] == 1

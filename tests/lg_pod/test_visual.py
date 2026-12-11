@@ -13,7 +13,7 @@ class ProgressTests(TestCase):
     def report(self, status, message='', counts=None):
         return dict(run=dict(status=status, mensagem=message), counts=counts or {})
     def test_progress_tracks_finished_items_not_current_position(self):
-        v = overview(self.report('EXECUTANDO','Consultando NF 000139098 — comprovante 5/20.',
+        v = overview(self.report('EXECUTANDO','Consultando NF 000139098 — comprovante 5/20. | Fila POD: 4/20 examinados, 0 históricos, 0 conflitos, cobertura completa.',
                                  {'ENVIADO':2,'IGNORADO':2,'CONSULTANDO':1}))
         self.assertEqual((v['done'],v['total'],v['percent'],v['current_nf']), (4,20,20,'000139098'))
     def test_unknown_total_is_not_a_fake_percentage(self):
@@ -21,7 +21,13 @@ class ProgressTests(TestCase):
         self.assertIsNone(v['percent'])
         self.assertIsNone(v['total'])
     def test_finished_and_error_do_not_share_a_fake_100_percent(self):
-        self.assertEqual(overview(self.report('CONCLUIDA',counts={'ENVIADO':67,'IGNORADO':24}))['percent'],100)
+        message = ' | Fila POD: 4/4 examinados, 32 históricos, 0 conflitos, cobertura completa.'
+        v = overview(self.report('COM_PENDENCIAS', message, {'MAPEADO':14,'CONFERIR':18,'IGNORADO':4}))
+        self.assertEqual((v['percent'], v['consolidated'], v['historical']), (100, 36, 32))
+        partial = ' | Fila POD: 7/31 examinados, 21 históricos, 0 conflitos, cobertura completa.'
+        self.assertEqual(overview(self.report('ERRO', partial))['percent'], 22)
+        self.assertIsNone(overview(self.report('COM_PENDENCIAS', partial.replace(
+            'completa.', 'incompleta.')))['percent'])
         v = overview(self.report('ERRO','Falha na consulta',{'ENVIADO':4,'ERRO_CONSULTA':1}))
         self.assertFalse(v['active'])
         self.assertIsNone(v['percent'])

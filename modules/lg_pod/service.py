@@ -1,4 +1,5 @@
 """Cada intenção de escrita é persistida ANTES da chamada ao portal."""
+from contextlib import contextmanager
 import logging
 import threading
 import uuid
@@ -88,16 +89,26 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
     historical = {old['pod_id']: old for old in repo.unresolved(settings.user, settings.carrier, run_id)
                   if old['pod_id'] not in visible_ids}
     pending_ids.difference_update(historical)
-    report_total = len(visible_ids | pending_ids | historical.keys())
-    progress_suffix = (f' | {report_total} PODs no relatório '
-                       f'({len(visible_ids)} da consulta, {len(historical)} do histórico, '
-                       f'{len(pending_ids)} com conflito de paginação).')
-    if pagination_issue is not None:
-        progress_suffix += f' {COVERAGE_WARNING}'
+    examined = 0
     report_progress = progress
 
     def progress(message):
-        report_progress(message + progress_suffix)
+        coverage = 'incompleta' if pagination_issue or getattr(portal, 'coverage_warning', None) else 'completa'
+        report_progress(
+            f'{message} | Fila POD: {examined}/{len(visible_ids)} examinados, '
+            f'{len(historical)} históricos, {len(pending_ids)} conflitos, cobertura {coverage}.'
+        )
+
+    @contextmanager
+    def examining(position):
+        nonlocal examined
+        yield
+        # Inclui descartes e pendências decididos nesta passagem, mas não uma
+        # tentativa interrompida antes de concluir o tratamento do item.
+        examined = position
+        if isinstance(portal, Portal):
+            portal.pods_examined = examined
+        progress(f'Comprovante {examined}/{len(visible_ids)} examinado.')
 
     progress(f'{len(rows)} comprovantes encontrados; conferindo histórico.')
     if pagination_issue is not None:
@@ -123,132 +134,132 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             groups.setdefault(period, []).append(row)
         rows = [row for group in groups.values() for row in group]
     for position, original in enumerate(rows, 1):
-        if isinstance(portal, Portal):
-            portal.pods_examined = position
-        nf, reason = eligibility(original, settings.carrier)
-        previous = repo.previous(settings.user, settings.carrier, original.pod_id, run_id)
-        resume = (previous and previous['etapa'] == 'MAPEADO'
-                  and original.filename == previous['arquivo']
-                  and matching_mapped(original, previous['nf'], settings.carrier))
-        # Um resultado incerto não desaparece do relatório só porque o status mudou.
-        if previous and previous['etapa'] in UNCERTAIN:
-            repo.item(run_id, settings, original, previous['nf'], 'CONFERIR',
-                      'Tentativa anterior sem confirmação conclusiva. Conferir no portal antes de repetir.')
-            problems = True
-            continue
-        if previous and previous['etapa'] == 'ENVIADO':
-            repo.item(run_id, settings, original, previous['nf'], 'IGNORADO',
-                      'Já enviado para aprovação em uma execução anterior.')
-            continue
-        if previous and previous['etapa'] == 'MAPEADO' and not resume:
-            repo.item(run_id, settings, original, previous['nf'], 'CONFERIR',
-                      'Mapeamento anterior diverge do estado atual. Conferir antes de realizar outra ação.')
-            problems = True
-            continue
-        if not nf and not resume:
-            repo.item(run_id, settings, original, '', 'IGNORADO', reason)
-            continue
-        if resume:
-            nf = previous['nf']
-        if not dry_run and callable(prepare):
-            try:
-                read_with_reconnect(repo, portal, prepare, original, start, end)
-            except PaginationChanged as exc:
-                repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
-                          f'Consulta do dia incompleta. {COVERAGE_WARNING} {exc}',
-                          Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+        with examining(position):
+            nf, reason = eligibility(original, settings.carrier)
+            previous = repo.previous(settings.user, settings.carrier, original.pod_id, run_id)
+            resume = (previous and previous['etapa'] == 'MAPEADO'
+                      and original.filename == previous['arquivo']
+                      and matching_mapped(original, previous['nf'], settings.carrier))
+            # Um resultado incerto não desaparece do relatório só porque o status mudou.
+            if previous and previous['etapa'] in UNCERTAIN:
+                repo.item(run_id, settings, original, previous['nf'], 'CONFERIR',
+                          'Tentativa anterior sem confirmação conclusiva. Conferir no portal antes de repetir.')
                 problems = True
                 continue
-        if not dry_run and (resume or not callable(prepare)):
-            # Retomada exige leitura nova do vínculo. Clientes legados
-            # mantêm a revalidação anterior.
-            try:
-                current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
-            except PaginationChanged as exc:
-                repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
-                          f'Comprovante não pôde ser revalidado. {COVERAGE_WARNING} {exc}',
-                          Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+            if previous and previous['etapa'] == 'ENVIADO':
+                repo.item(run_id, settings, original, previous['nf'], 'IGNORADO',
+                          'Já enviado para aprovação em uma execução anterior.')
+                continue
+            if previous and previous['etapa'] == 'MAPEADO' and not resume:
+                repo.item(run_id, settings, original, previous['nf'], 'CONFERIR',
+                          'Mapeamento anterior diverge do estado atual. Conferir antes de realizar outra ação.')
                 problems = True
                 continue
-        else:
-            current = original
-        if not current or current.filename != original.filename:
-            repo.item(run_id, settings, original, nf, 'ERRO_CONSULTA',
-                      'Comprovante ausente ou alterado desde a consulta inicial.')
-            problems = True
-            continue
-        if resume:
-            if not matching_mapped(current, nf, settings.carrier):
-                repo.item(run_id, settings, current, nf, 'CONFERIR', 'Mapeamento anterior não coincide com o portal.')
+            if not nf and not resume:
+                repo.item(run_id, settings, original, '', 'IGNORADO', reason)
+                continue
+            if resume:
+                nf = previous['nf']
+            if not dry_run and callable(prepare):
+                try:
+                    read_with_reconnect(repo, portal, prepare, original, start, end)
+                except PaginationChanged as exc:
+                    repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
+                              f'Consulta do dia incompleta. {COVERAGE_WARNING} {exc}',
+                              Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+                    problems = True
+                    continue
+            if not dry_run and (resume or not callable(prepare)):
+                # Retomada exige leitura nova do vínculo. Clientes legados
+                # mantêm a revalidação anterior.
+                try:
+                    current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
+                except PaginationChanged as exc:
+                    repo.item(run_id, settings, original, nf, 'MAPEADO' if resume else 'ERRO_CONSULTA',
+                              f'Comprovante não pôde ser revalidado. {COVERAGE_WARNING} {exc}',
+                              Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_SERIE': previous['serie']}) if resume else None)
+                    problems = True
+                    continue
+            else:
+                current = original
+            if not current or current.filename != original.filename:
+                repo.item(run_id, settings, original, nf, 'ERRO_CONSULTA',
+                          'Comprovante ausente ou alterado desde a consulta inicial.')
                 problems = True
                 continue
-            invoice = Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_NO': nf,
-                                      'LD_NF_SERIE': previous['serie']})
-            if dry_run:
-                repo.item(run_id, settings, current, nf, 'SIMULADO',
-                          'Retomada possível: mapeamento confirmado, falta enviar para aprovação.', invoice)
-                continue
-        else:
-            fresh_nf, fresh_reason = eligibility(current, settings.carrier)
-            if fresh_nf != nf:
-                repo.item(run_id, settings, current, nf, 'IGNORADO', fresh_reason or 'Identidade da NF alterada.')
-                continue
-            progress(f'Consultando NF {nf} — comprovante {position}/{len(rows)}.')
-            repo.item(run_id, settings, current, nf, 'CONSULTANDO', 'Consultando a identidade da NF no portal.')
-            try:
-                invoice = read_with_reconnect(repo, portal, portal.find_invoice, nf)
-            except ValueError as exc:
-                repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA', str(exc))
-                problems = True
-                continue
-            if dry_run:
-                repo.item(run_id, settings, current, nf, 'SIMULADO',
-                          'NF única encontrada. Nenhum mapeamento ou envio realizado.', invoice)
-                continue
-            repo.item(run_id, settings, current, nf, 'MAPEAMENTO_SOLICITADO',
-                      'Intenção registrada antes de clicar em Mapear.', invoice)
+            if resume:
+                if not matching_mapped(current, nf, settings.carrier):
+                    repo.item(run_id, settings, current, nf, 'CONFERIR', 'Mapeamento anterior não coincide com o portal.')
+                    problems = True
+                    continue
+                invoice = Row('invoice', {'KEY_CODE': previous['chave_nota'], 'LD_NF_NO': nf,
+                                          'LD_NF_SERIE': previous['serie']})
+                if dry_run:
+                    repo.item(run_id, settings, current, nf, 'SIMULADO',
+                              'Retomada possível: mapeamento confirmado, falta enviar para aprovação.', invoice)
+                    continue
+            else:
+                fresh_nf, fresh_reason = eligibility(current, settings.carrier)
+                if fresh_nf != nf:
+                    repo.item(run_id, settings, current, nf, 'IGNORADO', fresh_reason or 'Identidade da NF alterada.')
+                    continue
+                progress(f'Consultando NF {nf} — comprovante {position}/{len(rows)}.')
+                repo.item(run_id, settings, current, nf, 'CONSULTANDO', 'Consultando a identidade da NF no portal.')
+                try:
+                    invoice = read_with_reconnect(repo, portal, portal.find_invoice, nf)
+                except ValueError as exc:
+                    repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA', str(exc))
+                    problems = True
+                    continue
+                if dry_run:
+                    repo.item(run_id, settings, current, nf, 'SIMULADO',
+                              'NF única encontrada. Nenhum mapeamento ou envio realizado.', invoice)
+                    continue
+                repo.item(run_id, settings, current, nf, 'MAPEAMENTO_SOLICITADO',
+                          'Intenção registrada antes de clicar em Mapear.', invoice)
+                repo.assert_lock()
+                try:
+                    message = portal.map(current, invoice)
+                except PaginationChanged as exc:
+                    if portal.mutation_attempted is not False:
+                        mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
+                    repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA',
+                              f'Mapeamento não iniciado. {COVERAGE_WARNING} {exc}', invoice)
+                    problems = True
+                    continue
+                except Exception as exc:
+                    mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
+                    problems = True
+                    continue
+                repo.item(run_id, settings, current, nf, 'MAPEADO', message, invoice)
+                # Se a consulta falhar aqui, MAPEADO permanece gravado e permite retomada.
+                try:
+                    current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
+                except PaginationChanged as exc:
+                    repo.item(run_id, settings, current, nf, 'MAPEADO',
+                              f'Mapeamento confirmado; aprovação pendente. {COVERAGE_WARNING} {exc}', invoice)
+                    problems = True
+                    continue
+                if not current or not matching_mapped(current, nf, settings.carrier):
+                    repo.item(run_id, settings, original, nf, 'CONFERIR',
+                              'Portal retornou sucesso, mas o vínculo MAPPED com a NF não pôde ser confirmado.', invoice)
+                    problems = True
+                    continue
+            repo.item(run_id, settings, current, nf, 'ENVIO_SOLICITADO',
+                      'Intenção registrada antes de enviar para aprovação.', invoice)
             repo.assert_lock()
             try:
-                message = portal.map(current, invoice)
-            except PaginationChanged as exc:
-                if portal.mutation_attempted is not False:
-                    mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
-                repo.item(run_id, settings, current, nf, 'ERRO_CONSULTA',
-                          f'Mapeamento não iniciado. {COVERAGE_WARNING} {exc}', invoice)
-                problems = True
-                continue
+                message = portal.approve(current)
             except Exception as exc:
-                mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc)
+                mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, approval=True)
                 problems = True
                 continue
-            repo.item(run_id, settings, current, nf, 'MAPEADO', message, invoice)
-            # Se a consulta falhar aqui, MAPEADO permanece gravado e permite retomada.
-            try:
-                current = read_with_reconnect(repo, portal, portal.refresh_pod, original.pod_id)
-            except PaginationChanged as exc:
-                repo.item(run_id, settings, current, nf, 'MAPEADO',
-                          f'Mapeamento confirmado; aprovação pendente. {COVERAGE_WARNING} {exc}', invoice)
-                problems = True
-                continue
-            if not current or not matching_mapped(current, nf, settings.carrier):
-                repo.item(run_id, settings, original, nf, 'CONFERIR',
-                          'Portal retornou sucesso, mas o vínculo MAPPED com a NF não pôde ser confirmado.', invoice)
-                problems = True
-                continue
-        repo.item(run_id, settings, current, nf, 'ENVIO_SOLICITADO',
-                  'Intenção registrada antes de enviar para aprovação.', invoice)
-        repo.assert_lock()
-        try:
-            message = portal.approve(current)
-        except Exception as exc:
-            mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, approval=True)
-            problems = True
-            continue
-        repo.item(run_id, settings, current, nf, 'ENVIADO', message + ' — enviado para aprovação LG.', invoice)
+            repo.item(run_id, settings, current, nf, 'ENVIADO', message + ' — enviado para aprovação LG.', invoice)
     return problems or bool(getattr(portal, 'coverage_warning', None))
 
 
 def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, portal_factory=Portal):
+    last_progress = ''
     try:
         with repo_factory(account=(settings.user, settings.carrier)) as repo:
             if not repo.lock():
@@ -257,8 +268,6 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
             repo.interrupt_old(run_id)
             settings.validate(real=not dry_run)
             validate_period(start, end)
-            last_progress = ''
-
             def progress(message):
                 nonlocal last_progress
                 last_progress = message
@@ -282,7 +291,6 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
                     except RecoverablePortalError:
                         restore_session(repo, portal)
                     problems = process(repo, portal, run_id, settings, start, end, dry_run, progress)
-                    progress('Consultas finalizadas; encerrando sessão HTTP.')
                 finally:
                     log_performance = getattr(portal, 'log_performance', None)
                     if callable(log_performance):
@@ -292,6 +300,8 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
             coverage = getattr(portal, 'coverage_warning', None)
             if coverage:
                 message += f' {COVERAGE_WARNING} {coverage}'
+            if ' | Fila POD: ' in last_progress:
+                message += ' | Fila POD: ' + last_progress.split(' | Fila POD: ', 1)[1]
             repo.run_status(run_id, 'COM_PENDENCIAS' if problems else 'CONCLUIDA', message, True)
     except Exception as exc:
         code = error_code(exc)
@@ -307,6 +317,8 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
         # para atualizar o estado deste run_id; não retoma o lote nem pega lock.
         try:
             with repo_factory() as recovery:
+                if ' | Fila POD: ' in last_progress:
+                    safe = safe[:750] + ' | Fila POD: ' + last_progress.split(' | Fila POD: ', 1)[1]
                 recovery.run_status(run_id, 'ERRO', safe[:1000], True)
         except Exception as status_exc:
             logger.error('LG POD: não foi possível registrar ERRO para %s (%s, codigo=%s). '
