@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% from "admin_centers_ui.html" import center_header, metric, date_time %}
 {% block content %}
-<link rel="stylesheet" href="/static/agent-manager.css">
-<script defer src="/static/admin-centers.js"></script>
+<link rel="stylesheet" href="{{ asset_url('/static/agent-manager.css') if asset_url is defined else '/static/agent-manager.css' }}">
+<script defer src="{{ asset_url('/static/admin-centers.js') if asset_url is defined else '/static/admin-centers.js' }}"></script>
 {% set policy_names = {'optional': 'Opcional', 'recommended': 'Recomendada', 'required': 'Obrigatória'} %}
 {% set total = agents|length %}
 {% set updated = counts.get(current.version, 0) if current else 0 %}

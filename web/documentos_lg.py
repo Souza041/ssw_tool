@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 from web.jobs import JOBS, Job, await_manual_ssw, enqueue_manual_ssw, executar_job, manual_result_file
 from web.session_store import RemoteAuthenticatedClient, obter_client
 from modules.local_agent.config import MANUAL_SSW_ROUTES

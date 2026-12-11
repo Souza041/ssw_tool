@@ -7,7 +7,7 @@
 
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
   <link href="https://cdn.jsdelivr.net/npm/remixicon@4.6.0/fonts/remixicon.css" rel="stylesheet">
-  <link rel="stylesheet" href="/metricas-static/dashboard.css">
+  <link rel="stylesheet" href="{{ asset_url('/metricas-static/dashboard.css') if asset_url is defined else '/metricas-static/dashboard.css' }}">
 </head>
 
 <body>
@@ -365,6 +365,6 @@
 
   <div class="toast" id="toast"></div>
 
-  <script src="/metricas-static/dashboard.js"></script>
+  <script src="{{ asset_url('/metricas-static/dashboard.js') if asset_url is defined else '/metricas-static/dashboard.js' }}"></script>
 </body>
 </html>

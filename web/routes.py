@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 from fastapi import UploadFile, File
 
 from operations.op103.report import OP103Report

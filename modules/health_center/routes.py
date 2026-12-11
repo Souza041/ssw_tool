@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from modules.health_center.monitor import enabled
 from modules.health_center.privacy import checked_execution_id, checked_identifier

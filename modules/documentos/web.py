@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from modules.documentos.services.dashboard import (
     dashboard_snapshot,
