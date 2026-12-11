@@ -86,4 +86,22 @@ data/nexus_local_agent.sqlite3-wal
 # Nexus Agent build artifacts
 /build/
 /dist/
+/diagnostics/op380/
 .pytest-tmp*/
+
+# Credenciais, certificados, sessoes e capturas locais
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.session
+*.session.json
+*.storage_state.json
+*.sqlite*
+*.db
+*.db-*
+*.har
+*.jsonl
