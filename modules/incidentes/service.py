@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from modules.incidentes.filters import (
+    aplicar_filtro_lista,
+    aplicar_filtro_periodo,
     aplicar_filtros_dashboard,
     aplicar_filtros_volume,
     encontrar_coluna_logica,
@@ -109,6 +111,10 @@ class IncidentesService:
         opcoes = gerar_todas_opcoes_filtro(
             auditoria_original
         )
+        debitos_oc11 = self._selecionar_debitos_oc11(auditoria)
+        volume_kpis = self._indicadores_volume_op930(
+            auditoria_original, volume_original, filtros
+        )
 
         return DashboardResponse(
             success=True,
@@ -138,7 +144,7 @@ class IncidentesService:
                 )
             ),
             kpis=self._gerar_kpis(
-                auditoria
+                auditoria, volume_kpis
             ),
             charts=self._gerar_graficos(
                 auditoria,
@@ -153,6 +159,11 @@ class IncidentesService:
                     auditoria
                 )
             ),
+            confirmed_debits_oc11=self._gerar_registros_atencao(
+                debitos_oc11, limite=None, filtrar_pendencias=False
+            ),
+            confirmed_debits_oc11_total=len(debitos_oc11),
+            confirmed_debits_oc11_valor_carga=self._valor_cargas_oc11(debitos_oc11),
         )
 
     # --------------------------------------------------
@@ -162,6 +173,7 @@ class IncidentesService:
     def _gerar_kpis(
         self,
         df: pd.DataFrame,
+        volume_kpis: tuple[Optional[int], Optional[float]] = (None, None),
     ) -> DashboardKPIs:
         base = normalizar_colunas(df)
 
@@ -234,9 +246,6 @@ class IncidentesService:
             base,
             coluna_ctrc,
         )
-
-        if total_ctrcs == 0:
-            total_ctrcs = total_registros
 
         valor_total_carga = (
             self._somar_coluna_numerica(
@@ -334,6 +343,8 @@ class IncidentesService:
 
         return DashboardKPIs(
             total_ctrcs=total_ctrcs,
+            total_ctrcs_volume_op930=volume_kpis[0],
+            indice_incidencia_op930=volume_kpis[1],
             total_registros=total_registros,
             valor_total_carga=round(
                 valor_total_carga,
@@ -374,6 +385,88 @@ class IncidentesService:
                 percentual_pendentes
             ),
         )
+
+    def _indicadores_volume_op930(
+        self, incidentes: pd.DataFrame, volume: pd.DataFrame, filtros: DashboardFilters
+    ) -> tuple[Optional[int], Optional[float]]:
+        """Compara apenas o universo bruto OP930 com período e escopo equivalentes."""
+        if volume.empty or any((
+            filtros.unidades, filtros.codigos_ocorrencia, filtros.status_debito,
+            filtros.regras_debito, filtros.produtos, filtros.tipos_operacao,
+        )):
+            return None, None
+        base_incidentes = normalizar_colunas(incidentes)
+        base_volume = normalizar_colunas(volume)
+        ctrc_incidentes = self._encontrar_coluna(
+            base_incidentes, ["CTRC", "AN_CTRC", "NUMERO_CTRC", "NUM_CTRC", "CONHECIMENTO"]
+        )
+        ctrc_volume = self._encontrar_coluna(
+            base_volume, ["CTRC", "NUMERO_CTRC", "NUM_CTRC", "CONHECIMENTO"]
+        )
+        if ctrc_incidentes is None or ctrc_volume is None:
+            return None, None
+        if filtros.data_inicial or filtros.data_final:
+            data_incidentes = self._encontrar_coluna(
+                base_incidentes, ["EMISSAO_CTRC", "DATA_EMISSAO_CTRC"]
+            )
+            data_volume = self._encontrar_coluna(
+                base_volume, ["EMISSAO_CTRC", "DATA_EMISSAO_CTRC"]
+            )
+            if data_incidentes is None or data_volume is None:
+                return None, None
+            base_incidentes = aplicar_filtro_periodo(
+                base_incidentes, data_incidentes, filtros.data_inicial, filtros.data_final
+            )
+            base_volume = aplicar_filtro_periodo(
+                base_volume, data_volume, filtros.data_inicial, filtros.data_final
+            )
+        for nome, valores in (("grupo_cliente", filtros.grupos_clientes), ("cliente", filtros.clientes)):
+            if valores:
+                coluna_incidentes = encontrar_coluna_logica(base_incidentes, nome)
+                coluna_volume = encontrar_coluna_logica(base_volume, nome)
+                if coluna_incidentes is None or coluna_volume is None:
+                    return None, None
+                base_incidentes = aplicar_filtro_lista(base_incidentes, coluna_incidentes, valores)
+                base_volume = aplicar_filtro_lista(base_volume, coluna_volume, valores)
+        def ids(base: pd.DataFrame, coluna: str) -> Optional[set[str]]:
+            values = serie_texto(base, coluna)
+            if values.eq("").any() or values.str.casefold().isin({"nan", "none"}).any():
+                return None
+            return set(values)
+        universo = ids(base_volume, ctrc_volume)
+        afetados = ids(base_incidentes, ctrc_incidentes)
+        if not universo or afetados is None or not afetados.issubset(universo):
+            return None, None
+        return len(universo), round(len(afetados) / len(universo) * 100, 2)
+
+    def _selecionar_debitos_oc11(self, df: pd.DataFrame) -> pd.DataFrame:
+        base = normalizar_colunas(df)
+        ocorrencia = encontrar_coluna_logica(base, "codigo_ocorrencia")
+        status = encontrar_coluna_logica(base, "status_debito")
+        regra = encontrar_coluna_logica(base, "regra_debito")
+        if any(coluna is None for coluna in (ocorrencia, status, regra)):
+            return base.iloc[0:0].copy()
+        codigo = serie_texto(base, ocorrencia).str.replace(r"\.0$", "", regex=True).str.lstrip("0")
+        confirmado = serie_texto(base, status).map(normalizar_valor_filtro).eq("debito")
+        regra_confirmada = serie_texto(base, regra).map(normalizar_valor_filtro).eq(
+            "codigo_debito_confirmado"
+        )
+        return base.loc[codigo.eq("11") & confirmado & regra_confirmada].copy()
+
+    def _valor_cargas_oc11(self, df: pd.DataFrame) -> Optional[float]:
+        if df.empty:
+            return 0.0
+        ctrc = self._encontrar_coluna(df, ["CTRC", "NUMERO_CTRC", "NUM_CTRC"])
+        valor = self._encontrar_coluna(df, ["VALOR_CARGA_CTE", "VALOR_CARGA", "VALOR_TOTAL_CARGA"])
+        if ctrc is None or valor is None:
+            return None
+        ids = serie_texto(df, ctrc)
+        if ids.eq("").any():
+            return None
+        cargas = pd.DataFrame({"CTRC": ids, "VALOR": self._serie_numerica(df[valor])})
+        if cargas.groupby("CTRC")["VALOR"].nunique().gt(1).any():
+            return None
+        return round(float(cargas.drop_duplicates("CTRC")["VALOR"].sum()), 2)
 
     # --------------------------------------------------
     # Gráficos
@@ -1206,7 +1299,9 @@ class IncidentesService:
     def _gerar_registros_atencao(
         self,
         df: pd.DataFrame,
-        limite: int = 100,
+        limite: Optional[int] = 100,
+        *,
+        filtrar_pendencias: bool = True,
     ) -> List[AttentionRecord]:
         base = normalizar_colunas(df)
 
@@ -1228,16 +1323,9 @@ class IncidentesService:
             .map(normalizar_valor_filtro)
         )
 
-        mascara = status.isin(
-            {
-                "pendente",
-                "sem_historico",
-            }
-        )
-
-        pendencias = base[mascara].head(
-            limite
-        )
+        pendencias = base[status.isin({"pendente", "sem_historico"})] if filtrar_pendencias else base
+        if limite is not None:
+            pendencias = pendencias.head(limite)
 
         retorno: List[AttentionRecord] = []
 

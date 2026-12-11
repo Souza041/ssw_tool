@@ -147,6 +147,8 @@ class DashboardKPIs(BaseModel):
     """
 
     total_ctrcs: int = 0
+    total_ctrcs_volume_op930: Optional[int] = None
+    indice_incidencia_op930: Optional[float] = None
     total_registros: int = 0
 
     valor_total_carga: float = 0.0
@@ -319,6 +321,9 @@ class DashboardResponse(BaseModel):
     attention_records: List[AttentionRecord] = Field(
         default_factory=list
     )
+    confirmed_debits_oc11: List[AttentionRecord] = Field(default_factory=list)
+    confirmed_debits_oc11_total: int = 0
+    confirmed_debits_oc11_valor_carga: Optional[float] = None
 
 
 class DashboardErrorResponse(BaseModel):
