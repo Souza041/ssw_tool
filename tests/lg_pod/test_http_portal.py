@@ -9,7 +9,7 @@ from unittest import mock
 import xml.etree.ElementTree as ET
 
 import requests
-from modules.lg_pod.portal import Portal,PortalError,encode_password
+from modules.lg_pod.portal import Portal,PortalError,RecoverablePortalError,encode_password
 from modules.lg_pod.config import Settings
 from modules.lg_pod.jda_form import JDAForm
 
@@ -195,12 +195,12 @@ class HttpPortalTests(unittest.TestCase):
         session.hook = hook
         with self.assertLogs('modules.lg_pod.portal', level='WARNING') as logs:
             with self.portal(session, replace(SETTINGS, operation='PR')) as portal:
-                with self.assertRaisesRegex(PortalError, 'Não houve repetição automática'):
+                with self.assertRaisesRegex(RecoverablePortalError, 'Não houve repetição automática'):
                     portal.login()
         message = logs.output[0]
         self.assertIn('perfil=PR', message)
         self.assertIn('status_final=None caminho_final=None redirecionamentos=[]', message)
-        self.assertIn('excecao=PortalError excecao_transporte=ReadTimeout', message)
+        self.assertIn('excecao=RecoverablePortalError excecao_transporte=ReadTimeout', message)
         self.assertNotIn('secret-timeout-argument', message)
         self.assertEqual(sum(request.method == 'POST' for request, _ in session.calls), 1)
 

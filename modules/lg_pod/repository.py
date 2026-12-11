@@ -88,7 +88,8 @@ class Repository:
             mensagem=VALUES(mensagem),atualizado_em=VALUES(atualizado_em)''',
             (run_id, settings.user, settings.carrier, row.pod_id, row.filename, nf or '',
              values.get('LD_NF_SERIE', ''), values.get('KEY_CODE', ''), row.status,
-             stage, message[:1000], now()))
+             stage, message[:1000], now().replace(microsecond=0)),
+            operation='item' if self.account else None, active_run=run_id if self.account else None)
 
     def unresolved(self, user, carrier, run_id):
         # Agrupar o último evento significativo de cada POD evita a subconsulta

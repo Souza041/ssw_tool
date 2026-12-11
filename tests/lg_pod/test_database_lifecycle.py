@@ -35,6 +35,8 @@ class Server:
         self.verify_errors = 0
         self.other_runs = []
         self.items = {}
+        self.item_rows = {}
+        self.runs = {}
         self.checked_intents = threading.Event()
 
     def connect(self):
@@ -113,12 +115,35 @@ class Cursor:
             raise OperationalError(2013, 'simulated sensitive parameter')
         elif 'LEFT JOIN lg_pod_execucoes other' in sql:
             self.result = (s.other_runs.copy() or [{'id': None}]) if s.run_active else []
-        elif 'WHERE execucao_id=%s AND etapa IN' in sql:
+        elif sql.startswith('SELECT * FROM lg_pod_itens WHERE execucao_id=%s AND pod_id=%s'):
+            row = s.item_rows.get(tuple(params))
+            self.result = dict(row) if row is not None else None
+        elif sql.startswith('SELECT status,mensagem,finalizado_em FROM lg_pod_execucoes'):
+            row = s.runs.get(params[0])
+            self.result = dict(row) if row is not None else None
+        elif sql.startswith('UPDATE lg_pod_execucoes SET status='):
+            s.runs[params[3]] = dict(status=params[0], mensagem=params[1], finalizado_em=params[2])
+            self.description = None
+        elif sql.startswith('SELECT 1 AS ok FROM lg_pod_itens'):
             self.result = next(({'ok': 1} for (run_id, _), stage in s.items.items()
-                                if run_id == params[0] and stage in ('MAPEAMENTO_SOLICITADO', 'ENVIO_SOLICITADO')), None)
+                                if run_id == params[0] and stage in ('MAPEAMENTO_SOLICITADO', 'ENVIO_SOLICITADO')
+                                and (len(params) == 1 or _ != params[1])), None)
             s.checked_intents.set()
         elif sql.startswith('INSERT INTO lg_pod_itens'):
-            s.items[(params[0], params[3])] = params[9]
+            fields = ('execucao_id', 'portal_user', 'transportador', 'pod_id', 'arquivo', 'nf',
+                      'serie', 'chave_nota', 'status_portal', 'etapa', 'mensagem', 'atualizado_em')
+            row = dict(zip(fields, params))
+            key = (params[0], params[3])
+            before = s.item_rows.get(key)
+            row['id'] = before['id'] if before else len(s.item_rows) + 1
+            if before:
+                row['serie'] = row['serie'] or before['serie']
+                row['chave_nota'] = row['chave_nota'] or before['chave_nota']
+                row['arquivo'] = before['arquivo']
+            s.item_rows[key] = row
+            s.items[key] = row['etapa']
+            self.description = None
+            self.lastrowid = row['id']
         elif sql == 'BROKEN':
             c.closed = True
             raise OperationalError(2013, 'Lost connection to MySQL server during query')
@@ -196,16 +221,34 @@ class DatabaseLifecycleTests(unittest.TestCase):
         self.assertEqual(len(server.connections), 2)
         self.assertEqual(sum(sql.startswith('SELECT i.*') for conn in server.connections for sql in conn.sql), 2)
 
-    def test_failed_write_with_2013_does_not_reconnect_or_repeat(self):
+    def test_failed_final_status_with_2013_does_not_reconnect_or_repeat(self):
         server = Server()
         with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
             self.assertTrue(repo.lock())
             repo.run_status('run', 'EXECUTANDO')
             server.fail_queries['UPDATE lg_pod_execucoes SET status=%s,mensagem=%s,finalizado_em=%s WHERE'] = 1
             with self.assertRaises(OperationalError):
-                repo.run_status('run', 'EXECUTANDO', 'Processando comprovante')
+                repo.run_status('run', 'CONCLUIDA', 'Finalizado', True)
         self.assertEqual(len(server.connections), 1)
         self.assertEqual(sum(sql.startswith('UPDATE') for sql in server.connections[0].sql), 2)
+
+    def test_progress_reconciles_after_2013_without_repeating_portal_actions(self):
+        server = Server()
+        with Repository(connection_factory=server.connect, account=('user', 'ROBR_SC')) as repo:
+            self.assertTrue(repo.lock())
+            repo.run_status('run', 'EXECUTANDO')
+            server.fail_queries['UPDATE lg_pod_execucoes SET status=%s,mensagem=%s,finalizado_em=%s WHERE'] = 1
+            repo.run_status('run', 'EXECUTANDO', 'Processando comprovante')
+            repo.assert_lock()
+            self.assertEqual(server.owner, 2)
+            self.assertEqual(server.runs['run'], dict(status='EXECUTANDO',
+                             mensagem='Processando comprovante', finalizado_em=None))
+            replacement = server.connections[1].sql
+            read = next(i for i, sql in enumerate(replacement) if sql.startswith('SELECT status,mensagem,'))
+            write = next(i for i, sql in enumerate(replacement) if sql.startswith('UPDATE'))
+            self.assertLess(read, write)
+        self.assertEqual(len(server.connections), 2)
+        self.assertEqual(sum(sql.startswith('UPDATE') for conn in server.connections for sql in conn.sql), 3)
 
     def test_keepalive_recovers_same_execution_and_preserves_completed_items(self):
         server = Server()
@@ -396,6 +439,7 @@ class RecoveryRepo:
     def __exit__(self,*args): self.events.append('close')
     def lock(self): self.events.append('lock'); return True
     def interrupt_old(self,run): pass
+    def assert_lock(self): self.events.append('assert_lock')
     def run_status(self,*args):
         self.status.append(args)
         if self.fail_status: raise InterfaceError(0,'')

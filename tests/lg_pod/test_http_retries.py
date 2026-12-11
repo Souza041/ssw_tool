@@ -269,7 +269,7 @@ class ExecuteRetryTests(unittest.TestCase):
         self.assertEqual(session.actions().count('btnApprove'),1)
         self.assertEqual(repo.events[-1][0],'ENVIADO')
         self.assertEqual(delays,[5])
-    def test_map_uncertainty_is_preserved_and_batch_stops(self):
+    def test_map_uncertainty_is_preserved_after_session_recovery(self):
         from modules.lg_pod.service import execute
         class RunRepo(Repo):
             def __init__(self):super().__init__();self.status=[]
@@ -281,8 +281,9 @@ class ExecuteRetryTests(unittest.TestCase):
         repo=RunRepo();session=ReplaySession();session.mode='map_timeout';delays=[]
         execute('run',SETTINGS,*PERIOD,False,repo_factory=lambda **kwargs:repo,
                 portal_factory=lambda s:Portal(s,lambda:session,sleep_fn=delays.append))
-        self.assertEqual(repo.status[-1][1],'ERRO')
+        self.assertEqual(repo.status[-1][1],'COM_PENDENCIAS')
         self.assertEqual(repo.events[-1][0],'CONFERIR')
         self.assertEqual(session.actions().count('Map'),1)
         self.assertNotIn('btnApprove',session.actions())
-        self.assertEqual(delays,[])
+        self.assertEqual(delays,[15])
+        self.assertEqual(sum(r.url.endswith('LoginViewController.jsp') for r, _ in session.calls), 2)

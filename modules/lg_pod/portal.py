@@ -8,6 +8,7 @@ import uuid
 import time
 import math
 from dataclasses import dataclass
+from datetime import datetime
 import requests
 from .jda_form import JDAForm
 from .config import PROFILES, today
@@ -30,10 +31,15 @@ class PaginationChanged(PortalError):
         self.pending_ids = pending_ids
 
 
+class RecoverablePortalError(PortalError):
+    """Falha transitória de transporte; nunca autoriza repetir uma mutação."""
+
+
 class TransientReadError(PortalError):
-    def __init__(self, reason, retry_after=None):
+    def __init__(self, reason, retry_after=None, *, reconnectable=False):
         super().__init__(reason)
         self.retry_after = retry_after
+        self.reconnectable = reconnectable
 
 
 def transport_reason(exc):
@@ -102,6 +108,7 @@ class Portal:
     ACTIONS = {'SearchLeft_button', 'SearchRight_button', 'SYS_REFRESH', 'Map', 'btnApprove'}
     MAX_RESPONSE_BYTES = 16 * 1024 * 1024
     READ_ATTEMPTS = 3
+    MAX_SESSION_RECOVERIES = 3
 
     def __init__(self, settings, session_factory=None, *, sleep_fn=None):
         self.settings = settings
@@ -117,6 +124,9 @@ class Portal:
         self._login_trace = None
         self.pagination_issue = None
         self.coverage_warning = None
+        self.session_recoveries = 0
+        self.before_mutation = None
+        self.http_metrics = {}
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -149,6 +159,28 @@ class Portal:
             self.session.close()
         self.form = self.doc = None
 
+    def reconnect(self):
+        # Orçamento por execução, nunca por comprovante. Não reutilizar cookies
+        # nem formulários após uma interrupção de transporte.
+        if self.session_recoveries >= self.MAX_SESSION_RECOVERIES:
+            raise PortalError('Limite de recuperação de sessão LG atingido.')
+        self.session_recoveries += 1
+        self.__exit__()
+        self.session = None
+        self.failed = False
+        self.workflow_url = None
+        self.mutation_attempted = None
+        self.pagination_issue = None
+        delay = 15 * self.session_recoveries
+        logger.warning('LG POD [%s]: recuperação de sessão %s/%s em %ss; nenhum POST de alteração será repetido.',
+                       self.settings.operation, self.session_recoveries, self.MAX_SESSION_RECOVERIES, delay)
+        self._sleep(delay)
+        self.__enter__()
+        self.login()
+        if self.start is not None and self.end is not None:
+            self.search(self.start, self.end)
+        logger.info('LG POD [%s]: sessão restabelecida.', self.settings.operation)
+
     @staticmethod
     def _origin(url):
         parsed = urlsplit(url)
@@ -163,7 +195,7 @@ class Portal:
         limit = self.settings.read_attempts if read_only else 1
         for attempt in range(1, limit + 1):
             try:
-                result = self._http_once(method, url, data=data, headers=headers, follow=follow, label=label)
+                result = self._timed_http_once(method, url, data=data, headers=headers, follow=follow, label=label)
                 if attempt > 1:
                     message = f'Comunicação HTTP em {label} restabelecida na tentativa {attempt}/{limit}.'
                     logger.info('LG POD [%s]: %s', self.settings.operation, message)
@@ -174,7 +206,8 @@ class Portal:
                 if attempt == limit:
                     suffix = (f'Limite de {limit} tentativa(s) de consulta atingido.' if read_only else
                               'Não houve repetição automática desta operação.')
-                    raise PortalError(f'Falha HTTP em {label}: {exc}. {suffix}') from None
+                    error = RecoverablePortalError if exc.reconnectable else PortalError
+                    raise error(f'Falha HTTP em {label}: {exc}. {suffix}') from None
                 delay = min(self.settings.read_retry_max_delay_s,
                             self.settings.read_retry_delay_s * 2 ** (attempt - 1))
                 if exc.retry_after is not None:
@@ -189,6 +222,43 @@ class Portal:
                     self.on_retry(message)
                 self._sleep(delay)
                 self.failed = False
+
+    def _timed_http_once(self, method, url, **kwargs):
+        label = kwargs.get('label', 'requisição')
+        started = time.monotonic()
+        metric = self.http_metrics.setdefault(label, {'calls': 0, 'seconds': 0.0, 'errors': 0})
+        metric['calls'] += 1
+        try:
+            return self._http_once(method, url, **kwargs)
+        except Exception:
+            metric['errors'] += 1
+            raise
+        finally:
+            metric['seconds'] += time.monotonic() - started
+
+    def log_performance(self):
+        for label, metric in sorted(self.http_metrics.items()):
+            logger.warning('LG POD PERF [%s] HTTP acao=%s chamadas=%d erros=%d total_s=%.2f media_s=%.3f',
+                           self.settings.operation, label, metric['calls'], metric['errors'],
+                           metric['seconds'], metric['seconds'] / metric['calls'])
+
+    @staticmethod
+    def pod_search_period(pod, start, end):
+        # A data de criação vem do POD, não da NF. Sem data confiável,
+        # conservar a pesquisa original; nunca ampliar o período solicitado.
+        raw = pod.values.get('POD_CREATION_DATE', '')
+        if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', raw):
+            return start, end
+        try:
+            day = datetime.strptime(raw, '%d/%m/%Y').date()
+        except ValueError:
+            return start, end
+        return (day, day) if start <= day <= end else (start, end)
+
+    def prepare_pod_search(self, pod, start, end):
+        target = self.pod_search_period(pod, start, end)
+        if (self.start, self.end) != target or self.pagination_issue is not None:
+            self.search(*target)
 
     def _http_once(self, method, url, *, data=None, headers=None, follow=False, label='requisição'):
         trace = self._login_trace
@@ -206,6 +276,10 @@ class Portal:
                 if trace is not None:
                     trace.update(status=None, path=None)
                 if method == 'POST' and label in {'Map', 'btnApprove'}:
+                    # A preparação do formulário pode demorar. Verificar o lock
+                    # novamente imediatamente antes do POST, não só antes de map().
+                    if self.before_mutation is not None:
+                        self.before_mutation()
                     # Marcar antes da chamada: um timeout não prova que o servidor não recebeu.
                     self.mutation_attempted = True
                 response = self.session.request(method,url,data=data,headers=headers,
@@ -277,7 +351,7 @@ class Portal:
                 reason, transient = transport_reason(exc)
                 if transient and isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
                                                    requests.exceptions.ChunkedEncodingError)):
-                    raise TransientReadError(f'{type(exc).__name__}: {reason}') from None
+                    raise TransientReadError(f'{type(exc).__name__}: {reason}', reconnectable=True) from None
                 raise PortalError(f'Falha HTTP em {label}: {type(exc).__name__}: {reason}. Não houve repetição automática.') from None
         self.failed = True
         raise PortalError('Limite de redirecionamentos do portal atingido.')
@@ -505,7 +579,7 @@ class Portal:
         if (not current or current.filename!=pod.filename
                 or eligibility(current,self.settings.carrier)[0]!=invoice.nf
                 or current.values.get('NOTAS_MAPEADAS', '').strip()):
-            raise PortalError('O comprovante mudou desde a busca da NF; mapeamento interrompido.')
+            raise PaginationChanged('O comprovante mudou desde a busca da NF; mapeamento interrompido.')
         selected = choose_invoice(self.doc.invoices,invoice.nf,self.settings.carrier,
                                   self._total(self.doc,'MPTable_RECORD_COUNT'))
         if selected.key != invoice.key:
