@@ -31,6 +31,7 @@ def test_explicit_or_broken_proxy_policy_stays_fail_closed(error, pac, static):
 
 
 def test_wpad_absent_preserves_explicit_environment_proxy(monkeypatch, tmp_path):
+    monkeypatch.setenv('PROXY_SERVER', '')
     monkeypatch.setattr(windows_app, 'default_config_path', lambda: tmp_path / 'config.json')
     monkeypatch.setattr(windows_app.urllib.request, 'getproxies', lambda: {'https': 'http://approved.invalid:3128'})
     monkeypatch.setattr(windows_proxy, 'resolve_pac', lambda _: windows_proxy.WPAD_ABSENT)
@@ -39,6 +40,7 @@ def test_wpad_absent_preserves_explicit_environment_proxy(monkeypatch, tmp_path)
 
 
 def test_static_windows_proxy_preserves_bypass(monkeypatch, tmp_path):
+    monkeypatch.setenv('PROXY_SERVER', '')
     monkeypatch.setattr(windows_app, 'default_config_path', lambda: tmp_path / 'config.json')
     monkeypatch.setattr(windows_app.urllib.request, 'getproxies', lambda: {
         'https': 'http://approved.invalid:3128', 'no': '*.internal,localhost'})
