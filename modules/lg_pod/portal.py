@@ -127,6 +127,9 @@ class Portal:
         self.session_recoveries = 0
         self.before_mutation = None
         self.http_metrics = {}
+        self.run_metrics = None
+        self.pods_found = self.pods_examined = self.peak_list_rows = 0
+        self.pagination_retries = 0
 
     def __enter__(self):
         self.session = self.session_factory()
@@ -194,6 +197,8 @@ class Portal:
                      and target.path == '/base/view.x2ps' and parse_qs(target.query).get('action') == [label])
         limit = self.settings.read_attempts if read_only else 1
         for attempt in range(1, limit + 1):
+            if attempt > 1:
+                self.http_metrics[label]['retries'] += 1
             try:
                 result = self._timed_http_once(method, url, data=data, headers=headers, follow=follow, label=label)
                 if attempt > 1:
@@ -226,7 +231,10 @@ class Portal:
     def _timed_http_once(self, method, url, **kwargs):
         label = kwargs.get('label', 'requisição')
         started = time.monotonic()
-        metric = self.http_metrics.setdefault(label, {'calls': 0, 'seconds': 0.0, 'errors': 0})
+        metric = self.http_metrics.setdefault(label, {
+            'calls': 0, 'seconds': 0.0, 'errors': 0, 'retries': 0, 'max_seconds': 0.0,
+            'responses': 0, 'bytes': 0, 'max_bytes': 0, 'causes': {},
+        })
         metric['calls'] += 1
         try:
             return self._http_once(method, url, **kwargs)
@@ -234,13 +242,39 @@ class Portal:
             metric['errors'] += 1
             raise
         finally:
-            metric['seconds'] += time.monotonic() - started
+            elapsed = time.monotonic() - started
+            metric['seconds'] += elapsed
+            metric['max_seconds'] = max(metric['max_seconds'], elapsed)
+
+    def _count_http_cause(self, label, cause):
+        metric = self.http_metrics.get(label)
+        if metric is not None:
+            causes = metric['causes']
+            causes[cause] = causes.get(cause, 0) + 1
 
     def log_performance(self):
+        context = self.run_metrics
+        if context is None:
+            return
+        run_id, start, end, mode = context
+        logger.warning(
+            'LG POD PERF [%s] run=%s modo=%s inicio=%s fim=%s encontrados=%d examinados=%d '
+            'pico_lista=%d retries_paginacao=%d recuperacoes=%d proxy=%s timeout_ms=%d '
+            'max_registros=%d tentativas_leitura=%d espera_inicial_s=%g espera_max_s=%g nf_inicio=%s',
+            self.settings.operation, run_id, mode, start, end, self.pods_found, self.pods_examined,
+            self.peak_list_rows, self.pagination_retries, self.session_recoveries,
+            bool(self.settings.proxy_server), self.settings.timeout_ms, self.settings.max_records,
+            self.settings.read_attempts, self.settings.read_retry_delay_s,
+            self.settings.read_retry_max_delay_s, self.settings.invoice_start,
+        )
         for label, metric in sorted(self.http_metrics.items()):
-            logger.warning('LG POD PERF [%s] HTTP acao=%s chamadas=%d erros=%d total_s=%.2f media_s=%.3f',
-                           self.settings.operation, label, metric['calls'], metric['errors'],
-                           metric['seconds'], metric['seconds'] / metric['calls'])
+            logger.warning(
+                'LG POD PERF [%s] run=%s acao=%s chamadas=%d erros=%d retries=%d '
+                'total_s=%.3f media_s=%.3f max_s=%.3f respostas_lidas=%d bytes=%d max_bytes=%d eventos=%s',
+                self.settings.operation, run_id, label, metric['calls'], metric['errors'], metric['retries'],
+                metric['seconds'], metric['seconds'] / metric['calls'], metric['max_seconds'],
+                metric['responses'], metric['bytes'], metric['max_bytes'], sorted(metric['causes'].items()),
+            )
 
     @staticmethod
     def pod_search_period(pod, start, end):
@@ -288,6 +322,7 @@ class Portal:
                     allow_redirects=False,stream=True)
                 try:
                     status = response.status_code
+                    self._count_http_cause(label, f'HTTP_{status}')
                     if trace is not None:
                         trace.update(status=status, path=_login_log_path(url))
                     response_headers = dict(response.headers)
@@ -333,6 +368,11 @@ class Portal:
                             self.failed = True
                             raise PortalError('Resposta do portal excedeu o limite de tamanho.')
                         chunks.append(chunk)
+                    metric = self.http_metrics.get(label)
+                    if metric is not None:
+                        metric['responses'] += 1
+                        metric['bytes'] += size
+                        metric['max_bytes'] = max(metric['max_bytes'], size)
                     content_type = response.headers.get('Content-Type','')
                     encoding = response.encoding if 'charset=' in content_type.lower() else 'utf-8'
                     text = b''.join(chunks).decode(encoding or 'utf-8',errors='replace')
@@ -340,6 +380,7 @@ class Portal:
                 finally:
                     response.close()
             except requests.exceptions.SSLError as exc:
+                self._count_http_cause(label, 'tls')
                 if trace is not None:
                     trace['transport_error'] = type(exc).__name__
                 self.failed = True
@@ -349,6 +390,7 @@ class Portal:
                     trace['transport_error'] = type(exc).__name__
                 self.failed = True
                 reason, transient = transport_reason(exc)
+                self._count_http_cause(label, reason)
                 if transient and isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
                                                    requests.exceptions.ChunkedEncodingError)):
                     raise TransientReadError(f'{type(exc).__name__}: {reason}', reconnectable=True) from None
@@ -451,6 +493,7 @@ class Portal:
             except PaginationChanged as exc:
                 if attempt == self.READ_ATTEMPTS - 1:
                     return self._accept_partial_pods(exc)
+                self.pagination_retries += 1
                 logger.warning('LG POD: reiniciando consulta de comprovantes (%s/%s): %s',
                                attempt + 2, self.READ_ATTEMPTS, exc)
 
@@ -475,6 +518,7 @@ class Portal:
 
     def load_pods(self):
         total = self._total(self.doc,'RECORD_COUNT')
+        self.peak_list_rows = max(self.peak_list_rows, total)
         if total > self.settings.max_records:
             raise PortalError('Contagem de comprovantes acima de LG_POD_MAX_REGISTROS.')
         for _ in range(self.settings.max_records//50+3):
@@ -565,6 +609,7 @@ class Portal:
                 if attempt == self.READ_ATTEMPTS - 1:
                     rows = self._accept_partial_pods(exc)
                     break
+                self.pagination_retries += 1
                 logger.warning('LG POD: lista mudou antes de mapear NF %s; refazendo consultas (%s/%s).',
                                invoice.nf, attempt + 2, self.READ_ATTEMPTS)
                 # Descartar todas as páginas antigas. A busca da esquerda pode

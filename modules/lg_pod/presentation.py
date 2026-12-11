@@ -67,11 +67,16 @@ def overview(report):
     message = r.get('mensagem', '')
     match = re.search(r'comprovante\s+(\d+)/(\d+)', message)
     found = re.search(r'(\d+) comprovantes encontrados', message)
-    total = int(match[2]) if match else int(found[1]) if found else None
+    report_scope = re.search(r'\| (\d+) PODs no relatório \(', message)
+    total = int(report_scope[1]) if report_scope else int(match[2]) if match else int(found[1]) if found else None
     # Somente uma execução concluída permite inferir o total pelo relatório final.
     if r['status'] in {'CONCLUIDA', 'COM_PENDENCIAS'}:
-        total = None if COVERAGE_WARNING in message else sum(c.values())
-    percent = min(100, int(done * 100 / total)) if total else None
+        total = sum(c.values())
+    # Execuções antigas podem misturar o total da consulta com itens do histórico.
+    # Sem denominador compatível, exibir os contadores e deixar a barra indeterminada.
+    if COVERAGE_WARNING in message or (total is not None and sum(c.values()) > total):
+        total = None
+    percent = done * 100 // total if total else None
     nf = re.search(r'Consultando NF\s+(\d+)', message)
     return dict(active=active, done=done, total=total, percent=percent,
                 current_nf=nf[1] if nf else '', duration=duration(r),

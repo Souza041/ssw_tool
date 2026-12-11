@@ -105,3 +105,101 @@ def test_http_metrics_count_success_and_failure_without_changing_result():
     assert portal.http_metrics['Map']['calls'] == 2
     assert portal.http_metrics['Map']['errors'] == 1
     assert portal.http_metrics['Map']['seconds'] >= 0
+
+
+@pytest.mark.parametrize("profile", ["SC", "PR", "SP"])
+def test_comparative_metrics_keep_read_retry_and_never_retry_mutation(profile, caplog):
+    from modules.lg_pod.config import Settings
+    from modules.lg_pod.portal import RecoverablePortalError, TransientReadError
+
+    settings = Settings("private-user", "private-password", f"ROBR_{profile}", START,
+                        operation=profile, read_attempts=2)
+    portal = Portal(settings, sleep_fn=lambda _: None)
+    portal.run_metrics = ("run", START, END, "envio")
+    portal._http_once = Mock(side_effect=[
+        TransientReadError("private-response"), "ok",
+        TransientReadError("private-response", reconnectable=True),
+    ])
+    url = settings.base_url + "/base/view.x2ps?action="
+    assert portal._http("POST", url + "SYS_REFRESH", label="SYS_REFRESH") == "ok"
+    with pytest.raises(RecoverablePortalError):
+        portal._http("POST", url + "Map", label="Map")
+    portal.log_performance()
+    assert portal._http_once.call_count == 3
+    assert f"LG POD PERF [{profile}] run=run modo=envio" in caplog.text
+    assert "acao=SYS_REFRESH chamadas=2 erros=1 retries=1" in caplog.text
+    assert "acao=Map chamadas=1 erros=1 retries=0" in caplog.text
+    diagnostic_lines = [line for line in caplog.text.splitlines() if "LG POD PERF" in line]
+    assert len(diagnostic_lines) == 3
+    assert all("private-" not in line for line in diagnostic_lines)
+
+
+@pytest.mark.parametrize("profile", ["SC", "PR", "SP"])
+def test_progress_counts_query_and_historical_pods_once(profile):
+    from collections import Counter
+    from modules.lg_pod.portal import RecoverablePortalError
+    from modules.lg_pod.presentation import overview
+
+    carrier = f"ROBR_{profile}"
+    settings = SimpleNamespace(user="test", carrier=carrier, operation=profile)
+
+    def make_pod(pid, mapped=False):
+        original = pod(str(pid), mapped=mapped)
+        return Row("pod", {**original.values, "P_CARR_CD": carrier,
+                           "IMAGE_NAME": f"{carrier}_000{pid}.png"}, original.path)
+
+    states, readings, maps, approvals = {}, [], [], []
+    rows = [make_pod(i) for i in range(1, 32)]
+    history = [{"pod_id": str(i), "arquivo": "", "nf": "", "serie": "", "chave_nota": "",
+                "etapa": "CONFERIR" if i <= 49 else "MAPEADO"} for i in range(32, 53)]
+    repo = SimpleNamespace(unresolved=lambda *args: history + history[:1],
+                           previous=lambda *args: None, assert_lock=lambda: None,
+                           item=lambda run, settings, row, nf, stage, *args: states.update({row.pod_id: stage}))
+
+    class SimulatedPortal(Portal):
+        def search(self, start, end):
+            self.start, self.end = start, end
+            return rows
+
+        def reconnect(self):
+            self.session_recoveries += 1
+            self.search(self.start, self.end)
+
+        def find_invoice(self, nf):
+            if nf == "0001" and not self.session_recoveries:
+                raise RecoverablePortalError("simulated")
+            return Row("invoice", {"LD_NF_NO": nf, "KEY_CODE": nf})
+
+        def map(self, current, invoice):
+            maps.append(current.pod_id)
+            return "SUCCESS"
+
+        def refresh_pod(self, pid):
+            # After Map the left list is rebuilt around the updated POD.
+            return make_pod(pid, mapped=True)
+
+        def approve(self, current):
+            approvals.append(current.pod_id)
+            return "SUCCESS"
+
+    def progress(message):
+        readings.append(overview({"run": {"status": "EXECUTANDO", "mensagem": message},
+                                  "counts": Counter(states.values())}))
+
+    portal = SimulatedPortal(settings)
+    assert process(repo, portal, "run", settings, START, END, False, progress)
+    assert portal.session_recoveries == 1
+    assert maps == approvals == [str(i) for i in range(1, 32)]
+    assert Counter(states.values()) == {"ENVIADO": 31, "CONFERIR": 18, "MAPEADO": 3}
+    assert all(view["total"] == 52 and view["done"] <= view["total"] for view in readings[1:])
+    assert readings[-1]["position"] == 31
+
+
+def test_old_progress_with_historical_items_has_no_false_percentage():
+    from modules.lg_pod.presentation import overview
+
+    view = overview({"run": {"status": "EXECUTANDO", "mensagem": "Consultando NF 1 — comprovante 20/31."},
+                     "counts": {"ENVIADO": 19, "MAPEADO": 14, "CONFERIR": 18, "ENVIO_SOLICITADO": 1}})
+    assert view["done"] == 37
+    assert view["percent"] is None
+    assert view["total"] is None

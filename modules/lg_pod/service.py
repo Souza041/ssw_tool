@@ -78,17 +78,31 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
     except PaginationChanged as exc:
         rows = []
         pagination_issue = exc
-    progress(f'{len(rows)} comprovantes encontrados; conferindo histórico.')
+    if isinstance(portal, Portal):
+        portal.pods_found = len(rows)
     problems = pagination_issue is not None
+    visible_ids = {row.pod_id for row in rows}
+    pending_ids = set(pagination_issue.pending_ids) - visible_ids if pagination_issue is not None else set()
+    # Pendências antigas fora da consulta entram no relatório atual, mas
+    # nunca na fila de mutações. Contar pelo mesmo POD usado no upsert.
+    historical = {old['pod_id']: old for old in repo.unresolved(settings.user, settings.carrier, run_id)
+                  if old['pod_id'] not in visible_ids}
+    pending_ids.difference_update(historical)
+    report_total = len(visible_ids | pending_ids | historical.keys())
+    progress_suffix = (f' | {report_total} PODs no relatório '
+                       f'({len(visible_ids)} da consulta, {len(historical)} do histórico, '
+                       f'{len(pending_ids)} com conflito de paginação).')
+    if pagination_issue is not None:
+        progress_suffix += f' {COVERAGE_WARNING}'
+    report_progress = progress
+
+    def progress(message):
+        report_progress(message + progress_suffix)
+
+    progress(f'{len(rows)} comprovantes encontrados; conferindo histórico.')
     if pagination_issue is not None:
         progress(f'{COVERAGE_WARNING} {pagination_issue}')
-    visible_ids = {row.pod_id for row in rows}
-    pending_ids = set(pagination_issue.pending_ids) if pagination_issue is not None else set()
-    # Uma escrita incerta continua visível mesmo se o POD saiu da consulta.
-    for old in repo.unresolved(settings.user, settings.carrier, run_id):
-        if old['pod_id'] in visible_ids:
-            continue
-        pending_ids.discard(old['pod_id'])
+    for old in historical.values():
         missing = Row('pod', {'ID_POD': old['pod_id'], 'IMAGE_NAME': old['arquivo'],
                               'STATUS': 'A_CONFERIR'})
         repo.item(run_id, settings, missing, old['nf'],
@@ -109,6 +123,8 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
             groups.setdefault(period, []).append(row)
         rows = [row for group in groups.values() for row in group]
     for position, original in enumerate(rows, 1):
+        if isinstance(portal, Portal):
+            portal.pods_examined = position
         nf, reason = eligibility(original, settings.carrier)
         previous = repo.previous(settings.user, settings.carrier, original.pod_id, run_id)
         resume = (previous and previous['etapa'] == 'MAPEADO'
@@ -255,6 +271,8 @@ def execute(run_id, settings, start, end, dry_run, repo_factory=Repository, port
 
             progress('Iniciando cliente HTTP requests.')
             with portal_factory(settings) as portal:
+                if isinstance(portal, Portal):
+                    portal.run_metrics = (run_id, start, end, 'consulta' if dry_run else 'envio')
                 portal.on_retry = retry_progress
                 portal.before_mutation = repo.assert_lock
                 try:
