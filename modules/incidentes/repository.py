@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import Dict, List, Optional
+from zipfile import BadZipFile
 
 import pandas as pd
 
@@ -357,17 +358,28 @@ class IncidentesRepository:
     def carregar_volume(
         self,
     ) -> pd.DataFrame:
-        arquivo = Path(
-            "data/incidentes/volume/current/"
-            "volume_atual.xlsx"
-        )
+        from modules.incidentes.volume_publisher import VolumePublisher
+
+        publisher = VolumePublisher()
+        arquivo = publisher.current_dir / publisher.current_filename
 
         if not arquivo.exists():
             return pd.DataFrame()
 
-        base = pd.read_excel(
-            arquivo,
-        )
+        snapshot = self.snapshot_atual()
+        if snapshot is not None:
+            try:
+                # A publicação integrada substitui o snapshot antes do volume.
+                # Um volume mais antigo indica publicação parcial.
+                if arquivo.stat().st_ctime_ns < snapshot.path.stat().st_ctime_ns:
+                    return pd.DataFrame()
+            except OSError:
+                return pd.DataFrame()
+
+        try:
+            base = pd.read_excel(arquivo, dtype=str)
+        except (OSError, ValueError, BadZipFile):
+            return pd.DataFrame()
 
         base.columns = [
             str(coluna)

@@ -125,6 +125,8 @@
         kpiTotalCtrcs: document.getElementById(
             'kpiTotalCtrcs'
         ),
+        kpiVolumeCtrcs: document.getElementById('kpiVolumeCtrcs'),
+        kpiIncidenceRate: document.getElementById('kpiIncidenceRate'),
 
         kpiCargoValue: document.getElementById(
             'kpiCargoValue'
@@ -209,6 +211,9 @@
         attentionCounter: document.getElementById(
             'attentionCounter'
         ),
+        oc11TableBody: document.getElementById('oc11TableBody'),
+        oc11Counter: document.getElementById('oc11Counter'),
+        oc11CargoValue: document.getElementById('oc11CargoValue'),
 
         toast: document.getElementById(
             'dashboardToast'
@@ -603,6 +608,23 @@
         renderAttentionRecords(
             data.attention_records || []
         );
+        renderAttentionRecords(
+            data.confirmed_debits_oc11 || [],
+            elements.oc11TableBody,
+            elements.oc11Counter,
+            'Nenhum débito confirmado na OC 11.'
+        );
+        setText(
+            elements.oc11CargoValue,
+            data.confirmed_debits_oc11_valor_carga == null
+                ? 'Não disponível'
+                : formatCurrency(data.confirmed_debits_oc11_valor_carga)
+        );
+        setText(
+            elements.oc11Counter,
+            formatInteger(data.confirmed_debits_oc11_total || 0) +
+            ((data.confirmed_debits_oc11_total || 0) === 1 ? ' registro' : ' registros')
+        );
     }
 
 
@@ -944,6 +966,18 @@
             formatInteger(
                 kpis.total_ctrcs
             )
+        );
+        setText(
+            elements.kpiVolumeCtrcs,
+            kpis.total_ctrcs_volume_op930 == null
+                ? 'Não disponível'
+                : formatInteger(kpis.total_ctrcs_volume_op930)
+        );
+        setText(
+            elements.kpiIncidenceRate,
+            kpis.indice_incidencia_op930 == null
+                ? 'Não disponível'
+                : formatPercentage(kpis.indice_incidencia_op930)
         );
 
         setText(
@@ -2636,29 +2670,31 @@
     // ==================================================
 
     function renderAttentionRecords(
-        records
+        records, body, counter, emptyMessage
     ) {
-        if (!elements.attentionTableBody) {
+        body = body || elements.attentionTableBody;
+        counter = counter || elements.attentionCounter;
+        emptyMessage = emptyMessage || 'Nenhum registro exige atenção.';
+        if (!body) {
             return;
         }
 
-        elements.attentionTableBody
-            .innerHTML = '';
+        body.innerHTML = '';
 
         if (
             !Array.isArray(records) ||
             !records.length
         ) {
-            elements.attentionTableBody
+            body
                 .appendChild(
                     createEmptyRow(
                         13,
-                        'Nenhum registro exige atenção.'
+                        emptyMessage
                     )
                 );
 
             setText(
-                elements.attentionCounter,
+                counter,
                 '0 registros'
             );
 
@@ -2827,12 +2863,12 @@
                 'table-number'
             );
 
-            elements.attentionTableBody
+            body
                 .appendChild(row);
         });
 
         setText(
-            elements.attentionCounter,
+            counter,
             formatInteger(records.length) +
             (
                 records.length === 1

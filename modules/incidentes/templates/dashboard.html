@@ -389,7 +389,7 @@
                     <div class="kpi-grid">
                         <article class="kpi-card">
                             <span class="kpi-card__label">
-                                CTRCs
+                                CTRCs com incidentes
                             </span>
 
                             <strong
@@ -402,6 +402,18 @@
                             <span class="kpi-card__detail">
                                 Conhecimentos distintos
                             </span>
+                        </article>
+
+                        <article class="kpi-card">
+                            <span class="kpi-card__label">CTRCs no volume OP930</span>
+                            <strong class="kpi-card__value" id="kpiVolumeCtrcs">Não disponível</strong>
+                            <span class="kpi-card__detail">CTRCs distintos no universo consultado pela OP930; não representa todo o transporte.</span>
+                        </article>
+
+                        <article class="kpi-card">
+                            <span class="kpi-card__label">Índice de incidência OP930</span>
+                            <strong class="kpi-card__value" id="kpiIncidenceRate">Não disponível</strong>
+                            <span class="kpi-card__detail">CTRCs com incidentes ÷ CTRCs do volume OP930. Período pela emissão do CTRC.</span>
                         </article>
 
                         <article class="kpi-card">
@@ -536,6 +548,8 @@
                         </article>
                     </div>
                 </section>
+
+
 
 
                 <!-- ==================================
@@ -909,6 +923,33 @@
                                         Nenhum registro exige atenção.
                                     </td>
                                 </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <section class="dashboard-panel dashboard-table-panel" aria-labelledby="oc11Title">
+                    <div class="dashboard-panel__header">
+                        <div>
+                            <span class="dashboard-panel__eyebrow">Acompanhamento de débitos</span>
+                            <h2 class="dashboard-panel__title" id="oc11Title">Débitos confirmados — OC 11</h2>
+                        </div>
+                        <div class="dashboard-panel__actions">
+                            <span class="record-counter" id="oc11Counter">0 registros</span>
+                            <span class="record-counter">Valor das cargas (CTRCs distintos): <strong id="oc11CargoValue">R$ 0,00</strong></span>
+                        </div>
+                    </div>
+                    <div class="table-responsive attention-table-scroll">
+                        <table class="dashboard-table">
+                            <thead><tr>
+                                <th>CTRC</th><th>Nota fiscal</th><th>Emissão CTRC</th>
+                                <th>Data ocorrência</th><th>Grupo</th><th>Cliente</th>
+                                <th>Unidade</th><th>Tipo operação</th><th>Ocorrência</th>
+                                <th>Status</th><th>Regra</th><th>Produto</th>
+                                <th class="table-number">Valor da carga</th>
+                            </tr></thead>
+                            <tbody id="oc11TableBody">
+                                <tr><td colspan="13" class="table-empty">Nenhum débito confirmado na OC 11.</td></tr>
                             </tbody>
                         </table>
                     </div>
