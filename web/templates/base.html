@@ -262,11 +262,11 @@
             }
         }
     </style>
-    <link rel="stylesheet" href="/static/nexus.css">
-    <link rel="stylesheet" href="/static/nexus-sprint02.css">
-    <link rel="stylesheet" href="/static/nexus-sprint03.css">
-    <link rel="stylesheet" href="/static/nexus-sprint04.css">
-    <script defer src="/static/nexus-sprint02.js"></script>
+    <link rel="stylesheet" href="{{ asset_url('/static/nexus.css') if asset_url is defined else '/static/nexus.css' }}">
+    <link rel="stylesheet" href="{{ asset_url('/static/nexus-sprint02.css') if asset_url is defined else '/static/nexus-sprint02.css' }}">
+    <link rel="stylesheet" href="{{ asset_url('/static/nexus-sprint03.css') if asset_url is defined else '/static/nexus-sprint03.css' }}">
+    <link rel="stylesheet" href="{{ asset_url('/static/nexus-sprint04.css') if asset_url is defined else '/static/nexus-sprint04.css' }}">
+    <script defer src="{{ asset_url('/static/nexus-sprint02.js') if asset_url is defined else '/static/nexus-sprint02.js' }}"></script>
 </head>
 <body class="{% if request.url.path == '/login' %}nexus-login-page{% endif %}">
 <div class="layout">
@@ -318,7 +318,7 @@
     <main>
         <div class="nexus-header"><span class="nexus-breadcrumb">Workspace <span>/</span> <strong id="nexus-current-page">Automações</strong></span><span class="nexus-header-right">{% if request.session.get("ssw_session_id") %}<a id="nexus-ssw-session" class="nexus-ssw-session" data-state="checking">Verificando sessão SSW…</a>{% endif %}<span class="nexus-header-status">NEXUS AUTOMATION</span><button type="button" id="nexus-theme-top" class="nexus-theme-top" aria-label="Alternar tema">◐</button></span></div>
         {% block content %}{% endblock %}
-        <link rel="stylesheet" href="/static/nexus-dark-contrast.css?v=1">
+        <link rel="stylesheet" href="{{ asset_url('/static/nexus-dark-contrast.css') if asset_url is defined else '/static/nexus-dark-contrast.css' }}">
     </main>
 </div>
 {% if request.session.get("ssw_session_id") %}

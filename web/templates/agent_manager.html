@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% from "admin_centers_ui.html" import center_header, metric, date_time, disclosure, task_names %}
 {% block content %}
-<link rel="stylesheet" href="/static/agent-manager.css">
-<script defer src="/static/admin-centers.js"></script>
+<link rel="stylesheet" href="{{ asset_url('/static/agent-manager.css') if asset_url is defined else '/static/agent-manager.css' }}">
+<script defer src="{{ asset_url('/static/admin-centers.js') if asset_url is defined else '/static/admin-centers.js' }}"></script>
 {% set suspended = users|selectattr('disabled_at')|list|length %}
 {% set online = agents|selectattr('online')|list|length %}
 <div class="am-page" data-am-title="Nexus Access Center">

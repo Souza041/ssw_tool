@@ -795,7 +795,7 @@ def enrollment_poll(ref: str, body: EnrollmentPoll):
 
 @router.get("/admin/agent-manager")
 def agent_manager(request: Request):
-    from fastapi.templating import Jinja2Templates
+    from web.templates_assets import Jinja2Templates
     from modules.local_agent.contracts import permission_revision
     from modules.local_agent.repository import utc_text, utc_now
     settings, repo = _admin(request)
@@ -882,7 +882,7 @@ def identity_access_account(request: Request, identity: str = Form(...),
 
 @router.get("/admin/agent-releases")
 def agent_releases(request: Request):
-    from fastapi.templating import Jinja2Templates
+    from web.templates_assets import Jinja2Templates
     settings, repo = _admin(request)
     _, agents = repo.enrollment_overview()
     current = ReleaseStore().current()

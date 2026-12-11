@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from web.session_store import obter_client
 from modules.incidentes.consulta import (

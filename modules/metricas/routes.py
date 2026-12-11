@@ -3,7 +3,7 @@ import secrets
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from modules.metricas.auth import usuario_logado_id
 from modules.metricas.service import MetricasService

@@ -21,7 +21,7 @@
 
     <link
         rel="stylesheet"
-        href="/incidentes-static/dashboard.css"
+        href="{{ asset_url('/incidentes-static/dashboard.css') if asset_url is defined else '/incidentes-static/dashboard.css' }}"
     >
 </head>
 
@@ -980,7 +980,7 @@
     <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
 
     <script
-        src="/incidentes-static/dashboard.js"
+        src="{{ asset_url('/incidentes-static/dashboard.js') if asset_url is defined else '/incidentes-static/dashboard.js' }}"
         defer
     ></script>
 </body>

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from modules.whirlpool.service import (
     UploadWhirlpoolInvalido,

@@ -3,7 +3,7 @@ from pathlib import Path
 import secrets
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, Response
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 from web.session_store import obter_client
 from .config import today, Settings, validate_period
 from .repository import Repository

@@ -10,7 +10,7 @@ from fastapi import (
     Request,
 )
 from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
+from web.templates_assets import Jinja2Templates
 
 from modules.incidentes.repository import (
     IncidentesRepository,
