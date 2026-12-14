@@ -190,13 +190,20 @@ def _agent(
     return agent_id, individual_task_grants(dynamic_tasks) & individual_permission_ceiling(settings)
 
 
+def _authenticated_repository(settings, agent_id, authorization):
+    repository = _repository(settings)
+    authenticated_id, tasks = _agent(settings, repository, agent_id, authorization)
+    return repository, authenticated_id, tasks
+
+
 def _agent_context(
     agent_id: str,
     authorization: str,
 ) -> tuple[ServerSettings, LocalAgentRepository, str, frozenset[str]]:
     settings = _settings()
-    repository = _repository(settings)
-    authenticated_id, tasks = _agent(settings, repository, agent_id, authorization)
+    repository, authenticated_id, tasks = _lease_error(
+        lambda: _authenticated_repository(settings, agent_id, authorization)
+    )
     return settings, repository, authenticated_id, tasks
 
 

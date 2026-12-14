@@ -188,3 +188,49 @@ def test_payload_logs_progress_and_result_are_bounded(tmp_path):
             lease_token=claim["lease_token"], succeeded=True,
             result={"value": "x" * 40},
         )
+
+
+def test_writer_slot_shared_across_repository_instances(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    first = repository(tmp_path)
+    second = repository(tmp_path)
+    entered = Event()
+    release = Event()
+    attempted = Event()
+    acquired = Event()
+
+    def hold():
+        with first._transaction(immediate=True):
+            entered.set()
+            assert release.wait(3)
+
+    def write():
+        attempted.set()
+        with second._transaction(immediate=True):
+            acquired.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a = pool.submit(hold)
+        try:
+            assert entered.wait(2)
+            b = pool.submit(write)
+            assert attempted.wait(2)
+            assert not acquired.wait(0.1)
+            assert second.list_jobs() == []
+        finally:
+            release.set()
+        a.result(timeout=3)
+        b.result(timeout=3)
+    assert acquired.is_set()
+
+
+def test_concurrent_claims_remain_exclusive(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    repo = repository(tmp_path)
+    job = repo.enqueue(task="system.ping", payload={}, now=NOW)
+    def claim(i):
+        return repository(tmp_path).claim(agent_id=f"agent-{i}", capabilities={"system.ping"}, lease_seconds=60, now=NOW)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(claim, range(24)))
+    assert [r["id"] for r in results if r is not None] == [job]
