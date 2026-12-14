@@ -234,3 +234,31 @@ def test_concurrent_claims_remain_exclusive(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(claim, range(24)))
     assert [r["id"] for r in results if r is not None] == [job]
+
+
+def test_writer_contention_reports_owner(tmp_path, monkeypatch, caplog):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import sqlite3
+    from modules.local_agent import repository as module
+    repo = repository(tmp_path)
+    entered, release = Event(), Event()
+    monkeypatch.setattr(module, "_LOCK_WINDOW", 0.1)
+
+    def hold():
+        with repo._transaction(immediate=True):
+            entered.set()
+            assert release.wait(3)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(hold)
+        try:
+            assert entered.wait(2)
+            with pytest.raises(sqlite3.OperationalError):
+                repo.enqueue(task="system.ping", payload={})
+            assert "titular=hold" in caplog.text
+            assert "operacao=enqueue" in caplog.text
+        finally:
+            release.set()
+        future.result(timeout=3)
+    assert repo.enqueue(task="system.ping", payload={})

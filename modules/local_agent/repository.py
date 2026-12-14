@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import threading
+import sys
 import time
 import re
 from typing import Any, Iterator
@@ -31,21 +32,34 @@ from modules.local_agent.config import (
 _schema_lock = threading.Lock()
 _writer_locks_guard = threading.Lock()
 _writer_locks: dict[Path, threading.Lock] = {}
+_writer_owners: dict[Path, tuple[str, float]] = {}
 
 
 @contextmanager
-def _writer_slot(path: Path):
+def _writer_slot(path: Path, operation: str = "initialize"):
+    key = path.resolve()
     with _writer_locks_guard:
-        lock = _writer_locks.setdefault(path.resolve(), threading.Lock())
+        lock = _writer_locks.setdefault(key, threading.Lock())
     if not lock.acquire(timeout=_LOCK_WINDOW):
         exc = sqlite3.OperationalError("database is locked")
         exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        logger.warning("SQLite Local Agent ocupado etapa=writer_slot codigo=5 janela_s=%s", _LOCK_WINDOW)
+        with _writer_locks_guard:
+            owner, since = _writer_owners.get(key, ("unknown", time.monotonic()))
+        logger.warning("SQLite Local Agent ocupado etapa=writer_slot codigo=5 janela_s=%s operacao=%s titular=%s titular_s=%.3f",
+                       _LOCK_WINDOW, operation, owner, time.monotonic() - since)
         raise exc
+    started = time.monotonic()
+    with _writer_locks_guard:
+        _writer_owners[key] = (operation, started)
     try:
         yield
     finally:
+        elapsed = time.monotonic() - started
+        with _writer_locks_guard:
+            _writer_owners.pop(key, None)
         lock.release()
+        if elapsed >= 0.5:
+            logger.warning("SQLite Local Agent escrita lenta operacao=%s duracao_s=%.3f", operation, elapsed)
 
 _initialized_databases: dict[Path, tuple[int, int]] = {}
 _LOCK_WINDOW = 4.0
@@ -146,7 +160,8 @@ class LocalAgentRepository:
 
     @contextmanager
     def _transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        with _writer_slot(self.database_path), self._connect() as connection, connection:
+        operation = sys._getframe(2).f_code.co_name
+        with _writer_slot(self.database_path, operation), self._connect() as connection, connection:
             connection.execute(f"PRAGMA busy_timeout={_LOCK_SLICE_MS}")
             _acquire_sqlite("begin", lambda: connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN"))
             connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")

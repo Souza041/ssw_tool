@@ -494,7 +494,9 @@ async def remote_auth_claim(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    return _remote_auth_claim_impl(x_nexus_agent_id, authorization)
+    return await run_in_threadpool(
+        lambda: _lease_error(lambda: _remote_auth_claim_impl(x_nexus_agent_id, authorization))
+    )
 
 
 def _remote_auth_complete_impl(
@@ -527,7 +529,9 @@ async def remote_auth_complete(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    return _remote_auth_complete_impl(body, x_nexus_agent_id, authorization)
+    return await run_in_threadpool(
+        lambda: _lease_error(lambda: _remote_auth_complete_impl(body, x_nexus_agent_id, authorization))
+    )
 
 
 @router.post("/api/local-agent/v1/pair", status_code=201)
