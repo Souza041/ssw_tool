@@ -2,6 +2,8 @@ import json
 import secrets
 import time
 
+import pytest
+
 from modules.local_agent import routes
 from modules.local_agent.bootstrap import canonical_ping_body, sign_request
 from modules.local_agent.executor import HandlerRegistry, LocalAgentExecutor
@@ -141,3 +143,40 @@ def test_system_ping_end_to_end_with_bootstrap_heartbeat_and_result(monkeypatch,
     assert result["progress_current"] == 1
     assert result["result"] == {"ok": True, "message": message}
     assert any("Ping E2E" in entry["message"] for entry in result["logs"])
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "connection"])
+def test_completion_recovery_after_response_loss_over_asgi(monkeypatch, tmp_path, failure):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from modules.local_agent.executor import AgentProtocolError
+
+    configure(monkeypatch, tmp_path)
+    repo = routes._repository(routes._settings())
+    job_id = repo.enqueue(task="system.ping", payload={})
+    app = FastAPI()
+    app.include_router(routes.router)
+    calls = []
+
+    with TestClient(app) as http:
+        class Client(RouteClient):
+            attempts = 0
+
+            def complete(self, job_id, lease_token, **kwargs):
+                self.attempts += 1
+                response = http.post("/api/local-agent/v1/complete", json={
+                    "job_id": job_id, "lease_token": lease_token, **kwargs,
+                }, headers={"X-Nexus-Agent-Id": AGENT_ID, "Authorization": f"Bearer {AGENT_TOKEN}"})
+                assert response.status_code == 200, response.text
+                if self.attempts == 1:
+                    raise AgentProtocolError("simulated transport failure",
+                                             category=failure, status=503 if failure == "http" else None)
+                return response.json()
+
+        registry = HandlerRegistry()
+        registry.register("system.ping", lambda payload, context: calls.append(1) or {"ok": True})
+        client = Client()
+        assert LocalAgentExecutor(client, registry).run_once()
+        assert client.attempts == 2
+    assert calls == [1]
+    assert repo.get_job(job_id)["status"] == "SUCCEEDED"

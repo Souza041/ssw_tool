@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -161,11 +161,32 @@ class LocalAgentRepository:
     @contextmanager
     def _transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         operation = sys._getframe(2).f_code.co_name
-        with _writer_slot(self.database_path, operation), self._connect() as connection, connection:
-            connection.execute(f"PRAGMA busy_timeout={_LOCK_SLICE_MS}")
-            _acquire_sqlite("begin", lambda: connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN"))
-            connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")
-            yield connection
+        started = time.monotonic()
+        with _writer_slot(self.database_path, operation):
+            acquired = time.monotonic()
+            configured = begun = body_end = commit_end = acquired
+            try:
+                with self._connect() as connection:
+                    configured = time.monotonic()
+                    with connection:
+                        connection.execute(f"PRAGMA busy_timeout={_LOCK_SLICE_MS}")
+                        _acquire_sqlite("begin", lambda: connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN"))
+                        connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")
+                        begun = time.monotonic()
+                        try:
+                            yield connection
+                        finally:
+                            body_end = time.monotonic()
+                    commit_end = time.monotonic()
+            finally:
+                ended = time.monotonic()
+                if commit_end != acquired and ended - started >= 0.5:
+                    logger.warning(
+                        "SQLite Local Agent fases operacao=%s espera_s=%.3f conexao_s=%.3f "
+                        "begin_s=%.3f corpo_s=%.3f commit_s=%.3f fechamento_s=%.3f",
+                        operation, acquired-started, configured-acquired, begun-configured,
+                        body_end-begun, commit_end-body_end, ended-commit_end,
+                    )
 
     def _initialize(self) -> None:
         if os.name != "nt":
@@ -799,6 +820,7 @@ class LocalAgentRepository:
         paired_ceiling: frozenset[str] | None = None,
         agent_version: str | None = None,
         revision_ack: str | None = None,
+        idle_refresh_seconds: int = 0,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         checked_capabilities = sorted({checked_task(task) for task in capabilities})
@@ -806,9 +828,23 @@ class LocalAgentRepository:
             raise ValueError("Executor sem capacidades registradas.")
         current = now or utc_now()
         now_text = utc_text(current)
-        expires_text = utc_text(current + timedelta(seconds=lease_seconds))
-        lease_token = secrets.token_urlsafe(32)
-        with self._transaction(immediate=True) as db:
+        capabilities_json = json.dumps(checked_capabilities, separators=(",", ":"))
+        session_rows = []
+        for session in sessions or []:
+            binding = str(session.get("session_binding") or "")
+            state = str(session.get("state") or "")
+            operation = str(session.get("operation") or "")[:120]
+            observed_unit = str(session.get("observed_unit") or "")[:16]
+            if (
+                not 32 <= len(binding) <= 128
+                or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in binding)
+                or state not in {"authenticated", "busy", "reauthentication_required"}
+            ):
+                raise ValueError("Estado de sessão do agente inválido.")
+            digest = hashlib.sha256(binding.encode("utf-8")).hexdigest()
+            session_rows.append((digest, state, operation, observed_unit))
+
+        def plan(db):
             eligible = checked_capabilities
             response: dict[str, Any] = {"job": None}
             ack = None
@@ -825,8 +861,45 @@ class LocalAgentRepository:
                         ack = revision
                     else:
                         eligible = []
+            return eligible, response, ack
+
+        if idle_refresh_seconds > 0:
+            # WAL read snapshot: no writer slot, synchronous PRAGMA or write transaction.
+            # Any changed announcement, queued work or maintenance falls through to
+            # the original fenced transaction, which checks permissions again.
+            uri = self.database_path.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=_LOCK_SLICE_MS / 1000)) as reader:
+                reader.row_factory = sqlite3.Row
+                reader.execute("BEGIN")
+                _, response, ack = plan(reader)
+                fresh = reader.execute("""
+                    SELECT 1 FROM local_agent_agents
+                    WHERE agent_id=? AND last_seen_at>? AND last_seen_at<=?
+                      AND capabilities_json=? AND agent_version IS ? AND permission_ack IS ?
+                """, (agent_id, utc_text(current-timedelta(seconds=idle_refresh_seconds)),
+                      now_text, capabilities_json, agent_version, ack)).fetchone()
+                if fresh and sorted(session_rows) == sorted(map(tuple, reader.execute("""
+                    SELECT session_digest, state, operation, observed_unit
+                    FROM local_agent_sessions WHERE agent_id=?
+                """, (agent_id,)))):
+                    work = reader.execute("""
+                        SELECT 1 FROM local_agent_jobs WHERE status='QUEUED'
+                        UNION ALL
+                        SELECT 1 FROM local_agent_jobs WHERE status='LEASED' AND lease_expires_at<?
+                        UNION ALL
+                        SELECT 1 FROM local_agent_gce_reports WHERE expires_at<?
+                        LIMIT 1
+                    """, (now_text, now_text)).fetchone()
+                    if work is None:
+                        return response
+
+        lease_token = secrets.token_urlsafe(32)
+        with self._transaction(immediate=True) as db:
+            current = now or utc_now()
+            now_text = utc_text(current)
+            expires_text = utc_text(current + timedelta(seconds=lease_seconds))
+            eligible, response, ack = plan(db)
             self._recover_expired(db, now_text)
-            capabilities_json = json.dumps(checked_capabilities, separators=(",", ":"))
             db.execute("""
                 INSERT INTO local_agent_agents (
                     agent_id, capabilities_json, first_seen_at, last_seen_at, agent_version, permission_ack
@@ -837,18 +910,7 @@ class LocalAgentRepository:
                     agent_version=excluded.agent_version, permission_ack=excluded.permission_ack
             """, (agent_id, capabilities_json, now_text, now_text, agent_version, ack))
             db.execute("DELETE FROM local_agent_sessions WHERE agent_id=?", (agent_id,))
-            for session in sessions or []:
-                binding = str(session.get("session_binding") or "")
-                state = str(session.get("state") or "")
-                operation = str(session.get("operation") or "")[:120]
-                observed_unit = str(session.get("observed_unit") or "")[:16]
-                if (
-                    not 32 <= len(binding) <= 128
-                    or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for character in binding)
-                    or state not in {"authenticated", "busy", "reauthentication_required"}
-                ):
-                    raise ValueError("Estado de sessão do agente inválido.")
-                digest = hashlib.sha256(binding.encode("utf-8")).hexdigest()
+            for digest, state, operation, observed_unit in session_rows:
                 db.execute("""
                     INSERT INTO local_agent_sessions (
                         session_digest, agent_id, state, operation, observed_unit, last_seen_at
@@ -916,10 +978,10 @@ class LocalAgentRepository:
             progress_total and progress_current > progress_total
         ):
             raise ValueError("Progresso inválido.")
-        current = now or utc_now()
-        now_text = utc_text(current)
-        expires_text = utc_text(current + timedelta(seconds=lease_seconds))
         with self._transaction(immediate=True) as db:
+            current = now or utc_now()
+            now_text = utc_text(current)
+            expires_text = utc_text(current + timedelta(seconds=lease_seconds))
             updated = db.execute("""
                 UPDATE local_agent_jobs
                 SET lease_expires_at=?, progress_current=?, progress_total=?, updated_at=?
@@ -963,8 +1025,8 @@ class LocalAgentRepository:
                 level,
                 checked_log_message(entry.get("message"), maximum_bytes=self.max_log_bytes),
             ))
-        timestamp = utc_text(now or utc_now())
         with self._transaction(immediate=True) as db:
+            timestamp = utc_text(now or utc_now())
             lease = db.execute("""
                 SELECT 1 FROM local_agent_jobs
                 WHERE id=? AND status='LEASED' AND agent_id=? AND lease_token=?
@@ -997,14 +1059,23 @@ class LocalAgentRepository:
             safe_error = checked_log_message(
                 error_message, maximum_bytes=min(self.max_log_bytes, 2048)
             )
-        timestamp = utc_text(now or utc_now())
+        receipt = "completed:" + hashlib.sha256(json.dumps(
+            [lease_token, succeeded, result_json, safe_error], separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
         with self._transaction(immediate=True) as db:
+            timestamp = utc_text(now or utc_now())
             row = db.execute("""
                 SELECT task, cancellation_requested FROM local_agent_jobs
                 WHERE id=? AND status='LEASED' AND agent_id=? AND lease_token=?
                   AND lease_expires_at >= ?
             """, (job_id, agent_id, lease_token, timestamp)).fetchone()
             if row is None:
+                previous = db.execute("""
+                    SELECT status FROM local_agent_jobs WHERE id=? AND agent_id=?
+                      AND status IN ('SUCCEEDED','FAILED','CANCELLED') AND lease_token=?
+                """, (job_id, agent_id, receipt)).fetchone()
+                if previous is not None:
+                    return previous["status"]
                 raise LookupError("Lease inválido para conclusão.")
             status = (
                 "CANCELLED" if row["cancellation_requested"]
@@ -1043,10 +1114,10 @@ class LocalAgentRepository:
             db.execute("""
                 UPDATE local_agent_jobs
                 SET status=?, result_json=?, error_message=?, finished_at=?, updated_at=?,
-                    lease_token=NULL, lease_expires_at=NULL,
+                    lease_token=?, lease_expires_at=NULL,
                     payload_json=CASE WHEN ? THEN '{}' ELSE payload_json END
                 WHERE id=?
-            """, (status, result_json, safe_error, timestamp, timestamp, row["task"] in MANUAL_SSW_TASKS, job_id))
+            """, (status, result_json, safe_error, timestamp, timestamp, receipt, row["task"] in MANUAL_SSW_TASKS, job_id))
             db.execute(
                 "UPDATE local_agent_agents SET current_job_id=NULL, last_seen_at=? WHERE agent_id=?",
                 (timestamp, agent_id),

@@ -265,4 +265,5 @@ def test_workflow_exports_partial_without_hiding_unprocessed_rows(tmp_path, monk
                                                 grupos={"Teste": ["0"]}, job=job)
     assert result.name == "incidentes_op930_parcial.xlsx"
     assert pd.read_excel(result)["STATUS_OP101"].tolist() == ["OK", "ERRO", "PENDENTE"]
-    assert job.op930_partial and job.progress == 3 and job.total == 5
+    # As três etapas de XML continuam pendentes após a interrupção de OP101.
+    assert job.op930_partial and job.progress == 3 and job.total == 8

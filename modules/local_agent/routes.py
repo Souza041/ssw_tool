@@ -366,6 +366,7 @@ def claim(
             paired_ceiling=individual_permission_ceiling(settings) if paired else None,
             agent_version=body.agent_version if paired else None,
             revision_ack=body.permission_revision,
+            idle_refresh_seconds=min(15, settings.agent_offline_seconds // 2),
         ))
     finally:
         if gce_lease is not None:

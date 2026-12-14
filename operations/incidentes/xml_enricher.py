@@ -18,6 +18,8 @@ def baixar_xmls_cte(
     job=None,
     log_func=None,
     apenas_debitos: bool = False,
+    progress=None,
+    check_cancel=lambda: None,
 ) -> pd.DataFrame:
     def log(msg: str) -> None:
         if log_func:
@@ -44,6 +46,9 @@ def baixar_xmls_cte(
         base.iterrows(),
         start=1,
     ):
+        check_cancel()
+        if progress is not None:
+            progress(posicao - 1)
         ctrc = str(
             row.get(coluna_ctrc, "")
         ).strip()
@@ -177,4 +182,7 @@ def baixar_xmls_cte(
                 f"erro={mensagem_erro}"
             )
 
+    check_cancel()
+    if progress is not None:
+        progress(total)
     return base

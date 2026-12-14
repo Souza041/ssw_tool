@@ -473,13 +473,20 @@ class LocalAgentExecutor:
                 self.client.logs(job_id, lease_token, buffered_logs)
             except AgentProtocolError as exc:
                 log_failure("logs_finais", exc, job_id=job_id)
-        completion = self.client.complete(
-            job_id,
-            lease_token,
-            succeeded=succeeded,
-            result=result if succeeded else {},
-            error_message=error_message,
-        )
+        for attempt in range(2):
+            try:
+                completion = self.client.complete(
+                    job_id,
+                    lease_token,
+                    succeeded=succeeded,
+                    result=result if succeeded else {},
+                    error_message=error_message,
+                )
+                break
+            except AgentProtocolError as exc:
+                if attempt or not exc.transient:
+                    raise
+                log_failure("confirmacao_conclusao", exc, job_id=job_id)
         if (succeeded and isinstance(completion, dict) and completion.get("status") == "SUCCEEDED"
                 and context.on_confirmed):
             try:

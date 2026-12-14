@@ -368,10 +368,12 @@ def executar_incidentes_op930(
     check_cancel = getattr(getattr(job, "context", None), "raise_if_cancelled", lambda: None)
     op101_history = OP101History(client, check_cancel=check_cancel)
 
-    def progresso_op101(processados, quantidade):
+    total_progresso = total + 2 * quantidade_esperada + 1
+
+    def progresso_op101(processados, _quantidade):
         if job:
             from web.jobs import set_progress
-            set_progress(job, total + processados, total + quantidade + 1)
+            set_progress(job, total + processados, total_progresso)
 
     base_enriquecida = enriquecer_base_com_op101(
         df=base_final,
@@ -426,6 +428,10 @@ def executar_incidentes_op930(
 
     log("Iniciando download dos XMLs vinculados aos CTRCs...")
 
+    def progresso_xml(processados):
+        if job:
+            set_progress(job, total + quantidade_esperada + processados, total_progresso)
+
     base_enriquecida = baixar_xmls_cte(
         df=base_enriquecida,
         client=client,
@@ -433,6 +439,8 @@ def executar_incidentes_op930(
         job=job,
         log_func=log_func,
         apenas_debitos=False,
+        progress=progresso_xml,
+        check_cancel=check_cancel,
     )
 
     validar_quantidade_linhas(
@@ -544,7 +552,7 @@ def executar_incidentes_op930(
     if publicar is not None:
         publicar(arquivo_auditoria, arquivo_volume)
         if not parcial and job:
-            set_progress(job, total + quantidade_esperada + 1, total + quantidade_esperada + 1)
+            set_progress(job, total_progresso, total_progresso)
         return arquivo_auditoria
 
     if parcial:
@@ -567,7 +575,7 @@ def executar_incidentes_op930(
     )
 
     if job:
-        set_progress(job, total + quantidade_esperada + 1, total + quantidade_esperada + 1)
+        set_progress(job, total_progresso, total_progresso)
 
     return arquivo_auditoria
 
