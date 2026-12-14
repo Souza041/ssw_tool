@@ -51,7 +51,9 @@ def failure_category(exc):
         return "timeout"
     if isinstance(exc, requests.exceptions.ConnectionError):
         return "connection"
-    return "http" if isinstance(exc, requests.HTTPError) else "internal"
+    if isinstance(exc, requests.HTTPError):
+        return "http"
+    return failure_category(exc.__cause__) if exc.__cause__ is not None else "internal"
 
 
 def log_failure(stage, exc, *, job_id=None, target=logger):

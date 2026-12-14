@@ -395,18 +395,22 @@ class OP101History:
             sequencial=sequencial,
         )
 
-        tipo_operacao = self.identificar_tipo_operacao(
-            html_ctrc
-        )
+        try:
+            tipo_operacao = self.identificar_tipo_operacao(html_ctrc)
+        except Exception as exc:
+            exc.op101_phase = "parsing"
+            raise
 
         html_ocorrencias = self.abrir_ocorrencias(
             numero=numero,
             sequencial=sequencial,
         )
 
-        ocorrencias = self.extrair_historico(
-            html_ocorrencias
-        )[:limite]
+        try:
+            ocorrencias = self.extrair_historico(html_ocorrencias)[:limite]
+        except Exception as exc:
+            exc.op101_phase = "parsing"
+            raise
 
         ultima_linha = (
             ocorrencias[0]

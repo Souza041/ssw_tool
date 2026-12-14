@@ -33,7 +33,7 @@
 
     <div id="download-area" style="display:none; margin-top:18px;">
         <div class="success">
-            Arquivo gerado com sucesso.<br>
+            <span id="download-outcome">Arquivo disponível.</span><br>
             <a id="download-link" href="#" download>Baixar arquivo</a>
         </div>
     </div>
@@ -71,6 +71,9 @@
         }
 
         if (data.type === "done") {
+            if (data.outcome === "partial") {
+                document.getElementById("download-outcome").textContent = "Relatório parcial disponível.";
+            }
             if (data.total && data.total > 0) {
                 progressText.textContent = `${data.progress}/${data.total}`;
                 const percent = Math.round((data.progress / data.total) * 100);
@@ -110,7 +113,7 @@
         }
 
         if (data.type === "error") {
-            logbox.textContent += "\nERRO: " + data.message + "\n";
+            logbox.textContent += "\n" + (data.outcome === "cancelled" ? "CANCELADO: " : "ERRO: ") + data.message + "\n";
             evtSource.close();
         }
 

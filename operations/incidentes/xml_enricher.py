@@ -1,3 +1,5 @@
+from modules.local_agent.executor import failure_category, log_failure
+from operations.incidentes.op101_history import OP101History
 from pathlib import Path
 
 import pandas as pd
@@ -20,6 +22,7 @@ def baixar_xmls_cte(
     apenas_debitos: bool = False,
     progress=None,
     check_cancel=lambda: None,
+    checkpoint=None,
 ) -> pd.DataFrame:
     def log(msg: str) -> None:
         if log_func:
@@ -41,6 +44,8 @@ def baixar_xmls_cte(
     total = len(base)
     baixados_cache: dict[str, Path] = {}
     erros_cache: dict[str, str] = {}
+    falhas_consecutivas = 0
+    base["STATUS_DOWNLOAD_XML"] = "PENDENTE"
 
     for posicao, (indice, row) in enumerate(
         base.iterrows(),
@@ -130,12 +135,21 @@ def baixar_xmls_cte(
             )
 
             if not veio_do_cache:
-                baixados_cache[
-                    sequencial
-                ] = downloader.baixar(
-                    sequencial=sequencial,
-                    ctrc=ctrc,
-                )
+                restored = None
+                if checkpoint is not None:
+                    try:
+                        restored = checkpoint.restore(ctrc, sequencial, output_dir)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        log_failure("xml_checkpoint_leitura", exc, job_id=getattr(job, "agent_job_id", None))
+                arquivo = restored or downloader.baixar(sequencial=sequencial, ctrc=ctrc)
+                if restored is None:
+                    falhas_consecutivas = 0
+                baixados_cache[sequencial] = arquivo
+                if restored is None and checkpoint is not None:
+                    try:
+                        checkpoint.remember(ctrc, sequencial, arquivo)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        log_failure("xml_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
 
             arquivo_zip = baixados_cache[
                 sequencial
@@ -161,7 +175,15 @@ def baixar_xmls_cte(
             ] = str(arquivo_zip)
 
         except Exception as exc:
-            mensagem_erro = str(exc)
+            check_cancel()
+            category = failure_category(exc)
+            log_failure("xml_download", exc, job_id=getattr(job, "agent_job_id", None))
+            if category in {"session_expired", "proxy", "tls"} or getattr(
+                getattr(exc, "response", None), "status_code", None
+            ) in {401, 403, 407, 429}:
+                raise
+            falhas_consecutivas = falhas_consecutivas + 1 if OP101History.transient(exc) else 0
+            mensagem_erro = f"Falha no download XML ({category})."
 
             erros_cache[sequencial] = mensagem_erro
 
@@ -181,6 +203,10 @@ def baixar_xmls_cte(
                 f"sequencial={sequencial} | "
                 f"erro={mensagem_erro}"
             )
+
+            if falhas_consecutivas >= 3:
+                log("Download XML interrompido após falhas de comunicação consecutivas.")
+                return base
 
     check_cancel()
     if progress is not None:

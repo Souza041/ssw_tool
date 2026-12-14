@@ -637,17 +637,29 @@ def _collect_manual_ssw(task, client, params, root, job):
         return {"interrupted": getattr(job, "interrupted", False)}
     if task == "ssw.manual.incidentes_op930":
         from operations.incidentes.workflow import executar_incidentes_op930
-        from operations.incidentes.checkpoint import OP101Checkpoint
+        from operations.incidentes.checkpoint import OP101Checkpoint, XMLCheckpoint
         from modules.local_agent.windows_credentials import default_config_path
 
         # A mesma identidade, unidade e período podem retomar após novo login.
-        checkpoint = OP101Checkpoint(
-            default_config_path().parent / "op930-checkpoints",
-            (getattr(job.context, "agent_scope", ""), str(client.dominio).casefold(),
-             str(client.usuario).casefold(), client.unidade,
-             params["data_inicial"], params["data_final"]),
-        )
+        root_checkpoints = default_config_path().parent
+        scope = (getattr(job.context, "agent_scope", ""), str(client.dominio).casefold(),
+                 str(client.usuario).casefold(), client.unidade,
+                 params["data_inicial"], params["data_final"])
+        checkpoint = OP101Checkpoint(root_checkpoints / "op930-checkpoints", scope)
+        from modules.local_agent.executor import log_failure
+
         job.agent_job_id = getattr(job.context, "job_id", None)
+        checkpoint.on_read_error = lambda exc: log_failure(
+            "op101_checkpoint_leitura", exc, job_id=job.agent_job_id
+        )
+        try:
+            xml_checkpoint = XMLCheckpoint(root_checkpoints / "op930-xml", scope)
+            xml_checkpoint.on_read_error = lambda exc: log_failure(
+                "xml_checkpoint_leitura", exc, job_id=job.agent_job_id
+            )
+        except OSError as exc:
+            log_failure("xml_checkpoint_abertura", exc, job_id=job.agent_job_id)
+            xml_checkpoint = None
         job.op930_partial = False
 
         def publicar(auditoria, volume):
@@ -659,9 +671,14 @@ def _collect_manual_ssw(task, client, params, root, job):
 
         timeout = params.pop("timeout")
         executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job,
-                                  publicar=publicar, checkpoint=checkpoint, **params)
+                                  publicar=publicar, checkpoint=checkpoint, xml_checkpoint=xml_checkpoint, **params)
         if not job.op930_partial:
-            job.context.on_confirmed = checkpoint.clear
+            def clear_checkpoints():
+                checkpoint.clear()
+                if xml_checkpoint is not None:
+                    xml_checkpoint.clear()
+
+            job.context.on_confirmed = clear_checkpoints
         return {"op930_partial": job.op930_partial}
 
     from web.documentos_lg import configurar

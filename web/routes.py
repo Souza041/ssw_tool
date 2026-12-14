@@ -753,6 +753,8 @@ def job_stream(request: Request, job_id: str):
                     "progress": job.progress,
                     "total": job.total,
                 }
+                if job.outcome:
+                    payload["outcome"] = job.outcome
                 if (job.owner or job.module == "OP930") and job.error:
                     payload["warning"] = job.error
 
@@ -760,7 +762,7 @@ def job_stream(request: Request, job_id: str):
                 return
 
             if job.status == "error":
-                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.', 'outcome': job.outcome or 'failed'})}\n\n"
                 return
 
             time.sleep(1)

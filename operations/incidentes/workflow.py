@@ -49,6 +49,7 @@ def executar_incidentes_op930(
     importar_mysql: bool = False,
     publicar=None,
     checkpoint=None,
+    xml_checkpoint=None,
 ) -> Path:
     def log(msg: str):
         if log_func:
@@ -441,6 +442,7 @@ def executar_incidentes_op930(
         apenas_debitos=False,
         progress=progresso_xml,
         check_cancel=check_cancel,
+        checkpoint=xml_checkpoint,
     )
 
     validar_quantidade_linhas(
@@ -466,6 +468,25 @@ def executar_incidentes_op930(
         quantidade_obtida=len(base_enriquecida),
         log=log,
     )
+
+    falhas_xml = base_enriquecida["STATUS_DOWNLOAD_XML"].isin(
+        {"ERRO", "ERRO_CACHE", "SEM_SEQUENCIAL"}
+    ) | ~base_enriquecida["STATUS_PARSER_XML"].isin({"OK", "CACHE"})
+    if falhas_xml.any():
+        parcial = True
+        aviso = f"Relatório parcial. {int(falhas_xml.sum())} registro(s) com XML pendente."
+        log(aviso)
+        if job is not None:
+            job.op930_partial = True
+            job.error = aviso
+        if xml_checkpoint is not None:
+            for _, linha in base_enriquecida.loc[falhas_xml].iterrows():
+                try:
+                    xml_checkpoint.discard(str(linha.get("CTRC", "")).strip(),
+                                           str(linha.get("SEQUENCIAL_CTRC", "")).strip())
+                except OSError as exc:
+                    from modules.local_agent.executor import log_failure
+                    log_failure("xml_checkpoint_invalidacao", exc, job_id=getattr(job, "agent_job_id", None))
 
     log("Leitura dos XMLs dos CT-es finalizada.")
 

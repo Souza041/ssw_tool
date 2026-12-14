@@ -27,6 +27,7 @@ class Job:
     progress: int = 0
     total: int = 0
     error: str | None = None
+    outcome: str | None = None
     owner: str | None = None
     private_results: TemporaryDirectory | None = field(default=None, repr=False)
     results_expire_at: float = 0
@@ -196,6 +197,9 @@ def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
                 return _receive_manual_result(job, repo, remote, agent_id, lg=lg)
             if status in {"FAILED", "CANCELLED"}:
                 finished = True
+                if status == "CANCELLED":
+                    job.outcome = "cancelled"
+                    raise RuntimeError("Execução cancelada no agente.")
                 if (remote["error_message"] or "").startswith("SSWBrowserAuthenticationError:"):
                     raise RuntimeError("Sessão SSW expirada. Entre novamente no Nexus.")
                 raise RuntimeError("A execução falhou ou foi cancelada no agente. Verifique o resultado antes de repetir.")
@@ -297,6 +301,7 @@ def _finish_manual_result(job, task, result, root, files):
         if len(files) != 2:
             raise RuntimeError("Arquivos de publicação OP930 incompletos.")
         if result.get("op930_partial") is True:
+            job.outcome = "partial"
             job.error = "Relatório parcial. A auditoria está disponível para download e o dashboard não foi atualizado."
             return files
         # Os publishers usam nomes com extensão. A exposição web continua por índice.
@@ -309,6 +314,7 @@ def _finish_manual_result(job, task, result, root, files):
         )
         audit.rename(root / "0")
         volume.unlink()
+        job.outcome = "complete"
         return files[:1]
     if task == "ssw.manual.documentos_lg":
         from modules.documentos_lg.service import importar_com_log

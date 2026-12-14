@@ -71,9 +71,23 @@ def enriquecer_base_com_op101(
     base["STATUS_OP101"] = "PENDENTE"
     base.attrs["op101_interrompida"] = False
 
-    for posicao, (indice, row) in enumerate(base.iterrows(), 1):
+    retry_ctrcs = set()
+
+    def rows_and_retries():
+        for position, (index, row) in enumerate(base.iterrows(), 1):
+            yield position, index, row, False
+        # Uma única passagem adicional por CTRC transitório. Duplicatas
+        # reutilizam o mesmo resultado, inclusive uma falha definitiva.
+        if retry_ctrcs:
+            for ctrc in retry_ctrcs:
+                falhas_cache.pop(ctrc, None)
+            for index, row in base.iterrows():
+                if str(row.get(coluna_ctrc, "")).strip() in retry_ctrcs:
+                    yield total, index, row, True
+
+    for posicao, indice, row, reconsulta in rows_and_retries():
         check_cancel()
-        if progress:
+        if progress and not reconsulta:
             progress(posicao - 1, total)
         ctrc = str(row.get(coluna_ctrc, "")).strip()
 
@@ -114,18 +128,29 @@ def enriquecer_base_com_op101(
 
         mensagem = falhas_cache.get(ctrc)
         interromper = False
+        etapa = "consulta"
         try:
             if mensagem is not None:
                 raise ValueError(mensagem)
             if ctrc not in historicos_cache:
-                historico = checkpoint.load(ctrc) if checkpoint else None
+                try:
+                    historico = checkpoint.load(ctrc) if checkpoint else None
+                except (OSError, ValueError, RuntimeError) as exc:
+                    log_failure("op101_checkpoint_leitura", exc, job_id=getattr(job, "agent_job_id", None))
+                    historico = None
+                if historico and "ultima_ocorrencia" not in historico:
+                    historico = None
                 if historico is None:
                     historico = op101.consultar_historico(serie_numero_ctrc=ctrc, limite=5)
                     if checkpoint:
-                        checkpoint.save(ctrc, historico)
+                        try:
+                            checkpoint.save(ctrc, historico)
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            log_failure("op101_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
                     falhas_consecutivas = 0
                 historicos_cache[ctrc] = historico
 
+            etapa = "dataframe"
             historico = historicos_cache[ctrc]
 
             ocorrencias = historico["ocorrencias"]
@@ -189,14 +214,14 @@ def enriquecer_base_com_op101(
             base.at[indice, "STATUS_OP101"] = "OK"
             base.at[indice, "ERRO_OP101"] = ""
 
-            for posicao in range(1, 6):
+            for ordem_ocorrencia in range(1, 6):
                 ocorrencia = (
-                    ocorrencias[posicao - 1]
-                    if len(ocorrencias) >= posicao
+                    ocorrencias[ordem_ocorrencia - 1]
+                    if len(ocorrencias) >= ordem_ocorrencia
                     else None
                 )
 
-                prefixo = f"OP101_OC_{posicao}"
+                prefixo = f"OP101_OC_{ordem_ocorrencia}"
 
                 if not ocorrencia:
                     base.at[
@@ -284,6 +309,7 @@ def enriquecer_base_com_op101(
                 "OC_RELATORIO_CONFERE",
             ] = ocorrencia_confere
 
+            etapa = "debito"
             decisao = validar_debito(
                 ultima_ocorrencia=ultima,
                 ocorrencia_relatorio_confere=ocorrencia_confere,
@@ -321,13 +347,22 @@ def enriquecer_base_com_op101(
                 falhas_consecutivas = falhas_consecutivas + 1 if transitoria else 0
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 interromper = (
-                    isinstance(exc, SSWBrowserAuthenticationError)
+                    etapa != "consulta"
+                    or isinstance(exc, SSWBrowserAuthenticationError)
                     or categoria in {"session_expired", "proxy", "tls"}
                     or status in {401, 403, 407, 429}
                     or not isinstance(exc, (ValueError, requests.RequestException, SSWBrowserTransportError))
                     or falhas_consecutivas >= 3
                 )
-                log_failure("op101_consulta", exc, job_id=getattr(job, "agent_job_id", None))
+                if transitoria and not interromper and not reconsulta:
+                    retry_ctrcs.add(ctrc)
+                origem = etapa
+                if etapa == "consulta":
+                    origem = getattr(exc, "op101_phase", None) or (
+                        "parsing" if isinstance(exc, ValueError) else
+                        "http" if categoria != "internal" else "consulta"
+                    )
+                log_failure(f"op101_{origem}", exc, job_id=getattr(job, "agent_job_id", None))
                 mensagem = ("Sessão SSW expirada." if categoria == "session_expired" else
                             "Falha na consulta OP101 (" + categoria + ").")
                 falhas_cache[ctrc] = mensagem
@@ -387,7 +422,7 @@ def enriquecer_base_com_op101(
             log(
                 f"Erro OP101 | CTRC={ctrc} | {mensagem}"
             )
-        if progress:
+        if progress and not reconsulta:
             progress(posicao, total)
         if interromper:
             base.attrs["op101_interrompida"] = True

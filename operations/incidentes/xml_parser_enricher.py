@@ -1,3 +1,4 @@
+from modules.local_agent.executor import log_failure
 from pathlib import Path
 from typing import Any
 
@@ -351,7 +352,8 @@ def enriquecer_base_com_xml_cte(
             ] = "OK"
 
         except Exception as exc:
-            mensagem_erro = str(exc)
+            log_failure("xml_parsing", exc, job_id=getattr(job, "agent_job_id", None))
+            mensagem_erro = "Falha ao interpretar o XML do CT-e."
 
             erros_cache[
                 chave_cache
