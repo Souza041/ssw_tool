@@ -29,6 +29,24 @@ from modules.local_agent.config import (
 
 
 _schema_lock = threading.Lock()
+_writer_locks_guard = threading.Lock()
+_writer_locks: dict[Path, threading.Lock] = {}
+
+
+@contextmanager
+def _writer_slot(path: Path):
+    with _writer_locks_guard:
+        lock = _writer_locks.setdefault(path.resolve(), threading.Lock())
+    if not lock.acquire(timeout=_LOCK_WINDOW):
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        logger.warning("SQLite Local Agent ocupado etapa=writer_slot codigo=5 janela_s=%s", _LOCK_WINDOW)
+        raise exc
+    try:
+        yield
+    finally:
+        lock.release()
+
 _initialized_databases: dict[Path, tuple[int, int]] = {}
 _LOCK_WINDOW = 4.0
 _LOCK_SLICE_MS = 250
@@ -128,7 +146,7 @@ class LocalAgentRepository:
 
     @contextmanager
     def _transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        with self._connect() as connection, connection:
+        with _writer_slot(self.database_path), self._connect() as connection, connection:
             connection.execute(f"PRAGMA busy_timeout={_LOCK_SLICE_MS}")
             _acquire_sqlite("begin", lambda: connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN"))
             connection.execute(f"PRAGMA busy_timeout={_BODY_TIMEOUT_MS}")
@@ -142,7 +160,7 @@ class LocalAgentRepository:
                     Path(str(self.database_path) + suffix).chmod(0o600)
                 except FileNotFoundError:
                     pass
-        with self._connect() as db, db:
+        with _writer_slot(self.database_path), self._connect() as db, db:
             if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                     raise RuntimeError("O SQLite do Local Agent exige WAL.")
