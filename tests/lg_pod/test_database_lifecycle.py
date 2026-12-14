@@ -336,7 +336,7 @@ class DatabaseLifecycleTests(unittest.TestCase):
                 repo.assert_lock()
         self.assertEqual(server.items, {('run', pod().pod_id): 'ENVIO_SOLICITADO'})
 
-    def test_keepalive_stops_without_repeating_http_when_mutation_is_in_flight(self):
+    def test_keepalive_journals_confirmed_http_without_repeating_mutation(self):
         for method, stage in (('map', 'MAPEAMENTO_SOLICITADO'), ('approve', 'ENVIO_SOLICITADO')):
             with self.subTest(method=method):
                 server = Server()
@@ -358,11 +358,10 @@ class DatabaseLifecycleTests(unittest.TestCase):
                     with mock.patch.object(portal, method, side_effect=request), \
                          mock.patch.object(repo, 'previous', return_value=None), \
                          mock.patch.object(repo, 'unresolved', return_value=[]):
-                        with self.assertRaisesRegex(RuntimeError, 'Mutação do portal pendente'):
-                            service.process(repo, portal, 'run', SETTINGS, *PERIOD, dry_run=False)
-                self.assertEqual(portal.calls, ['search_nf', 'map'] + (['approve'] if method == 'approve' else []))
-                self.assertEqual(server.items, {('run', portal.row.pod_id): stage, ('run', 'previously-sent'): 'ENVIADO'})
-                self.assertTrue(all(sql.startswith('SELECT') for sql in server.connections[1].sql))
+                        self.assertFalse(service.process(repo, portal, 'run', SETTINGS, *PERIOD, dry_run=False))
+                self.assertEqual(portal.calls, ['search_nf', 'map', 'approve'])
+                self.assertEqual(server.items, {('run', portal.row.pod_id): 'ENVIADO', ('run', 'previously-sent'): 'ENVIADO'})
+                self.assertEqual(len(server.connections), 2)
 
     def test_keepalive_survives_idle_period_without_sharing_connection(self):
         clock = [0.0]

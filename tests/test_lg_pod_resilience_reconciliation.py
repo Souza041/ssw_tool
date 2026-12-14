@@ -23,6 +23,7 @@ class FakeDatabase:
         self.attempts = []
         self.connections = 0
         self.fail_verify = False
+        self.fail_snapshot = False
         self.fail_progress = None
         self.progress_attempts = []
 
@@ -91,6 +92,10 @@ class FakeCursor:
             run = db.runs.get(params[0])
             self.result = (db.activity or [{'id': None, 'status': None, 'finalizado_em': None}]) if run and run['status'] == 'EXECUTANDO' else []
         elif sql.startswith('SELECT * FROM lg_pod_itens WHERE execucao_id=%s AND pod_id=%s'):
+            if db.fail_snapshot:
+                db.fail_snapshot = False
+                self.conn.close()
+                raise OperationalError(2013, 'simulated snapshot loss')
             row = db.rows.get(tuple(params))
             self.result = dict(row) if row else None
         elif sql.startswith('SELECT 1 AS ok FROM lg_pod_itens'):
@@ -189,6 +194,9 @@ def test_assert_lock_remains_fail_closed_with_pending_intent(repo_fixture):
     with pytest.raises(RuntimeError, match='Mutação do portal pendente'):
         repo.assert_lock()
     assert db.rows[('run', '42')]['etapa'] == 'ENVIO_SOLICITADO'
+    repo.item('run', settings, row, '123', 'MAPEADO', 'not sent', invoice)
+    repo.assert_lock()
+    assert db.rows[('run', '42')]['etapa'] == 'MAPEADO'
 
 
 def test_pending_intent_cannot_be_overwritten_by_unrelated_stage(repo_fixture):
@@ -373,3 +381,34 @@ def test_recovery_failure_stops_without_repeating_mutation(monkeypatch):
     assert ('1', 'CONFERIR') in repo.items
     assert portal.calls.count(('approve', '1')) == 1
     assert ('map', '2') not in portal.calls
+
+
+def test_snapshot_recovery_with_own_pending_intent(repo_fixture):
+    db, repo, settings, row, invoice = repo_fixture
+    repo.item('run', settings, row, '123', 'ENVIO_SOLICITADO', 'intent', invoice)
+    db.fail_snapshot = True
+    repo.item('run', settings, row, '123', 'ENVIADO', 'confirmed', invoice)
+    repo.assert_lock()
+    assert db.rows[('run', '42')]['etapa'] == 'ENVIADO'
+    assert db.connections == 2
+
+
+@pytest.mark.parametrize('intent,stage,action', [
+    ('MAPEAMENTO_SOLICITADO', 'ERRO_CONSULTA', 'map'),
+    ('ENVIO_SOLICITADO', 'MAPEADO', 'approve'),
+])
+def test_pre_dispatch_lock_recovery_never_calls_http(monkeypatch, intent, stage, action):
+    from modules.lg_pod.db_worker import MutationRecoveryRequired
+    monkeypatch.setattr(service, 'eligibility', lambda row, carrier: (row.pod_id, ''))
+    portal, repo = BatchPortal(None), BatchRepository()
+    blocked = []
+    def check():
+        if repo.items and repo.items[-1] == ('1', intent) and not blocked:
+            blocked.append(True)
+            raise MutationRecoveryRequired('pending')
+    repo.assert_lock = check
+    assert service.process(repo, portal, 'run', SimpleNamespace(user='test', carrier='ROBR_SP'),
+                           date(2026, 12, 8), date(2026, 12, 8), False)
+    assert blocked and ('1', stage) in repo.items
+    assert (action, '1') not in portal.calls
+    assert ('2', 'ENVIADO') in repo.items

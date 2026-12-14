@@ -76,7 +76,8 @@ class Repository:
     def item(self, run_id, settings, row, nf, stage, message='', invoice=None):
         if self.account and self.account != (settings.user, settings.carrier):
             raise RuntimeError('A conta do item difere da conta bloqueada para esta execução.')
-        self.assert_lock()
+        if not self.account:
+            self.assert_lock()
         values = invoice.values if invoice else {}
         self.query('''INSERT INTO lg_pod_itens
             (execucao_id,portal_user,transportador,pod_id,arquivo,nf,serie,chave_nota,

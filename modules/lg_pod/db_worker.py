@@ -28,6 +28,10 @@ def safe_error_message(exc):
     return message.replace('\n', ' ')[:400]
 
 
+class MutationRecoveryRequired(RuntimeError):
+    """Lock recuperado, mas nenhuma mutação pode começar antes da reconciliação."""
+
+
 class DatabaseWorker:
     def __init__(self, factory, lock_name, interval=5.0, timeout=150.0, *, account=None):
         if interval <= 0 or timeout <= 0:
@@ -112,9 +116,10 @@ class DatabaseWorker:
     def _run(self):
         conn, locked, pending = None, False, None
         execution_id = baseline = None
+        fenced = False
 
         def recover(exc, operation, *, item_pod=None):
-            nonlocal conn, locked
+            nonlocal conn, locked, fenced
             if not locked or execution_id is None or error_code(exc) != 2013 or self.stopping.is_set():
                 raise exc
             # PyMySQL pode já ter fechado o socket ao reportar 2013.
@@ -139,13 +144,15 @@ class DatabaseWorker:
                     WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
                     LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes')
             else:
-                # Só a chamada síncrona de registro de um item pode reconciliar
-                # a própria intenção. Keepalive/assert jamais entram aqui.
+                # A escrita de auditoria só pode reconciliar a própria intenção.
+                # Keepalive/assert mantêm a barreira até a resolução.
                 pending_intent = self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
                     WHERE execucao_id=%s AND pod_id<>%s
                     AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO') LIMIT 1""",
                     (execution_id, item_pod), one=True, operation='verificar_outras_intencoes')
-            if pending_intent:
+            if pending_intent and item_pod is None:
+                fenced = True
+            elif pending_intent:
                 raise RuntimeError('Mutação do portal pendente; confira o item antes de retomar.') from None
             if self.stopping.is_set():
                 raise exc
@@ -162,9 +169,20 @@ class DatabaseWorker:
             if not locked or run_id != execution_id or self.account != (user, carrier):
                 raise RuntimeError('Registro de item sem execução/conta ativa.')
             try:
+                self._verify(conn, 'assert_lock')
+            except OperationalError as exc:
+                recover(exc, 'assert_lock_item', item_pod=pod_id)
+            if fenced:
+                other = self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                    WHERE execucao_id=%s AND pod_id<>%s
+                    AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO') LIMIT 1""",
+                    (execution_id, pod_id), one=True, operation='verificar_outras_intencoes')
+                if other or stage in {'MAPEAMENTO_SOLICITADO', 'ENVIO_SOLICITADO'}:
+                    raise RuntimeError('Reconciliação pendente; nova intenção bloqueada.')
+            try:
                 before = item_snapshot(run_id, pod_id)
             except OperationalError as exc:
-                recover(exc, 'reconciliar_item')
+                recover(exc, 'reconciliar_item', item_pod=pod_id)
                 before = item_snapshot(run_id, pod_id)
             if before and (before['portal_user'], before['transportador'], before['arquivo']) != (user, carrier, filename):
                 raise RuntimeError('Identidade do item no banco diverge da escrita solicitada.')
@@ -233,10 +251,27 @@ class DatabaseWorker:
                     if not locked:
                         raise RuntimeError('Bloqueio de execução não adquirido.')
                     verify('assert_lock')
+                    if fenced:
+                        unresolved = self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                            WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
+                            LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes')
+                        if unresolved:
+                            pending.set_exception(MutationRecoveryRequired('Mutação do portal pendente; reconciliação necessária.'))
+                            pending = None
+                            continue
+                        fenced = False
                     result = None
                 elif operation == 'item' and active_run == execution_id and execution_id is not None:
                     result = write_item(sql, params)
+                    if fenced and params[9] not in {'MAPEAMENTO_SOLICITADO', 'ENVIO_SOLICITADO'}:
+                        fenced = bool(self._sql(conn, """SELECT 1 AS ok FROM lg_pod_itens
+                            WHERE execucao_id=%s AND etapa IN ('MAPEAMENTO_SOLICITADO','ENVIO_SOLICITADO')
+                            LIMIT 1""", (execution_id,), one=True, operation='verificar_intencoes_pendentes'))
                 else:
+                    if operation == 'item':
+                        if not locked or fenced:
+                            raise RuntimeError('Registro de item sem bloqueio válido.')
+                        verify('assert_lock')
                     try:
                         result = self._sql(conn, sql, params, one, operation=operation)
                     except OperationalError as exc:

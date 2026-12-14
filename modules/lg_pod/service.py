@@ -5,7 +5,7 @@ import threading
 import uuid
 from .config import validate_period, Settings
 from .repository import Repository
-from .db_worker import error_code, safe_error_message
+from .db_worker import MutationRecoveryRequired, error_code, safe_error_message
 from .portal import COVERAGE_WARNING, PaginationChanged, Portal, RecoverablePortalError
 from .parser import eligibility, invoice_from_filename, Row
 
@@ -39,8 +39,8 @@ def read_with_reconnect(repo, portal, action, *args):
         return action(*args)
 
 
-def mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, *, approval=False):
-    before_post = getattr(portal, 'mutation_attempted', None) is False
+def mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, *, approval=False, before_dispatch=False):
+    before_post = before_dispatch or getattr(portal, 'mutation_attempted', None) is False
     operation = 'Envio' if approval else 'Mapeamento'
     if before_post:
         stage = 'MAPEADO' if approval else 'ERRO_CONSULTA'
@@ -56,7 +56,7 @@ def mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, 
     except Exception as journal_exc:
         logger.error('LG POD: falha ao registrar item: %s', failure_detail(journal_exc, settings))
         raise RuntimeError(message + ' Não foi possível atualizar o item no banco.') from exc
-    if isinstance(exc, RecoverablePortalError):
+    if isinstance(exc, (RecoverablePortalError, MutationRecoveryRequired)):
         # O comprovante está isolado de forma durável. Mesmo que o portal
         # ainda mostre MAPPED ou PENDING, não repetir a alteração incerta.
         restore_session(repo, portal)
@@ -217,7 +217,12 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
                     continue
                 repo.item(run_id, settings, current, nf, 'MAPEAMENTO_SOLICITADO',
                           'Intenção registrada antes de clicar em Mapear.', invoice)
-                repo.assert_lock()
+                try:
+                    repo.assert_lock()
+                except MutationRecoveryRequired as exc:
+                    mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, before_dispatch=True)
+                    problems = True
+                    continue
                 try:
                     message = portal.map(current, invoice)
                 except PaginationChanged as exc:
@@ -247,7 +252,12 @@ def process(repo, portal, run_id, settings, start, end, dry_run, progress=lambda
                     continue
             repo.item(run_id, settings, current, nf, 'ENVIO_SOLICITADO',
                       'Intenção registrada antes de enviar para aprovação.', invoice)
-            repo.assert_lock()
+            try:
+                repo.assert_lock()
+            except MutationRecoveryRequired as exc:
+                mutation_failure(repo, portal, run_id, settings, current, nf, invoice, exc, approval=True, before_dispatch=True)
+                problems = True
+                continue
             try:
                 message = portal.approve(current)
             except Exception as exc:
