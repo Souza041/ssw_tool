@@ -8,7 +8,7 @@ from pathlib import Path
 from modules.local_agent.windows_credentials import default_config_path
 
 
-DEFAULTS = {"theme": "system", "nexus_connection": "corporate", "custom_proxy": "",
+DEFAULTS = {"theme": "system", "nexus_connection": "auto", "custom_proxy": "",
             "ssw_connection": "corporate", "autostart": True, "notifications": True,
             "start_minimized": False, "dismissed_version": ""}
 

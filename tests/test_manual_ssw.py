@@ -519,7 +519,7 @@ def test_debitos_entra_no_catalogo_sem_conceder_acesso_automatico(nexus, monkeyp
 
     monkeypatch.setenv(flag, "true")
     available = http.get("/admin/agent-manager")
-    assert available.status_code == 200 and f'value="{task}"' in available.text
+    assert available.status_code == 200 and 'action="/admin/agent-access/permissions"' not in available.text
     csrf = re.search(r'name="csrf" value="([^"]+)"', available.text)[1]
     assert "allowlist" in http.post("/debitos", data=data, files=files).json()["detail"]
     assert nexus.repo.list_jobs() == []

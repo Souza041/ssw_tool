@@ -200,10 +200,11 @@ def load_config(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("Configuração local inválida.")
     required = {"server_url", "agent_id", "token_dpapi", "tasks"}
-    optional = {"identity", "expires_at"}
+    optional = {"identity", "expires_at", "registration_pending"}
     if (not required <= set(raw) or not set(raw) <= required | optional
             or not isinstance(raw["tasks"], list)
             or ("identity" in raw and not isinstance(raw["identity"], str))
-            or ("expires_at" in raw and not isinstance(raw["expires_at"], str))):
+            or ("expires_at" in raw and not isinstance(raw["expires_at"], str))
+            or ("registration_pending" in raw and type(raw["registration_pending"]) is not bool)):
         raise ValueError("Configuração local incompleta.")
     return raw

@@ -310,6 +310,21 @@ class LocalAgentRepository:
                     created_at TEXT NOT NULL,
                     disabled_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS local_agent_registration_key (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    salt TEXT NOT NULL, key_hash TEXT NOT NULL,
+                    rotated_at TEXT NOT NULL, rotated_by TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_agent_registration_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL, occurred_at TEXT NOT NULL, succeeded INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_agent_registration_attempts
+                    ON local_agent_registration_attempts(source,occurred_at);
+                CREATE TABLE IF NOT EXISTS local_agent_provisional_devices (
+                    agent_id TEXT PRIMARY KEY REFERENCES local_agent_credentials(agent_id),
+                    source TEXT NOT NULL, created_at TEXT NOT NULL, bound_at TEXT
+                );
                 CREATE TABLE IF NOT EXISTS local_agent_login_flows (
                     request_id TEXT PRIMARY KEY,
                     code_challenge TEXT NOT NULL,
@@ -1281,6 +1296,17 @@ class LocalAgentRepository:
         identity = self._identity_key(identity_key)
         timestamp = utc_text(utc_now()) if disabled else None
         with self._transaction(immediate=True) as db:
+            known = db.execute("""
+                SELECT 1 FROM local_agent_identity_permissions WHERE identity_key=?
+            """, (identity,)).fetchone()
+            if known is None:
+                return False
+            # Contas legadas podem ter vínculos sem linha em nexus_accounts.
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_nexus_accounts
+                    (identity_key,password_hash,created_at,disabled_at)
+                VALUES (?, '', ?, NULL)
+            """, (identity, utc_text(utc_now())))
             result = db.execute("""
                 UPDATE local_agent_nexus_accounts SET disabled_at=? WHERE identity_key=?
             """, (timestamp, identity))
@@ -1310,6 +1336,136 @@ class LocalAgentRepository:
         if active:
             raise RuntimeError("Aguarde a conclusão da tarefa antes de sair.")
         return self.revoke_agent(agent_id)
+
+    def rotate_registration_key(self, *, actor: str) -> str:
+        """Retorna o segredo uma única vez; apenas sal e hash ficam no banco."""
+        key = secrets.token_urlsafe(48)
+        salt = secrets.token_hex(16)
+        digest = hashlib.scrypt(key.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
+        with self._transaction(immediate=True) as db:
+            db.execute("""
+                INSERT INTO local_agent_registration_key(id,salt,key_hash,rotated_at,rotated_by)
+                VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    salt=excluded.salt,key_hash=excluded.key_hash,
+                    rotated_at=excluded.rotated_at,rotated_by=excluded.rotated_by
+            """, (salt, digest, utc_text(utc_now()), actor[:120]))
+            db.execute("""
+                INSERT INTO local_agent_access_audit
+                    (occurred_at,identity_key,agent_id,actor,action)
+                VALUES (?, 'rod/*', NULL, ?, 'rotate-registration-key')
+            """, (utc_text(utc_now()), actor[:120]))
+        return key
+
+    def registration_key_configured(self) -> bool:
+        with self._connect() as db:
+            return db.execute("SELECT 1 FROM local_agent_registration_key WHERE id=1").fetchone() is not None
+
+    def register_device(self, *, key: str, machine_name: str, source: str) -> dict[str, str]:
+        machine = re.sub(r"[^A-Za-z0-9._-]", "-", str(machine_name).strip())[:64] or "windows"
+        source = str(source or "unknown")[:80]
+        now = utc_now()
+        with self._transaction(immediate=True) as db:
+            since_minute = utc_text(now - timedelta(minutes=1))
+            since_hour = utc_text(now - timedelta(hours=1))
+            if db.execute("SELECT COUNT(*) FROM local_agent_registration_attempts WHERE source=? AND occurred_at>=?",
+                          (source, since_minute)).fetchone()[0] >= 5:
+                raise BootstrapRateLimitError("Limite de cadastro atingido.")
+            if db.execute("SELECT COUNT(*) FROM local_agent_registration_attempts WHERE occurred_at>=?",
+                          (since_hour,)).fetchone()[0] >= 100:
+                raise BootstrapRateLimitError("Limite de cadastro atingido.")
+            row = db.execute("SELECT salt,key_hash FROM local_agent_registration_key WHERE id=1").fetchone()
+            supplied = hashlib.scrypt(str(key).encode(), salt=bytes.fromhex(row["salt"]),
+                                      n=2**14, r=8, p=1).hex() if row and 32 <= len(str(key)) <= 512 else ""
+            valid = bool(row and secrets.compare_digest(supplied, row["key_hash"]))
+            db.execute("INSERT INTO local_agent_registration_attempts(source,occurred_at,succeeded) VALUES (?,?,?)",
+                       (source, utc_text(now), int(valid)))
+            if valid:
+                agent = "windows-" + secrets.token_hex(12)
+                token = secrets.token_urlsafe(48)
+                db.execute("""
+                    INSERT INTO local_agent_credentials(agent_id,token_hash,tasks_json,machine_name,created_at)
+                    VALUES (?,?,?,?,?)
+                """, (agent, hashlib.sha256(token.encode()).hexdigest(), "[]", machine, utc_text(now)))
+                db.execute("""
+                    INSERT INTO local_agent_provisional_devices(agent_id,source,created_at)
+                    VALUES (?,?,?)
+                """, (agent, source, utc_text(now)))
+                db.execute("""
+                    INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
+                    VALUES (?, 'rod/*', ?, 'registration-key', 'register-provisional')
+                """, (utc_text(now), agent))
+        if not valid:
+            raise PermissionError("Chave de cadastro inválida.")
+        return {"agent_id": agent, "token": token}
+
+    def provisional_agent(self, *, agent_id: str, token: str) -> bool:
+        supplied = hashlib.sha256(str(token).encode()).hexdigest()
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT c.token_hash FROM local_agent_credentials c
+                JOIN local_agent_provisional_devices p ON p.agent_id=c.agent_id
+                WHERE c.agent_id=? AND c.revoked_at IS NULL AND p.bound_at IS NULL
+            """, (agent_id,)).fetchone()
+        return bool(row and secrets.compare_digest(supplied, row["token_hash"]))
+
+    def provisional_agent_id(self, agent_id: str) -> bool:
+        with self._connect() as db:
+            return db.execute("""
+                SELECT 1 FROM local_agent_provisional_devices p
+                JOIN local_agent_credentials c ON c.agent_id=p.agent_id
+                WHERE p.agent_id=? AND p.bound_at IS NULL AND c.revoked_at IS NULL
+            """, (agent_id,)).fetchone() is not None
+
+    def touch_provisional_agent(self, agent_id: str) -> None:
+        now = utc_text(utc_now())
+        with self._transaction(immediate=True) as db:
+            if db.execute("""
+                SELECT 1 FROM local_agent_provisional_devices p
+                JOIN local_agent_credentials c ON c.agent_id=p.agent_id
+                WHERE p.agent_id=? AND p.bound_at IS NULL AND c.revoked_at IS NULL
+            """, (agent_id,)).fetchone() is None:
+                return
+            db.execute("""
+                INSERT INTO local_agent_agents(agent_id,capabilities_json,first_seen_at,last_seen_at)
+                VALUES (?, '[]', ?, ?) ON CONFLICT(agent_id) DO UPDATE SET last_seen_at=excluded.last_seen_at
+            """, (agent_id, now, now))
+
+    def bind_provisional_agent(self, *, agent_id: str, token_identity: str,
+                               ceiling: frozenset[str]) -> bool:
+        identity = self._identity_key(token_identity)
+        if not identity.startswith("rod/"):
+            raise PermissionError("Identidade SSW fora do domínio autorizado.")
+        now = utc_text(utc_now())
+        with self._transaction(immediate=True) as db:
+            provisional = db.execute("""
+                SELECT 1 FROM local_agent_provisional_devices p
+                JOIN local_agent_credentials c ON c.agent_id=p.agent_id
+                WHERE p.agent_id=? AND p.bound_at IS NULL AND c.revoked_at IS NULL
+            """, (agent_id,)).fetchone()
+            if provisional is None:
+                return False
+            account = db.execute("SELECT disabled_at FROM local_agent_nexus_accounts WHERE identity_key=?",
+                                 (identity,)).fetchone()
+            if account and account["disabled_at"]:
+                raise PermissionError("Acesso da identidade bloqueado.")
+            policy = db.execute("SELECT tasks_json FROM local_agent_identity_permissions WHERE identity_key=?",
+                                (identity,)).fetchone()
+            tasks = (frozenset(json.loads(policy["tasks_json"])) & ceiling) if policy else ceiling
+            stored = json.dumps(sorted(tasks))
+            db.execute("UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id=?", (stored, agent_id))
+            db.execute("""
+                INSERT OR IGNORE INTO local_agent_identity_permissions(identity_key,tasks_json,updated_at)
+                VALUES (?,?,?)
+            """, (identity, stored, now))
+            db.execute("""
+                INSERT INTO local_agent_identity_agents(identity_key,agent_id,created_at) VALUES (?,?,?)
+            """, (identity, agent_id, now))
+            db.execute("UPDATE local_agent_provisional_devices SET bound_at=? WHERE agent_id=?", (now, agent_id))
+            db.execute("""
+                INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
+                VALUES (?,?,?,?, 'bind-after-ssw-auth')
+            """, (now, identity, agent_id, "ssw-auth"))
+        return True
 
     def request_enrollment(self, *, usuario, machine_name, token, source):
         identity = self._identity_key(f"rod/{usuario}")
@@ -1369,10 +1525,13 @@ class LocalAgentRepository:
             agents = db.execute("""
                 SELECT c.agent_id, c.machine_name, c.revoked_at, c.tasks_json,
                        COALESCE(m.identity_key,b.identity_key) AS identity_key,
+                       n.disabled_at,
                        a.last_seen_at, a.capabilities_json, a.agent_version, a.permission_ack
                 FROM local_agent_credentials c
                 LEFT JOIN local_agent_identity_agents m ON m.agent_id=c.agent_id
                 LEFT JOIN local_agent_user_bindings b ON b.agent_id=c.agent_id
+                LEFT JOIN local_agent_nexus_accounts n
+                    ON n.identity_key=COALESCE(m.identity_key,b.identity_key)
                 LEFT JOIN local_agent_agents a ON a.agent_id=c.agent_id
                 ORDER BY c.created_at DESC LIMIT 200
             """).fetchall()
@@ -1395,6 +1554,7 @@ class LocalAgentRepository:
             WHERE c.agent_id=? AND c.revoked_at IS NULL
               AND (c.expires_at IS NULL OR c.expires_at>=?)
               AND (m.agent_id IS NOT NULL OR b.agent_id IS NOT NULL)
+              AND COALESCE(m.identity_key,b.identity_key) LIKE 'rod/%'
               AND (a.identity_key IS NULL OR a.disabled_at IS NULL)
         """, (agent_id, utc_text(utc_now()))).fetchone()
 
@@ -1539,6 +1699,14 @@ class LocalAgentRepository:
             rows = db.execute("""
                 SELECT occurred_at,identity_key,agent_id,actor,action
                 FROM local_agent_access_audit ORDER BY id DESC LIMIT 100
+            """).fetchall()
+        return [dict(row) for row in rows]
+
+    def registration_audit(self) -> list[dict[str, Any]]:
+        with self._connect() as db:
+            rows = db.execute("""
+                SELECT source,occurred_at,succeeded FROM local_agent_registration_attempts
+                ORDER BY id DESC LIMIT 100
             """).fetchall()
         return [dict(row) for row in rows]
 

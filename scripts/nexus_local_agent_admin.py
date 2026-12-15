@@ -1,4 +1,4 @@
-"""Administração local na VPS: emite pareamento temporário e revoga agentes."""
+"""Administração local na VPS: chave corporativa e revogação de agentes."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ def main() -> int:
     parser.add_argument("--env-file", type=Path, default=Path("/etc/nexus/local-agent.env"))
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--pair", metavar="DOMINIO/USUARIO")
+    action.add_argument("--rotate-registration-key", action="store_true")
     action.add_argument("--revoke", metavar="AGENT_ID")
     args = parser.parse_args()
     load_private_environment(args.env_file, project_root=PROJECT_ROOT)
@@ -32,9 +33,16 @@ def main() -> int:
         max_result_bytes=settings.max_result_bytes,
         max_log_bytes=settings.max_log_bytes,
     )
+    if args.rotate_registration_key:
+        if not settings.pairing_enabled:
+            parser.error("NEXUS_LOCAL_AGENT_PAIRING_ENABLED está desativado.")
+        print(repository.rotate_registration_key(actor="vps-admin"))
+        return 0
     if args.pair:
         if not settings.pairing_enabled:
             parser.error("NEXUS_LOCAL_AGENT_PAIRING_ENABLED está desativado.")
+        if repository.registration_key_configured():
+            parser.error("O pareamento por código foi substituído pela chave corporativa.")
         code = repository.create_pairing(
             identity_key=args.pair,
             tasks=initial_individual_grants(settings),

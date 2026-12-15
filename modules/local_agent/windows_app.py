@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import sys
 import threading
+import time
 import urllib.request
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
@@ -30,6 +31,21 @@ from modules.local_agent.windows_credentials import (
 
 OFFICIAL_SERVER = "https://nexus.rodobrastransp.com.br"
 PROXY_STATUS = "Proxy: use Configurar proxy"
+
+
+def _nexus_proxy_with_credentials(server: str) -> str:
+    if not server:
+        return server
+    try:
+        credentials = read_proxy_credentials(server)
+    except (OSError, RuntimeError, ValueError):
+        credentials = None
+    if not credentials:
+        return server
+    username, password = credentials
+    parsed = urlsplit(server)
+    netloc = f"{quote(username, safe='')}:{quote(password, safe='')}@{parsed.netloc}"
+    return urlunsplit((parsed.scheme, netloc, "", "", ""))
 
 
 def _configure_logging() -> Path:
@@ -71,15 +87,16 @@ def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
     """Usa proxy do usuário Windows ou PROXY_* privado, sem registrar credenciais."""
     session = requests.Session()
     from modules.local_agent.desktop_prefs import load as load_desktop_prefs
-    mode = load_desktop_prefs()["nexus_connection"]
+    preferences = load_desktop_prefs()
+    mode = preferences["nexus_connection"]
     if mode == "direct":
         session.trust_env = False
         return session
     if mode == "custom":
         from modules.local_agent.windows_proxy import proxy_url
-        explicit = proxy_url(load_desktop_prefs()["custom_proxy"])
+        explicit = proxy_url(preferences["custom_proxy"])
         session.trust_env = False
-        session.proxies = {"http": explicit, "https": explicit}
+        session.proxies = {"http": explicit, "https": _nexus_proxy_with_credentials(explicit)}
         return session
     detected_proxies = urllib.request.getproxies()
     session.proxies.update({
@@ -99,20 +116,22 @@ def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
                 or parsed.query or parsed.fragment or any(c.isspace() for c in explicit)):
             raise ValueError("Proxy Nexus inválido.")
         session.trust_env = False
-        session.proxies = {"http": explicit, "https": explicit}
+        session.proxies = {"http": explicit, "https": _nexus_proxy_with_credentials(explicit)}
         return session
-    from modules.local_agent.windows_proxy import WPAD_ABSENT, resolve_pac
+    from modules.local_agent.windows_proxy import ProxyResolutionError, WPAD_ABSENT, resolve_pac
     automatic = resolve_pac(server_url)
     if automatic is WPAD_ABSENT:
         logging.getLogger(__name__).info("Nexus proxy mode: WPAD_UNAVAILABLE")
         if session.proxies or os.getenv("PROXY_SERVER", "").strip():
             automatic = None
+        elif mode == "corporate":
+            raise ProxyResolutionError("Proxy corporativo indisponível nesta rede.")
         else:
             session.trust_env = False
             return session
     if automatic is not None:
         session.trust_env = False
-        session.proxies = {"http": automatic, "https": automatic} if automatic else {}
+        session.proxies = {"http": automatic, "https": _nexus_proxy_with_credentials(automatic)} if automatic else {}
         logging.getLogger(__name__).info("Nexus proxy mode: %s", "PAC" if automatic else "DIRECT_WPAD_ABSENT")
         return session
     server = os.getenv("PROXY_SERVER", "").strip().rstrip("/")
@@ -141,6 +160,8 @@ def _proxy_session(server_url: str = OFFICIAL_SERVER) -> requests.Session:
             netloc = f"{quote(username, safe='')}:{quote(password, safe='')}@{parsed.netloc}"
         proxy_url = urlunsplit((parsed.scheme, netloc, "", "", ""))
         session.proxies.update({"http": server if managed else proxy_url, "https": proxy_url})
+    if mode == "corporate" and not session.proxies.get("https"):
+        raise ProxyResolutionError("Proxy corporativo indisponível nesta rede.")
     return session
 
 
@@ -167,71 +188,84 @@ def pair(server_url: str, code: str, config_path: Path) -> dict:
 
 
 def _interactive_pair(config_path: Path) -> dict:
-    import secrets
-    from PySide6.QtCore import QObject, QEventLoop, Signal, QTimer
-    from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QProgressDialog
-    from modules.local_agent.windows_proxy import ProxyResolutionError
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import (QApplication, QDialog, QFormLayout, QLabel,
+                                   QLineEdit, QPushButton, QVBoxLayout)
 
-    app = QApplication.instance() or QApplication([])
-    usuario, accepted = QInputDialog.getText(None, "Nexus Local Agent", "Usuário SSW (ROD):")
-    if not accepted or not usuario.strip():
-        raise RuntimeError("Pareamento cancelado.")
+    QApplication.instance() or QApplication([])
 
-    class EnrollmentSignals(QObject):
-        reference = Signal(str)
+    class Signals(QObject):
         completed = Signal(object)
-        failed = Signal(object)
+        failed = Signal(str)
 
-    signals = EnrollmentSignals()
-    loop = QEventLoop()
+    dialog = QDialog()
+    dialog.setWindowTitle("Nexus Local Agent · cadastrar dispositivo")
+    dialog.setMinimumWidth(440)
+    layout = QVBoxLayout(dialog)
+    layout.addWidget(QLabel("Informe a chave corporativa de cadastro uma única vez.\n"
+                            "Após o cadastro, entre no Nexus com seu usuário SSW Rodobras."))
+    form = QFormLayout()
+    key_input = QLineEdit()
+    key_input.setEchoMode(QLineEdit.Password)
+    form.addRow("Chave corporativa", key_input)
+    layout.addLayout(form)
+    status = QLabel("Aguardando cadastro. A interface permanece disponível sem internet.")
+    status.setWordWrap(True)
+    layout.addWidget(status)
+    button = QPushButton("Cadastrar dispositivo")
+    layout.addWidget(button)
+    proxy_button = QPushButton("Configurar credenciais do proxy")
+    proxy_button.clicked.connect(lambda: _proxy_configuration_dialog(parent=dialog))
+    layout.addWidget(proxy_button)
+    signals = Signals()
     result = {}
-    progress = QProgressDialog("Solicitando autorização…", "", 0, 0)
-    progress.setCancelButton(None)
-    progress.setWindowTitle("Nexus Local Agent")
-    progress.show()
 
-    def on_reference(ref):
-        progress.setLabelText("Aguardando aprovação da TI…")
-        QMessageBox.information(progress, "Nexus Local Agent", "Informe esta referência à TI para aprovação:\n" + ref)
-
-    def on_completed(config):
+    def completed(config):
         result["config"] = config
-        loop.quit()
+        dialog.accept()
 
-    def on_failed(exc):
-        result["error"] = exc
-        loop.quit()
+    def failed(message):
+        status.setText(message)
+        button.setEnabled(True)
 
-    signals.reference.connect(on_reference)
-    signals.completed.connect(on_completed)
-    signals.failed.connect(on_failed)
+    signals.completed.connect(completed)
+    signals.failed.connect(failed)
 
-    def enroll():
-        try:
-            token = secrets.token_urlsafe(48)
-            session = _proxy_session()
-            response = session.post(OFFICIAL_SERVER + "/api/local-agent/v1/enrollment",
-                                    json={"usuario": usuario.strip(), "machine_name": (platform.node() or "windows")[:64],
-                                          "token": token}, timeout=30)
-            response.raise_for_status()
-            ref = response.json()["id"]
-            pending = config_path.with_name("enrollment.json")
-            save_config(pending, {"id": ref, "proof_dpapi": protect_token(token)})
-            signals.reference.emit(ref)
-            signals.completed.emit(_finish_enrollment(config_path, pending, session))
-        except Exception as exc:
-            signals.failed.emit(exc)
+    def submit():
+        key = key_input.text().strip()
+        if len(key) < 32:
+            status.setText("Informe a chave corporativa completa.")
+            return
+        button.setEnabled(False)
+        status.setText("Conectando ao Nexus…")
+        key_input.clear()
 
-    worker = threading.Thread(target=enroll, name="nexus-enrollment", daemon=True)
-    QTimer.singleShot(0, worker.start)
-    loop.exec()
-    progress.close()
-    if "error" in result:
-        exc = result["error"]
-        detail = str(exc) if isinstance(exc, ProxyResolutionError) else "Confira a rede e consulte a TI."
-        logging.getLogger(__name__).warning("Enrollment failed: %s", detail)
-        QMessageBox.critical(None, "Nexus Local Agent", "Falha na autorização. " + detail)
-        raise exc
+        def work():
+            try:
+                with _proxy_session() as session:
+                    response = session.post(
+                        OFFICIAL_SERVER + "/api/local-agent/v1/register-device",
+                        json={"key": key, "machine_name": (platform.node() or "windows")[:64]},
+                        timeout=15,
+                    )
+                    if response.status_code != 201:
+                        signals.failed.emit("Cadastro indisponível ou chave inválida (HTTP %s)." % response.status_code)
+                        return
+                    payload = response.json()
+                    config = {"server_url": OFFICIAL_SERVER, "agent_id": str(payload["agent_id"]),
+                              "token_dpapi": protect_token(str(payload["token"])),
+                              "tasks": [], "registration_pending": True}
+                    save_config(config_path, config)
+                    signals.completed.emit(config)
+            except Exception as exc:
+                log_failure("cadastro_dispositivo", exc, target=logging.getLogger(__name__))
+                signals.failed.emit("Nexus indisponível. Verifique a rede e tente novamente.")
+
+        threading.Thread(target=work, name="nexus-registration", daemon=True).start()
+
+    button.clicked.connect(submit)
+    if dialog.exec() != QDialog.Accepted:
+        raise RuntimeError("Cadastro de dispositivo cancelado.")
     return result["config"]
 
 
@@ -251,8 +285,7 @@ def _finish_enrollment(config_path, pending, session, root=None):
             pending.unlink()
             return config
         if result["state"] not in {"PENDING","APPROVED"}:
-            pending.unlink()
-            raise RuntimeError("Solicitação encerrada pela TI ou expirada.")
+            raise RuntimeError("Solicitação antiga expirada. Use a chave corporativa para cadastrar este dispositivo.")
         time.sleep(5)
     raise RuntimeError("Prazo de autorização encerrado.")
 
@@ -354,7 +387,7 @@ def _prepare_individual_proxy(*, interactive: bool) -> bool:
 
 
 class AgentRuntime:
-    def __init__(self) -> None:
+    def __init__(self, *, defer_network: bool = False) -> None:
         from modules.local_agent.config import INDIVIDUAL_AGENT_VERSION, INDIVIDUAL_TASKS
 
         settings = load_executor_settings()
@@ -362,8 +395,12 @@ class AgentRuntime:
         register_builtin_handlers(registry)
         register_ssw_handlers(registry, supported_tasks=INDIVIDUAL_TASKS - {"system.ping"})
         self.stop_event = threading.Event()
+        self.network_changed = threading.Event()
+        self.ssw_network_changed = threading.Event()
+        self.ssw_network_changed.set()
         self.client = AgentClient(
-            settings, session=_proxy_session(settings.server_url), agent_version=INDIVIDUAL_AGENT_VERSION,
+            settings, session=requests.Session() if defer_network else _proxy_session(settings.server_url),
+            agent_version=INDIVIDUAL_AGENT_VERSION,
         )
         self.current_task = None
         self.current_context = None
@@ -374,6 +411,7 @@ class AgentRuntime:
         self.poll_seconds = settings.poll_seconds
         self.identity = os.getenv("NEXUS_LOCAL_AGENT_IDENTITY", "")
         self.status = "Conectando"
+        self.pending_registration = False
 
     def _on_event(self, state, task, context):
         from datetime import datetime, timezone
@@ -392,24 +430,61 @@ class AgentRuntime:
             self.current_task = self.current_context = None
 
     def run(self, update_status=None) -> None:
+        last_network_check = 0.0
         while not self.stop_event.is_set():
             previous_status = self.status
             try:
+                ssw_changed = getattr(self, "ssw_network_changed", None)
+                if ssw_changed is not None and ssw_changed.is_set():
+                    self.remote_auth.proxy_needs_configuration = not _prepare_individual_proxy(interactive=False)
+                    ssw_changed.clear()
+                changed = getattr(self, "network_changed", None)
+                now = time.monotonic()
+                if changed is not None and (changed.is_set() or now - last_network_check >= 30):
+                    session = _proxy_session(self.client.settings.server_url)
+                    old_session = self.client.session
+                    self.client.session = session
+                    if old_session is not session:
+                        old_session.close()
+                    last_network_check = now
+                    changed.clear()
                 worked = self.remote_auth.run_once()
                 if not worked and not self.stop_event.is_set():
                     worked = self.executor.run_once()
-                self.status = PROXY_STATUS if self.remote_auth.proxy_needs_configuration else "Conectado"
+                    if self.pending_registration and self.client.permission_revision is not None:
+                        try:
+                            response = self.client.session.get(
+                                self.client.settings.server_url + "/api/local-agent/v1/me",
+                                headers=self.client.headers, timeout=15)
+                            response.raise_for_status()
+                            identity = response.json().get("identity")
+                            if isinstance(identity, str) and identity.startswith("rod/"):
+                                self.identity = identity
+                                config = load_config(self.config_path)
+                                config.pop("registration_pending", None)
+                                config["identity"] = identity
+                                save_config(self.config_path, config)
+                                self.pending_registration = False
+                        except (OSError, ValueError, requests.RequestException):
+                            logging.getLogger(__name__).warning("Não foi possível atualizar a identidade local.")
+                self.status = (PROXY_STATUS if self.remote_auth.proxy_needs_configuration else
+                               "Aguardando login SSW" if self.pending_registration else "Conectado")
             except (AgentProtocolError, RemoteAuthError, requests.RequestException) as exc:
                 log_failure("poll", exc, target=logging.getLogger(__name__))
+                if getattr(self, "network_changed", None) is not None:
+                    self.network_changed.set()
                 worked = False
                 detail = str(exc)
-                self.status = ("Sessão expirada" if "HTTP 401" in detail else
+                self.status = ("Aguardando login SSW" if self.pending_registration and "HTTP 401" in detail else
+                               "Sessão expirada" if "HTTP 401" in detail else
                                "Acesso revogado" if "HTTP 403" in detail else
                                "Muitas solicitações" if "HTTP 429" in detail else
                                "Conflito de sessão" if "HTTP 409" in detail else
                                "Desconectado")
             except Exception:
                 logging.getLogger(__name__).warning("Agent runtime failed")
+                if getattr(self, "network_changed", None) is not None:
+                    self.network_changed.set()
                 worked = False
                 self.status = "Atenção necessária"
             if update_status is not None and self.status != previous_status and not self.stop_event.is_set():
@@ -528,35 +603,27 @@ def main() -> int:
             except RuntimeError:
                 return 1
     elif args.config.with_name("enrollment.json").is_file():
-        try:
-            config = _finish_enrollment(args.config, args.config.with_name("enrollment.json"), _proxy_session())
-        except Exception as exc:
-            from modules.local_agent.windows_proxy import ProxyResolutionError
-            if not args.once and isinstance(exc, ProxyResolutionError):
-                from PySide6.QtWidgets import QMessageBox
-                logging.getLogger(__name__).warning("Enrollment proxy failed: %s", exc)
-                QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
-            raise
+        if args.once:
+            raise RuntimeError("Cadastro antigo pendente; abra a interface para usar a chave corporativa.")
+        config = _interactive_pair(args.config)
     else:
         try:
             config = _interactive_pair(args.config)
         except RuntimeError:
             return 1
     _apply_config(config)
-    proxy_ready = _prepare_individual_proxy(interactive=False)
     try:
-        runtime = AgentRuntime()
+        runtime = AgentRuntime(defer_network=not args.once)
         runtime.config_path = args.config
+        runtime.pending_registration = bool(config.get("registration_pending"))
     except Exception as exc:
         from modules.local_agent.windows_proxy import ProxyResolutionError
         if not args.once and isinstance(exc, ProxyResolutionError):
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(None, "Diagnóstico de conexão Nexus", str(exc))
         raise
-    runtime.remote_auth.proxy_needs_configuration = not proxy_ready
-    if not proxy_ready:
-        runtime.status = PROXY_STATUS
     if args.once:
+        runtime.remote_auth.proxy_needs_configuration = not _prepare_individual_proxy(interactive=False)
         runtime.remote_auth.run_once() or runtime.executor.run_once()
         return 0
     from modules.local_agent.desktop import run_desktop

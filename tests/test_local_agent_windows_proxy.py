@@ -23,6 +23,73 @@ def test_residential_wpad_absent_uses_direct_without_corporate_fallback(monkeypa
     assert session.proxies == {}
 
 
+def test_corporate_mode_requires_a_proxy_when_wpad_is_absent(monkeypatch, tmp_path):
+    from modules.local_agent import desktop_prefs
+    monkeypatch.setattr(desktop_prefs, "load", lambda: {**desktop_prefs.DEFAULTS, "nexus_connection": "corporate"})
+    monkeypatch.setattr(windows_app, "default_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.delenv("PROXY_SERVER", raising=False)
+    monkeypatch.setattr(windows_app.urllib.request, "getproxies", lambda: {})
+    monkeypatch.setattr(windows_proxy, "resolve_pac", lambda _: windows_proxy.WPAD_ABSENT)
+    with pytest.raises(windows_proxy.ProxyResolutionError):
+        windows_app._proxy_session()
+
+
+def test_direct_mode_skips_proxy_discovery(monkeypatch):
+    from modules.local_agent import desktop_prefs
+    monkeypatch.setattr(desktop_prefs, "load", lambda: {**desktop_prefs.DEFAULTS, "nexus_connection": "direct"})
+    monkeypatch.setattr(windows_proxy, "resolve_pac", lambda _: pytest.fail("PAC usado em modo direto"))
+    monkeypatch.setattr(windows_app.urllib.request, "getproxies", lambda: pytest.fail("proxy consultado"))
+    session = windows_app._proxy_session()
+    assert not session.trust_env and session.proxies == {}
+
+
+def test_pac_uses_existing_proxy_credentials_without_exposing_them(monkeypatch, tmp_path):
+    monkeypatch.setattr(windows_app, "default_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.setattr(windows_proxy, "resolve_pac", lambda _: "http://proxy.invalid:3128")
+    monkeypatch.setattr(windows_app, "read_proxy_credentials", lambda _: ("corporate-user", "private password"))
+    session = windows_app._proxy_session()
+    assert session.proxies["https"] == "http://corporate-user:private%20password@proxy.invalid:3128"
+    assert "private password" not in str(session.headers)
+
+
+def test_network_change_rebuilds_nexus_session_on_worker(monkeypatch):
+    from threading import Event
+    sessions = []
+
+    def new_session(_url):
+        session = Mock()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(windows_app, "_proxy_session", new_session)
+    runtime = object.__new__(windows_app.AgentRuntime)
+    runtime.stop_event = Event()
+    runtime.network_changed = Event()
+    runtime.status = "Conectando"
+    runtime.pending_registration = False
+    runtime.poll_seconds = 0
+    previous = Mock()
+    runtime.client = SimpleNamespace(settings=SimpleNamespace(server_url="https://nexus.invalid"),
+                                     session=previous, permission_revision=None)
+    runtime.remote_auth = SimpleNamespace(run_once=lambda: False, proxy_needs_configuration=False)
+    calls = []
+
+    def run_once():
+        calls.append(True)
+        if len(calls) == 1:
+            runtime.network_changed.set()
+        else:
+            runtime.stop_event.set()
+        return False
+
+    runtime.executor = SimpleNamespace(run_once=run_once)
+    runtime.run()
+    assert len(sessions) == 2
+    previous.close.assert_called_once()
+    sessions[0].close.assert_called_once()
+    assert runtime.client.session is sessions[1]
+
+
 @pytest.mark.parametrize('error,pac,static', [(12166, None, None), (12180, 'http://pac.invalid', None),
                                                (12180, None, 'proxy.invalid:8080')])
 def test_explicit_or_broken_proxy_policy_stays_fail_closed(error, pac, static):

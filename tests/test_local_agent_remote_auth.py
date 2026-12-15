@@ -36,11 +36,10 @@ def test_claim_exports_only_expected_identity_and_never_credentials():
         "unidade": "CWB",
         "session_binding": BINDING,
     }
-    serialized = repr(claimed).lower()
-    assert "senha" not in serialized
-    assert "password" not in serialized
-    assert "cookie" not in serialized
-    assert "cpf" not in serialized
+    # Tokens aleatórios podem conter essas sequências por acaso; o contrato
+    # impede campos sensíveis, não substrings dentro de valores opacos.
+    keys = set(claimed) | set(claimed["identity"])
+    assert not keys & {"senha", "password", "cookie", "cpf"}
 
 
 def test_completion_is_single_use_bound_to_agent_and_session():

@@ -180,8 +180,8 @@ class AgentWindow(QMainWindow):
         self.theme.currentIndexChanged.connect(self._save_settings)
         form.addRow("Tema", self.theme)
         self.connection = QComboBox()
-        self.connection.addItems(["Proxy corporativo", "Conexão direta", "Proxy personalizado"])
-        self.connection.setCurrentIndex({"corporate": 0, "direct": 1, "custom": 2}.get(self.prefs["nexus_connection"], 0))
+        self.connection.addItems(["Automático", "Conexão direta", "Proxy corporativo", "Proxy personalizado"])
+        self.connection.setCurrentIndex({"auto": 0, "direct": 1, "corporate": 2, "custom": 3}.get(self.prefs["nexus_connection"], 0))
         self.connection.currentIndexChanged.connect(self._save_settings)
         form.addRow("Conexão Nexus", self.connection)
         from PySide6.QtWidgets import QLineEdit
@@ -238,7 +238,7 @@ class AgentWindow(QMainWindow):
     def _save_settings(self, *_):
         from modules.local_agent.windows_proxy import proxy_url
         from modules.local_agent.desktop_prefs import set_autostart
-        mode = ("corporate", "direct", "custom")[self.connection.currentIndex()]
+        mode = ("auto", "direct", "corporate", "custom")[self.connection.currentIndex()]
         if mode == "custom":
             try:
                 proxy_url(self.custom_proxy.text())
@@ -252,13 +252,18 @@ class AgentWindow(QMainWindow):
                           notifications=self.notifications.isChecked())
         save(self.prefs)
         set_autostart(self.prefs["autostart"])
+        if hasattr(self.runtime, "network_changed"):
+            self.runtime.network_changed.set()
+        if hasattr(self.runtime, "ssw_network_changed"):
+            self.runtime.ssw_network_changed.set()
         self._apply_theme()
-        self.diagnostic_label.setText("Configuração salva. Reinicie para aplicar a conexão Nexus.")
+        self.diagnostic_label.setText("Configuração salva. A conexão Nexus será atualizada automaticamente.")
 
     def _configure_ssw_proxy(self):
         from modules.local_agent.windows_app import _proxy_configuration_dialog
         if _proxy_configuration_dialog(updated=True, parent=self):
-            self.runtime.remote_auth.proxy_needs_configuration = False
+            if hasattr(self.runtime, "ssw_network_changed"):
+                self.runtime.ssw_network_changed.set()
 
     def _apply_theme(self):
         theme = self.prefs["theme"]
@@ -283,6 +288,7 @@ class AgentWindow(QMainWindow):
     def refresh(self):
         status = self.runtime.status
         self.status.setText("Estado: " + status)
+        self.identity.setText("Identidade SSW: " + (self.runtime.identity or "Indisponível"))
         permissions = self.runtime.client.permissions
         self.permissions.setText("Automações autorizadas: " +
                                  (", ".join(permissions) if permissions else "Nenhuma ou indisponível"))

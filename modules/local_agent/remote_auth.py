@@ -215,12 +215,14 @@ class RemoteAuthBroker:
             self._pending[request_id] = pending
             return request_id
 
-    def claim(self, *, agent_id: str) -> dict[str, Any] | None:
+    def claim(self, *, agent_id: str, require_target: bool = False) -> dict[str, Any] | None:
         now = time.monotonic()
         with self._lock:
             self._cleanup(now)
             for pending in self._pending.values():
                 if pending.state != "PENDING":
+                    continue
+                if require_target and pending.target_agent_id != agent_id:
                     continue
                 if pending.target_agent_id is not None and not hmac.compare_digest(
                     pending.target_agent_id, agent_id

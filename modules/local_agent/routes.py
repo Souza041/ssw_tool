@@ -147,6 +147,12 @@ class PairingRedeemRequest(BaseModel):
     machine_name: str = Field(min_length=1, max_length=64)
 
 
+class DeviceRegistrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(min_length=32, max_length=512)
+    machine_name: str = Field(min_length=1, max_length=64)
+
+
 def _settings() -> ServerSettings:
     try:
         settings = load_server_settings()
@@ -470,6 +476,10 @@ def _remote_auth_agent(
     if not settings.remote_auth_enabled:
         raise HTTPException(status_code=503, detail="Autenticação remota desativada.")
     repository = _repository(settings)
+    token = authorization[7:] if authorization.startswith("Bearer ") else ""
+    if repository.provisional_agent(agent_id=x_nexus_agent_id, token=token):
+        secret = repository.dynamic_agent_proof_secret(x_nexus_agent_id)
+        return settings, x_nexus_agent_id, secret
     agent_id, _ = _agent(settings, repository, x_nexus_agent_id, authorization)
     static_authorized = set(settings.remote_auth_bindings.values())
     if settings.remote_auth_agent_id:
@@ -486,8 +496,12 @@ def _remote_auth_claim_impl(
     x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     authorization: str = Header("", alias="Authorization"),
 ):
-    _, agent_id, _ = _remote_auth_agent(x_nexus_agent_id, authorization)
-    return {"request": broker.claim(agent_id=agent_id)}
+    settings, agent_id, _ = _remote_auth_agent(x_nexus_agent_id, authorization)
+    repository = _repository(settings)
+    provisional = repository.provisional_agent_id(agent_id)
+    if provisional:
+        repository.touch_provisional_agent(agent_id)
+    return {"request": broker.claim(agent_id=agent_id, require_target=provisional)}
 
 
 @router.post("/api/local-agent/v1/remote-auth/claim")
@@ -540,6 +554,8 @@ def redeem_pairing(body: PairingRedeemRequest):
     settings = _settings()
     if not settings.pairing_enabled:
         raise HTTPException(status_code=503, detail="Pareamento de agentes desativado.")
+    if _repository(settings).registration_key_configured():
+        raise HTTPException(status_code=410, detail="Use a chave corporativa de cadastro.")
     try:
         result = _repository(settings).redeem_pairing(
             code=body.code,
@@ -551,6 +567,24 @@ def redeem_pairing(body: PairingRedeemRequest):
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return result
+
+
+@router.post("/api/local-agent/v1/register-device", status_code=201)
+def register_device(body: DeviceRegistrationRequest, request: Request):
+    settings = _settings()
+    if not settings.pairing_enabled:
+        raise HTTPException(503, "Cadastro de dispositivos desativado.")
+    try:
+        result = _repository(settings).register_device(
+            key=body.key, machine_name=body.machine_name,
+            source=request.client.host if request.client else "unknown",
+        )
+    except BootstrapRateLimitError:
+        raise HTTPException(429, "Limite temporário de cadastro atingido.") from None
+    except PermissionError:
+        raise HTTPException(401, "Chave de cadastro inválida.") from None
+    return Response(content=json.dumps(result), media_type="application/json",
+                    status_code=201, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/local-agent/v1/bootstrap/system-ping", status_code=202)
@@ -784,6 +818,8 @@ def enrollment_request(body: EnrollmentRequest, request: Request):
     settings = _settings()
     if not settings.pairing_enabled:
         raise HTTPException(503, "Pareamento desativado.")
+    if _repository(settings).registration_key_configured():
+        raise HTTPException(410, "Use a chave corporativa de cadastro.")
     try:
         ref = _repository(settings).request_enrollment(usuario=body.usuario, machine_name=body.machine_name, token=body.token, source=request.client.host if request.client else "unknown")
     except (ValueError, RuntimeError):
@@ -811,7 +847,7 @@ def agent_manager(request: Request):
     from modules.local_agent.contracts import permission_revision
     from modules.local_agent.repository import utc_text, utc_now
     settings, repo = _admin(request)
-    requests, agents = repo.enrollment_overview()
+    _, agents = repo.enrollment_overview()
     users = repo.identity_access_overview()
     ceiling = individual_permission_ceiling(settings)
     for agent in agents:
@@ -821,7 +857,11 @@ def agent_manager(request: Request):
         agent["permissions"] = sorted(grants & ceiling) if agent["identity_key"] and not agent["revoked_at"] else []
         agent["grantable"] = sorted(ceiling - grants)
         agent["removable"] = sorted(grants & INDIVIDUAL_TASKS)
-        if not agent["online"]:
+        if agent["revoked_at"]:
+            agent["sync"] = "Revogado"
+        elif agent["disabled_at"]:
+            agent["sync"] = "Bloqueado"
+        elif not agent["online"]:
             agent["sync"] = "Offline" if not agent["revoked_at"] else "Revogado"
         elif agent["agent_version"] is None:
             agent["sync"] = "Agente legado"
@@ -832,13 +872,22 @@ def agent_manager(request: Request):
     return Jinja2Templates(directory="web/templates").TemplateResponse(
         request, "agent_manager.html", {
             "is_admin": True, "users": users, "agents": agents,
-            "requests": [item for item in requests if item["state"] == "PENDING" and item["expires_at"] >= utc_text(utc_now())],
-            "grantable_tasks": sorted(ceiling),
             "permission_audit": repo.permission_audit(), "access_audit": repo.access_audit(),
+            "registration_audit": repo.registration_audit(),
             "now": utc_text(utc_now()),
             "csrf": request.session.setdefault("local_agent_csrf", secrets.token_urlsafe(32)),
         },
     )
+
+
+@router.post("/admin/agent-access/registration-key")
+def rotate_registration_key(request: Request, csrf: str = Form(...)):
+    _, repo = _admin(request)
+    _csrf(request, csrf)
+    actor = obter_client(request)
+    key = repo.rotate_registration_key(actor=f"{actor.dominio}/{actor.usuario}")
+    return Response(content=json.dumps({"key": key}), media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @router.post("/admin/agent-access/permissions")
@@ -973,6 +1022,8 @@ def agent_manager_decision(request: Request, ref: str = Form(...), action: str =
     from fastapi.responses import RedirectResponse
     settings, repo = _admin(request)
     _csrf(request, csrf)
+    if action in {"approve", "reject"} and repo.registration_key_configured():
+        raise HTTPException(410, "Fila de aprovações encerrada.")
     if not settings.pairing_enabled or action not in {"approve","reject","revoke"}:
         raise HTTPException(409, "Ação indisponível.")
     try:

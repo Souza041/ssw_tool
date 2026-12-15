@@ -145,6 +145,9 @@ def login_run(
             from modules.local_agent.remote_auth import RemoteIdentity, broker
             from modules.local_agent.repository import LocalAgentRepository
 
+            if dominio.strip().casefold() != "rod":
+                raise PermissionError("Acesso restrito ao domínio Rodobras.")
+
             settings = load_server_settings()
             repository = LocalAgentRepository(
                 settings.database_path,
@@ -152,9 +155,12 @@ def login_run(
                 max_result_bytes=settings.max_result_bytes,
                 max_log_bytes=settings.max_log_bytes,
             )
+            provisional = False
             eligible_agents = repository.bound_agents(dominio=dominio, usuario=usuario)
             if agent_id:
-                if agent_id not in eligible_agents:
+                provisional = (dominio.strip().casefold() == "rod"
+                               and repository.provisional_agent_id(agent_id))
+                if agent_id not in eligible_agents and not provisional:
                     raise PermissionError("Agente de destino não pertence a esta identidade.")
             elif len(eligible_agents) == 1:
                 agent_id = eligible_agents[0]
@@ -186,6 +192,13 @@ def login_run(
             )
             if not result.accepted:
                 raise PermissionError("O agente Windows nao confirmou a autenticacao SSW.")
+            if provisional:
+                from modules.local_agent.delegation import individual_permission_ceiling
+                if not repository.bind_provisional_agent(
+                    agent_id=result.agent_id, token_identity=f"{result.dominio}/{result.usuario}",
+                    ceiling=individual_permission_ceiling(settings),
+                ):
+                    raise PermissionError("Dispositivo não está disponível para vínculo.")
             client = RemoteAuthenticatedClient(
                 dominio=result.dominio,
                 usuario=result.usuario,

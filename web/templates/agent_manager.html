@@ -6,18 +6,27 @@
 {% set suspended = users|selectattr('disabled_at')|list|length %}
 {% set online = agents|selectattr('online')|list|length %}
 <div class="am-page" data-am-title="Nexus Access Center">
-  {{ center_header('Nexus Access Center', 'Gerencie permissões por identidade e autorize os dispositivos que podem usar o Nexus.', 'access') }}
+  {{ center_header('Nexus Access Center', 'Gerencie usuários e dispositivos registrados.', 'access') }}
 
   <dl class="am-stats" aria-label="Indicadores de acesso">
     {{ metric('Identidades', users|length, 'Com acesso cadastrado') }}
     {{ metric('Agentes online', online, 'Com comunicação recente') }}
-    {{ metric('Pareamentos pendentes', requests|length, 'Aguardando decisão') }}
+    {{ metric('Dispositivos', agents|length, 'Registrados') }}
     {{ metric('Acessos suspensos', suspended, 'Identidades com acesso bloqueado') }}
   </dl>
 
+  <section class="am-section" aria-labelledby="am-registration-title">
+    <h2 id="am-registration-title">Cadastro de dispositivos</h2>
+    <p>A chave corporativa é exibida apenas ao girá-la. A rotação não revoga dispositivos registrados.</p>
+    <form action="/admin/agent-access/registration-key" method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="am-button am-destructive" type="submit">Gerar nova chave corporativa</button>
+    </form>
+  </section>
+
   <section class="am-section" aria-labelledby="am-users-title">
     <div class="am-section-head">
-      <div><h2 id="am-users-title">Identidades e permissões</h2><p>As permissões valem para todos os dispositivos autorizados da identidade.</p></div>
+      <div><h2 id="am-users-title">Usuários</h2><p>As ferramentas disponíveis seguem o perfil e os bloqueios da identidade.</p></div>
     </div>
     <div class="am-card-grid">
       {% for user in users %}
@@ -51,16 +60,9 @@
           </ul>
           {% else %}<p>Nenhuma permissão concedida.</p>{% endif %}
         </div>
-        <form class="am-access-form" action="/admin/agent-access/permissions" method="post">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <input type="hidden" name="identity" value="{{ user.identity_key }}">
-          <label class="am-field">Automação
-            <select name="task">{% for task in grantable_tasks %}<option value="{{ task }}" title="{{ task }}">{{ task_names.get(task, task) }}</option>{% endfor %}</select>
-          </label>
-          <div class="am-actions">
-            <button class="am-button am-primary" name="action" value="grant" type="submit">Conceder</button>
-            <button class="am-button" name="action" value="remove" type="submit">Remover</button>
-          </div>
+        <form class="am-account-form" action="/admin/agent-access/account" method="post">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
+          <button class="am-button {{ 'am-destructive' if not user.disabled_at }}" name="action" value="{{ 'enable' if user.disabled_at else 'disable' }}" type="submit">{{ 'Desbloquear' if user.disabled_at else 'Bloquear' }}</button>
         </form>
       </article>
       {% else %}<p class="am-panel am-empty">Nenhuma identidade cadastrada.</p>{% endfor %}
@@ -70,59 +72,25 @@
   <section class="am-section am-stack" aria-labelledby="am-management-title">
     <div class="am-section-head"><div><h2 id="am-management-title">Dispositivos e auditoria</h2></div></div>
     <details class="am-panel am-accordion">
-      {{ disclosure('Solicitações de pareamento', '↗', requests|length) }}
-      <div class="am-details-body">
-        <p>Confirme a identidade SSW com a pessoa solicitante antes de autorizar este computador.</p>
-        <div class="am-table-wrap" role="region" aria-label="Solicitações de pareamento" tabindex="0">
-          <table class="am-table am-responsive-table">
-            <thead><tr><th scope="col">Identidade informada</th><th scope="col">Computador</th><th scope="col">Referência</th><th scope="col">Solicitado em</th><th scope="col">Ação</th></tr></thead>
-            <tbody>{% for item in requests %}
-              <tr><td data-label="Identidade">{{ item.identity_key }}</td><td data-label="Computador">{{ item.machine_name }}</td>
-                <td data-label="Referência"><code>{{ item.id }}</code></td><td data-label="Solicitado em">{{ date_time(item.created_at) }}</td>
-                <td data-label="Ação">
-                  <form class="am-actions" action="/admin/agent-manager/decision" method="post">
-                    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="ref" value="{{ item.id }}">
-                    <button class="am-button am-primary" name="action" value="approve" type="submit">Autorizar</button>
-                    <button class="am-button am-destructive" name="action" value="reject" type="submit">Recusar</button>
-                  </form>
-                </td></tr>
-              {% else %}<tr><td colspan="5" class="am-table-empty">Nenhuma solicitação pendente.</td></tr>{% endfor %}</tbody>
-          </table>
-        </div>
-      </div>
-    </details>
-    <details class="am-panel am-accordion">
-      {{ disclosure('Sessões e agentes', '▣', agents|length) }}
+      {{ disclosure('Dispositivos registrados', '▣', agents|length) }}
       <div class="am-details-body">
         <p>Agentes legados continuam válidos durante a transição.</p>
         <div class="am-table-wrap" role="region" aria-label="Sessões e agentes" tabindex="0">
           <table class="am-table am-responsive-table">
-            <thead><tr><th scope="col">Identidade</th><th scope="col">Computador</th><th scope="col">Versão</th><th scope="col">Último contato</th><th scope="col">Estado</th><th scope="col">Ação</th></tr></thead>
+            <thead><tr><th scope="col">Usuário vinculado</th><th scope="col">Dispositivo</th><th scope="col">Versão</th><th scope="col">Último acesso</th><th scope="col">Conectividade</th><th scope="col">Status</th><th scope="col">Ação</th></tr></thead>
             <tbody>{% for agent in agents %}
               <tr><td data-label="Identidade">{{ agent.identity_key or 'Indisponível' }}</td><td data-label="Computador">{{ agent.machine_name }}</td>
-                <td data-label="Versão">{{ agent.agent_version or 'Legado' }}</td><td data-label="Último contato">{{ date_time(agent.last_seen_at) }}</td>
+                <td data-label="Versão">{{ agent.agent_version or 'Legado' }}</td><td data-label="Último acesso">{{ date_time(agent.last_seen_at) }}</td>
+                <td data-label="Conectividade">{{ 'Online' if agent.online else 'Offline' }}</td>
                 <td data-label="Estado"><span class="am-badge {{ 'am-danger' if agent.revoked_at else 'am-good' if agent.sync == 'Sincronizado' else 'am-pending' if agent.online else 'am-neutral' }}">{{ agent.sync }}</span></td>
                 <td data-label="Ação">{% if not agent.revoked_at %}
                   <form action="/admin/agent-access/revoke" method="post">
                     <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="agent_id" value="{{ agent.agent_id }}">
                     <button class="am-button am-destructive" type="submit">Revogar sessão</button>
                   </form>{% else %}<span class="am-muted">—</span>{% endif %}</td></tr>
-              {% else %}<tr><td colspan="6" class="am-table-empty">Nenhum agente cadastrado.</td></tr>{% endfor %}</tbody>
+              {% else %}<tr><td colspan="7" class="am-table-empty">Nenhum agente cadastrado.</td></tr>{% endfor %}</tbody>
           </table>
         </div>
-      </div>
-    </details>
-    <details class="am-panel am-accordion">
-      {{ disclosure('Suspensões legadas', '◉') }}
-      <div class="am-details-body">
-        <p>Controles para identidades registradas na migração anterior.</p>
-        {% for user in users if user.has_account %}
-        <form class="am-account-form" action="/admin/agent-access/account" method="post">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
-          <span>{{ user.identity_key }}</span>
-          <button class="am-button {{ 'am-destructive' if not user.disabled_at }}" name="action" value="{{ 'enable' if user.disabled_at else 'disable' }}" type="submit">{{ 'Reativar' if user.disabled_at else 'Suspender' }}</button>
-        </form>
-        {% else %}<p class="am-empty">Nenhuma conta legada cadastrada.</p>{% endfor %}
       </div>
     </details>
     <details class="am-panel am-accordion">
@@ -149,6 +117,20 @@
               <tr><td data-label="Quando">{{ date_time(entry.occurred_at) }}</td><td data-label="Identidade">{{ entry.identity_key }}</td><td data-label="Agente">{{ entry.agent_id or '—' }}</td>
                 <td data-label="Administrador">{{ entry.actor }}</td><td data-label="Ação">{{ entry.action }}</td></tr>
               {% else %}<tr><td colspan="5" class="am-table-empty">Nenhum registro de acesso.</td></tr>{% endfor %}</tbody>
+          </table>
+        </div>
+      </div>
+    </details>
+    <details class="am-panel am-accordion">
+      {{ disclosure('Histórico de cadastros', '≡') }}
+      <div class="am-details-body">
+        <div class="am-table-wrap am-audit" role="region" aria-label="Histórico de cadastros" tabindex="0">
+          <table class="am-table am-responsive-table">
+            <thead><tr><th scope="col">Quando</th><th scope="col">Origem</th><th scope="col">Resultado</th></tr></thead>
+            <tbody>{% for entry in registration_audit %}
+              <tr><td data-label="Quando">{{ date_time(entry.occurred_at) }}</td><td data-label="Origem">{{ entry.source }}</td>
+                <td data-label="Resultado">{{ 'Aceito' if entry.succeeded else 'Recusado' }}</td></tr>
+              {% else %}<tr><td colspan="3" class="am-table-empty">Nenhum cadastro registrado.</td></tr>{% endfor %}</tbody>
           </table>
         </div>
       </div>
