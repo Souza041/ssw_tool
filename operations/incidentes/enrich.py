@@ -145,7 +145,7 @@ def enriquecer_base_com_op101(
                     if checkpoint:
                         try:
                             checkpoint.save(ctrc, historico)
-                        except (OSError, ValueError, RuntimeError) as exc:
+                        except (OSError, TypeError, ValueError, RuntimeError) as exc:
                             log_failure("op101_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
                     falhas_consecutivas = 0
                 historicos_cache[ctrc] = historico

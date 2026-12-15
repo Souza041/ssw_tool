@@ -1,4 +1,6 @@
 from collections import Counter
+from datetime import datetime
+import json
 import os
 from types import SimpleNamespace
 from uuid import uuid4
@@ -11,10 +13,49 @@ import requests
 from modules.local_agent import windows_app
 from operations.incidentes import enrich, xml_enricher
 from operations.incidentes.checkpoint import OP101Checkpoint, XMLCheckpoint
+from operations.incidentes.op101_history import OP101History
 
 
 def record(ctrc):
     return {"ctrc": ctrc, "ocorrencias": [], "ultima_ocorrencia": None, "sequencial": "1"}
+
+
+def test_checkpoint_round_trips_parser_datetimes_without_default_str(tmp_path):
+    checkpoint = OP101Checkpoint(tmp_path, ("agent", "rod", "alice", "CWB", "start", "end"))
+    parsed = datetime(2026, 12, 14, 10, 20, 30)
+    occurrence = OP101History.mapear_ocorrencia(
+        object.__new__(OP101History),
+        {"f0": "14/12/26 10:20:30", "f3": "14/12/26 10:20:30", "f5": "99 - TESTE"},
+    )
+    assert occurrence["inclusao_dt"] == parsed
+    result = {**record("VIP523730-1"), "ocorrencias": [occurrence],
+              "ultimo_registro": occurrence, "ultima_ocorrencia": occurrence}
+
+    # Implementação anterior de checkpoint.save(): json.dumps(record).
+    with pytest.raises(TypeError) as failure:
+        json.dumps(result, ensure_ascii=False)
+    assert "datetime" in str(failure.value)
+
+    checkpoint.save("VIP523730-1", result)
+    restored = checkpoint.load("VIP523730-1")
+
+    assert restored["ocorrencias"][0]["inclusao_dt"] == parsed
+    assert restored["ocorrencias"][0]["data_hora_dt"] == parsed
+    assert isinstance(restored["ocorrencias"][0]["data_hora_dt"], datetime)
+    with pytest.raises(TypeError):
+        checkpoint.save("VIP523730-1", {**result, "unexpected": object()})
+
+
+def test_checkpoint_serialization_failure_does_not_interrupt_op101(tmp_path, monkeypatch):
+    checkpoint = OP101Checkpoint(tmp_path, ("scope",))
+    monkeypatch.setattr(checkpoint, "save", lambda *_: (_ for _ in ()).throw(TypeError("unsupported")))
+    result = enrich.enriquecer_base_com_op101(
+        pd.DataFrame({"CTRC": ["VIP523730-1"]}),
+        SimpleNamespace(consultar_historico=lambda **_: record("VIP523730-1")),
+        checkpoint=checkpoint,
+    )
+    assert result["STATUS_OP101"].tolist() == ["OK"]
+    assert not result.attrs["op101_interrompida"]
 
 
 def test_1540_rows_resume_with_duplicate_ctrcs_and_second_read_pass(tmp_path):

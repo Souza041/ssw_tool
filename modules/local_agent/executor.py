@@ -206,26 +206,34 @@ class AgentClient:
     def upload_gce_report(self, job_id: str, lease_token: str, kind: str, content: bytes) -> None:
         if not 0 < len(content) <= GCE_MAX_REPORT_BYTES:
             raise ValueError("Relatório GCE vazio ou acima do limite.")
-        try:
-            response = self.session.put(
-                f"{self.settings.server_url}/api/local-agent/v1/gce-reports/{job_id}/{kind}",
-                headers={
-                    **self.headers, "Content-Type": "application/octet-stream",
-                    "X-Nexus-Lease": lease_token,
-                    "X-Nexus-SHA256": hashlib.sha256(content).hexdigest(),
-                },
-                data=content, timeout=max(60, self.settings.request_timeout_seconds),
-                allow_redirects=False,
-            )
-            if response.status_code != 204:
-                raise AgentProtocolError("A VPS rejeitou a transferência do relatório GCE.",
-                                         endpoint="/api/local-agent/v1/gce-reports/{job_id}/{kind}",
-                                         job_id=job_id, category="proxy" if response.status_code == 407 else "http",
-                                         status=response.status_code)
-        except requests.RequestException as exc:
-            raise AgentProtocolError("Falha de comunicação durante a transferência GCE.",
-                                     endpoint="/api/local-agent/v1/gce-reports/{job_id}/{kind}",
-                                     category=failure_category(exc), job_id=job_id) from exc
+        endpoint = "/api/local-agent/v1/gce-reports/{job_id}/{kind}"
+        for attempt in range(3):
+            try:
+                response = self.session.put(
+                    f"{self.settings.server_url}/api/local-agent/v1/gce-reports/{job_id}/{kind}",
+                    headers={
+                        **self.headers, "Content-Type": "application/octet-stream",
+                        "X-Nexus-Lease": lease_token,
+                        "X-Nexus-SHA256": hashlib.sha256(content).hexdigest(),
+                    },
+                    data=content, timeout=max(60, self.settings.request_timeout_seconds),
+                    allow_redirects=False,
+                )
+            except requests.RequestException as exc:
+                error = AgentProtocolError("Falha de comunicação durante a transferência GCE.",
+                                           endpoint=endpoint, category=failure_category(exc),
+                                           job_id=job_id)
+                error.__cause__ = exc
+            else:
+                if response.status_code == 204:
+                    return
+                error = AgentProtocolError("A VPS rejeitou a transferência do relatório GCE.",
+                                           endpoint=endpoint, job_id=job_id,
+                                           category="proxy" if response.status_code == 407 else "http",
+                                           status=response.status_code)
+            if attempt == 2 or not error.transient:
+                raise error
+            time.sleep(0.5 * (attempt + 1))
 
     def remote_auth_complete(
         self,

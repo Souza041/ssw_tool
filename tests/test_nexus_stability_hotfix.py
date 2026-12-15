@@ -161,6 +161,25 @@ def test_heartbeat_continues_after_one_op930_transient_error():
     assert len(calls) == 2 and not context.cancelled()
 
 
+def test_gce_upload_retries_503_without_reexecuting_handler(monkeypatch):
+    responses = []
+
+    def put(*_args, **_kwargs):
+        response = requests.Response()
+        response.status_code = 503 if len(responses) < 2 else 204
+        responses.append(response.status_code)
+        return response
+
+    monkeypatch.setattr(executor.time, "sleep", lambda _: None)
+    client = executor.AgentClient(
+        SimpleNamespace(server_url="https://example.invalid", token="token", agent_id="agent",
+                        request_timeout_seconds=15),
+        SimpleNamespace(put=put),
+    )
+    client.upload_gce_report("job", "lease", "resultado", b"report")
+    assert responses == [503, 503, 204]
+
+
 def test_op101_only_retries_failed_read(monkeypatch):
     monkeypatch.setattr("operations.incidentes.op101_history.time.sleep", lambda _: None)
     calls = []

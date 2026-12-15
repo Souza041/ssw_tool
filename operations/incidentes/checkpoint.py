@@ -9,7 +9,35 @@ from pathlib import Path
 import tempfile
 import time
 import zlib
+from datetime import datetime
 from zipfile import BadZipFile, ZipFile
+
+
+_DATETIME_FIELDS = {"inclusao_dt", "data_hora_dt"}
+
+
+def _checkpoint_value(value, *, field=None):
+    """Converte somente os datetimes conhecidos do contrato OP101 para JSON."""
+    if field in _DATETIME_FIELDS and isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {key: _checkpoint_value(item, field=key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_checkpoint_value(item) for item in value]
+    return value
+
+
+def _restore_checkpoint_value(value, *, field=None):
+    if field in _DATETIME_FIELDS and isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if isinstance(value, dict):
+        return {key: _restore_checkpoint_value(item, field=key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_restore_checkpoint_value(item) for item in value]
+    return value
 
 
 class OP101Checkpoint:
@@ -40,7 +68,7 @@ class OP101Checkpoint:
                 from modules.local_agent.windows_credentials import unprotect_token
 
                 data = unprotect_token(data)
-            record = json.loads(data)
+            record = _restore_checkpoint_value(json.loads(data))
         except FileNotFoundError:
             return None
         except (OSError, ValueError, RuntimeError) as exc:
@@ -56,7 +84,9 @@ class OP101Checkpoint:
         return None
 
     def save(self, ctrc, record):
-        data = json.dumps(record, ensure_ascii=False)
+        # Não use default=str: tipos inesperados precisam continuar visíveis como
+        # defeito, em vez de serem persistidos com perda silenciosa de semântica.
+        data = json.dumps(_checkpoint_value(record), ensure_ascii=False)
         if os.name == "nt":
             from modules.local_agent.windows_credentials import protect_token
 
