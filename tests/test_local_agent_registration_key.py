@@ -11,6 +11,8 @@ from modules.local_agent.repository import BootstrapRateLimitError, LocalAgentRe
 def test_registration_is_provisional_until_ssw_identity_is_confirmed(tmp_path):
     repo = LocalAgentRepository(tmp_path / "agent.sqlite3")
     key = repo.rotate_registration_key(actor="rod/admin")
+    with repo._connect() as db:
+        assert key not in str(db.execute("SELECT * FROM local_agent_registration_key").fetchone())
     device = repo.register_device(key=key, machine_name="home-pc", source="home")
     agent_id, token = device["agent_id"], device["token"]
     assert repo.provisional_agent(agent_id=agent_id, token=token)
@@ -81,6 +83,7 @@ def test_registration_api_cannot_claim_operations_before_ssw_binding(tmp_path, m
                          json={"key": key, "machine_name": "home-pc"})
     assert issued.status_code == 201 and issued.headers["cache-control"] == "no-store"
     device = issued.json()
+    assert key not in issued.text and "key" not in device
     headers = {"Authorization": "Bearer " + device["token"], "X-Nexus-Agent-Id": device["agent_id"]}
     assert client.post("/api/local-agent/v1/claim", headers=headers,
                        json={"capabilities": ["system.ping"]}).status_code == 401

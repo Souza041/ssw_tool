@@ -1,0 +1,11 @@
+{
+  "version": "0.2.16",
+  "sha256": "230758dffce8451debf55960ee2dd90012ee20984a4e81a7a12fc37e826036c8",
+  "size": 375785606,
+  "published_at": null,
+  "changelog": "# Nexus Local Agent 0.2.16\n\n- Corrige a serialização de datas nos checkpoints OP101/OP930 e preserva a retomada após falhas transitórias.\n- Repete o envio de relatórios em erros HTTP transitórios, sem repetir a automação concluída.\n- Cadastra novos dispositivos com chave corporativa rotativa, token individual provisório e vínculo após autenticação SSW.\n- Aplica automaticamente o perfil operacional, mantendo bloqueios, revogações, auditoria e restrições administrativas.\n- Simplifica o Access Center e oferece conexão Nexus automática, direta ou corporativa, com reconexão ao mudar de rede.\n- Abre a interface mesmo sem internet e conserva tokens DPAPI, proxy, checkpoints, agendamentos e instalações existentes.\n",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}
