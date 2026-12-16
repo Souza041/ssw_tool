@@ -74,6 +74,71 @@ valores orçamentários. O XLSX original não é persistido no servidor.
    para análise e restaurar o backup consistente com serviço parado; reconciliar
    sessões, tokens e jobs criados depois do backup antes de reabrir a fila.
 
+Exemplo executável para o checkout e serviço documentados da VPS, **somente na
+janela aprovada**. Substituir `COMMIT_APROVADO` pelo hash do commit final e
+confirmar o caminho do Python e banco no host antes da execução:
+
+```bash
+set -eu
+cd /home/automacao/bots/ssw_tool
+release_commit=COMMIT_APROVADO
+python=/home/automacao/venv/bin/python
+git merge-base --is-ancestor 7267308 "$release_commit"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 7267308)"
+test -z "$(git status --porcelain)"
+supervisorctl stop ssw_web
+mkdir -p /var/lib/nexus/backup
+chmod 0700 /var/lib/nexus/backup
+"$python" - <<'PY'
+import sqlite3
+from pathlib import Path
+from modules.local_agent.private_env import load_private_environment
+from modules.local_agent.config import load_server_settings
+load_private_environment(Path('/etc/nexus/local-agent.env'), project_root=Path.cwd())
+source = load_server_settings().database_path
+target = Path('/var/lib/nexus/backup/local-agent-before-0217.sqlite3')
+if target.exists():
+    raise SystemExit('Backup já existe; selecionar nome de janela distinto.')
+with sqlite3.connect(source) as db, sqlite3.connect(target) as copy:
+    assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    db.backup(copy)
+    assert copy.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+target.chmod(0o600)
+print('Backup consistente:', target)
+PY
+git merge --ff-only "$release_commit"
+"$python" -m pip install -r requirements.txt
+"$python" - <<'PY'
+import sqlite3
+from pathlib import Path
+from modules.local_agent.private_env import load_private_environment
+from modules.local_agent.config import load_server_settings
+from modules.local_agent.repository import LocalAgentRepository
+from modules.op380_repository import BudgetRuns
+load_private_environment(Path('/etc/nexus/local-agent.env'), project_root=Path.cwd())
+source = load_server_settings().database_path
+repo = LocalAgentRepository(source)
+BudgetRuns(repo)
+with sqlite3.connect(source) as db:
+    assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert {'op380_imports','op380_units','op380_audit',
+            'op380_reservations','op380_confirmed','nexus_web_remote_sessions'} <= names
+    columns = {r[1] for r in db.execute('PRAGMA table_info(local_agent_logs)')}
+    assert 'event_at' in columns
+PY
+supervisorctl start ssw_web
+supervisorctl status ssw_web
+```
+
+O exemplo pressupõe banco, diretório de backup e ambiente virtual existentes.
+Antes de parar o serviço, concluir a drenagem dos jobs e guardar o resultado
+das consultas `QUEUED`/`LEASED`; após iniciar, validar HTTP e permissões com
+contas de teste. O rollback de código usa `git checkout 7267308` apenas com o
+serviço parado; se o banco for restaurado, preservar primeiro uma cópia do
+banco pós-atualização e reconciliar os registros novos. A consulta e prévia
+OP380 podem ser homologadas sem liberar a escrita.
+
 Não executar esse procedimento sem validar caminho do checkout, serviço,
 Python, banco SQLite e configuração privada reais da VPS. Não publicar no
 catálogo antes da homologação do instalador. A liberação de escrita OP380 exige
