@@ -60,6 +60,7 @@ def nexus(tmp_path, monkeypatch, request):
         "NEXUS_LOCAL_AGENT_MAX_PAYLOAD_BYTES": str(4 * 1024 * 1024),
         "NEXUS_SSW_DELEGATION_ENABLED": "true",
         "NEXUS_SSW_DELEGATED_TASKS": ",".join(sorted(MANUAL_SSW_TASKS | {GCE_QUERY_TASK})),
+        "NEXUS_SSW_REMOTE_AUTH_BINDINGS_JSON": "{}",
         "NEXUS_SSW_DEBITOS_ENABLED": "true",
     }
     for key, value in environments.items():
