@@ -24,15 +24,22 @@ MANUAL_SSW_ROUTES = {
     "/incidentes-op930": "ssw.manual.incidentes_op930",
     "/documentos-lg/executar": "ssw.manual.documentos_lg",
     "/api/metricas/refresh": "ssw.manual.metricas_op455",
+    "/op380/simular": "ssw.manual.op380",
 }
 MANUAL_SSW_TASKS = frozenset(MANUAL_SSW_ROUTES.values())
+OP380_TASK = MANUAL_SSW_ROUTES["/op380/simular"]
+OP380_AUTHORIZE = f"{OP380_TASK}.authorize"
+OP380_WRITE = f"{OP380_TASK}.write"
+OP380_SCOPES = frozenset({OP380_AUTHORIZE})
+OP380_QUEUE_SECONDS = 15 * 60
+MANUAL_SSW_ARTIFACT_TASKS = MANUAL_SSW_TASKS - {OP380_TASK}
 MANUAL_ARTIFACT_KIND = "resultado"
 MANUAL_WORKBOOK_MAX_BYTES = 1024 * 1024
 MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
 }) | MANUAL_SSW_TASKS
-INDIVIDUAL_AGENT_VERSION = "0.2.16"
+INDIVIDUAL_AGENT_VERSION = "0.2.17"
 TASK_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,99}$")
 TRUE_VALUES = {"1", "true", "yes", "sim", "on"}
 

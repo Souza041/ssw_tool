@@ -31,6 +31,7 @@ if not QA_MODE:
     from modules.lg_pod.routes import router as lg_pod_router
     from modules.whirlpool.routes import router as whirlpool_router
     from web.documentos_lg import router as documentos_lg_router
+    from web.op380 import router as op380_router
     from modules.ocorrencia_73.scheduler import iniciar_scheduler_ocorrencia_73
     from modules.ocorrencia_73.routes import router as ocorrencia_73_router
     from modules.health_center.routes import router as health_center_router
@@ -125,6 +126,7 @@ if not QA_MODE:
     app.include_router(local_agent_router)
     app.include_router(whirlpool_router)
     app.include_router(documentos_lg_router)
+    app.include_router(op380_router)
 
 @app.on_event("startup")
 def startup_event():

@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import requests
 
-from modules.local_agent.config import ExecutorSettings, GCE_MAX_REPORT_BYTES, GCE_QUERY_TASK, MANUAL_SSW_TASKS
+from modules.local_agent.config import ExecutorSettings, GCE_MAX_REPORT_BYTES, GCE_QUERY_TASK, MANUAL_SSW_ARTIFACT_TASKS
 from modules.local_agent.contracts import checked_log_message, checked_task, permission_revision
 from modules.local_agent.remote_auth import response_proof
 
@@ -420,7 +420,7 @@ class LocalAgentExecutor:
             self.client.upload_gce_report(job_id, lease_token, kind, content)
 
         context = ExecutionContext(
-            log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_TASKS else None,
+            log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_ARTIFACT_TASKS else None,
         )
         context.job_id = job_id
         context.agent_scope = str(getattr(getattr(self.client, "settings", None), "agent_id", ""))

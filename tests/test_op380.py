@@ -1,0 +1,591 @@
+from copy import deepcopy
+from decimal import Decimal
+from io import BytesIO
+import os
+from types import SimpleNamespace
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from openpyxl import Workbook
+import pytest
+from starlette.middleware.sessions import SessionMiddleware
+
+from modules.local_agent.repository import LocalAgentRepository
+from modules.local_agent.config import OP380_AUTHORIZE, OP380_TASK, OP380_WRITE
+from modules.local_agent.delegation import individual_permission_ceiling
+from modules.local_agent.ssw_tasks import validate_ssw_payload
+from modules.op380_repository import BudgetRuns
+from operations.op380 import (
+    MONTHS, TASK, UNITS, captured_form, consult, controlled_preview, encode_captured_form,
+    expected_after_save, import_workbook, same_grid, simulation,
+)
+from web import op380
+
+
+def test_operational_profile_allows_op380_preview_but_never_financial_write(monkeypatch):
+    monkeypatch.setenv("NEXUS_SSW_DELEGATION_ENABLED", "true")
+    monkeypatch.setenv("NEXUS_SSW_DELEGATED_TASKS", OP380_TASK)
+    settings = SimpleNamespace(pairing_enabled=True,
+                               allowed_tasks=frozenset({OP380_TASK, OP380_AUTHORIZE, OP380_WRITE}),
+                               paired_tasks=frozenset({OP380_TASK, OP380_AUTHORIZE, OP380_WRITE}))
+    ceiling = individual_permission_ceiling(settings)
+    assert {OP380_TASK, OP380_AUTHORIZE} <= ceiling
+    assert OP380_WRITE not in ceiling
+
+
+def workbook(invalid=None):
+    book = Workbook()
+    book.remove(book.active)
+    for unit in UNITS:
+        sheet = book.create_sheet(f"{unit} Orç 2027")
+        sheet.append([None] * 9 + [unit])
+        sheet.append(["EVENTO", "DESCRIÇÃO DO EVENTO", *[f"{m}/27 PREV." for m in MONTHS], "JAN/27 REAL"])
+        sheet.append([5701, "Evento", invalid if unit == "CWB" and invalid is not None else 1.005, *([0] * 11), 800])
+    book.create_sheet("Consolidado 2027")
+    out = BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def grid(*, divergent_ids=False):
+    return {"budget": "44", "branch": "2", "year": "27",
+            "rows": [["5701", "Evento", "10,00", *([""] * 11), "9999" if divergent_ids else "5701"],
+                     ["6000", "Outro", "", "0,00", *([""] * 10), "6000"]]}
+
+
+def xml(data, unit="CWB"):
+    rows = "".join("<r>" + "".join(f"<f{i}>{value}</f{i}>" for i, value in enumerate(row)) + "</r>"
+                   for row in data["rows"])
+    return (f'<div class=texto>Unidade:</div><div class=data>{unit}</div>'
+            + '<xml id="xmlsr"><rs>' + rows + '</rs></xml><input name="ano" value="27">'
+            + f'<input name="seq_orcamento" value="{data["budget"]}"><input name="cod_fil_pgto" value="{data["branch"]}">').encode("ascii")
+
+
+def test_workbook_six_units_decimal_and_invalid_formulas():
+    _, units = import_workbook(workbook(), 2027)
+    assert tuple(units) == UNITS
+    assert units["CWB"]["records"]["5701"][1:] == ["1.01", *(["0.00"] * 11)]
+    _, bad = import_workbook(workbook("=25"), 2027)
+    assert "fórmula sem valor calculado" in bad["CWB"]["errors"][0]
+    _, bad = import_workbook(workbook(-0.01), 2027)
+    assert "negativo" in bad["CWB"]["errors"][0]
+
+
+def test_simulation_keeps_other_cells_and_distinct_seq_and_blocks_missing():
+    _, units = import_workbook(workbook(), 2027)
+    records = units["CWB"]["records"]
+    before = grid(divergent_ids=True)
+    result = simulation(records, before)
+    assert result["expected"]["rows"][0][2] == "11,01"
+    assert result["expected"]["rows"][0][14] == "9999"
+    assert result["expected"]["rows"][1] == before["rows"][1]
+    formatted = deepcopy(before)
+    formatted["rows"][0][2] = "010,00"
+    assert same_grid(formatted, before)
+    formatted["rows"][1][2] = "0,00"
+    assert not same_grid(formatted, before)
+    assert simulation({"999": records["5701"]}, before)["errors"]
+    duplicated = deepcopy(before)
+    duplicated["rows"].append(before["rows"][0])
+    with pytest.raises(ValueError, match="ambíguo"):
+        simulation(records, duplicated)
+    assert captured_form(result["expected"], "123")[0][1].startswith("SRENV|9999@")
+
+
+def test_protocol_opens_consults_but_only_offline_codec_builds_save():
+    calls = []
+    opening = (b'<input name="unid_busca" value="CWB"><input name="ano_busca" value="26">'
+               b'<input name="unidadeunid_busca" value="UNIDADE"><input name="ano_replica" value="26">')
+    def post(path, data, retries):
+        calls.append((path, data, retries))
+        return SimpleNamespace(content=xml(grid()) if data.get("act") == "ENV" else opening)
+    current = consult(SimpleNamespace(post=post), "CWB", 2027)
+    assert current == grid()
+    assert [x[1].get("act") for x in calls] == ["TRO", None, "ENV"]
+    assert list(calls[-1][1]) == ["act", "ano_busca", "unid_busca", "unidadeunid_busca", "ano_replica", "dummy"]
+    assert consult(SimpleNamespace(post=post), "CWB", 2027, without_replica=True) == current
+    assert list(calls[-1][1]) == ["act", "ano_busca", "unid_busca", "unidadeunid_busca", "dummy"]
+    candidate = captured_form(current, "123")
+    assert candidate[0][1].startswith("SRENV|5701@10,00@")
+    assert [v for k, v in candidate if not k] == ["10,00", "0,00"]
+    assert ("tot_jan", "10,00") in candidate
+    assert encode_captured_form(candidate).startswith(b"act=SRENV|5701@10%2C00@")
+    with pytest.raises(ValueError, match="unidade"):
+        consult(SimpleNamespace(post=post), "MTZ", 2027)
+
+
+@pytest.mark.parametrize("unit", UNITS)
+def test_each_unit_has_separate_read_selection_and_response_validation(unit):
+    data = grid()
+    data["branch"] = str(UNITS.index(unit) + 1)
+    data["budget"] = str(100 + UNITS.index(unit))
+    def post(path, payload, retries):
+        if path == "/bin/menu01":
+            assert payload["act"] == "TRO" and payload["f2"] == unit
+        if payload.get("act") == "ENV":
+            assert payload["unid_busca"] == unit
+            return SimpleNamespace(content=xml(data, unit))
+        return SimpleNamespace(content=(f'<input name="unid_busca" value="{unit}"><input name="ano_busca" value="26">'
+                                        '<input name="unidadeunid_busca" value="FILIAL"><input name="ano_replica" value="26">').encode())
+    assert consult(SimpleNamespace(post=post), unit, 2027) == data
+    def wrong_result(path, payload, retries):
+        if payload.get("act") == "ENV":
+            return SimpleNamespace(content=xml(data, "GRU" if unit != "GRU" else "CWB"))
+        return post(path, payload, retries)
+    with pytest.raises(ValueError, match="grade retornada"):
+        consult(SimpleNamespace(post=wrong_result), unit, 2027)
+
+
+def test_absent_zero_is_informative_and_exclusive_ssw_cells_are_preserved():
+    current = grid()
+    records = {"5105": ["Exclusivo da planilha", *(["0.00"] * 12)],
+               "5701": ["Evento", "1.00", *(["0.00"] * 11)]}
+    preview = simulation(records, current)
+    assert preview["warnings"] and not preview["errors"]
+    assert preview["exclusive"] == [
+        {"source": "Planilha", "event": "5105", "description": "Exclusivo da planilha", "months": ["0.00"] * 12},
+        {"source": "SSW", "event": "6000", "description": "Outro", "months": current["rows"][1][2:14]},
+    ]
+    assert preview["expected"]["rows"][1] == current["rows"][1]
+    records["5105"][-1] = "0.01"
+    assert simulation(records, current)["errors"] == ["Evento 5105 ausente no SSW com acréscimo previsto."]
+
+
+def test_offline_materialization_only_adds_anonymous_cells_for_new_line():
+    current = grid()
+    current["rows"][1][3] = ""
+    imported = {"6000": ["Outro", "0.00", "1234.56", *(["0.00"] * 10)]}
+    preview = simulation(imported, current)
+    expected = preview["expected"]
+    assert expected["rows"][1][2:14] == ["", "1234,56", *([""] * 10)]
+    original = captured_form(current, "1")
+    materialized = captured_form(expected, "1", recalculated=("FEV",))
+    assert sum(not name for name, _ in original) == 1
+    assert sum(not name for name, _ in materialized) == 2
+    assert ("tot_fev", "1234,56") in materialized
+    assert ("", "1.234,56") in materialized
+    assert len(materialized[0][1].split("|")) == len(original[0][1].split("|"))
+
+
+def test_native_page_controls_anonymous_inputs_but_not_act_or_original_totals():
+    current = grid(divergent_ids=True)
+    current["rows"] += [[str(8000 + i), "Evento", *([""] * 12), str(9000 + i)] for i in range(101)]
+    current["rows"][-1][2] = "1.234,56"
+    totals = ["1.244,56", "0,00", *([""] * 10)]
+    first = captured_form(current, "1", initial_totals=totals, page=0)
+    second = captured_form(current, "1", initial_totals=totals, page=1)
+    assert first[0] == second[0]
+    assert first[0][1].endswith("|9100@1.234,56" + "@" * 11)
+    assert [v for k, v in first if not k] == ["10,00", "0,00"]
+    assert [v for k, v in second if not k] == ["1.234,56"]
+    assert first[1:3] == second[1:3] == [("tot_jan", "1.244,56"), ("tot_fev", "0,00")]
+
+
+def test_controlled_preview_changes_only_one_cell_and_calculates_exact_total():
+    current = grid(divergent_ids=True)
+    totals = ["10,00", *(["0,00"] * 11)]
+    snapshot, payload = controlled_preview(current, "6000", "JAN", "1234.56", "1", initial_totals=totals)
+    assert snapshot["before"] == current
+    assert snapshot["expected"]["rows"][0] == current["rows"][0]
+    assert snapshot["expected"]["rows"][1][2] == "1.234,56"
+    assert b"tot_jan=1244%2C56" in payload
+    assert b"&=1.234%2C56&=0%2C00" in payload
+    assert len(snapshot["changes"]) == 1
+    _, large = controlled_preview(current, "6000", "JAN", "1234567.89", "1", initial_totals=totals)
+    assert b"tot_jan=1234577%2C89" in large
+    with pytest.raises(ValueError, match="acréscimo positivo"):
+        controlled_preview(current, "6000", "JAN", "0", "1", initial_totals=totals)
+    with pytest.raises(ValueError, match="não existe"):
+        controlled_preview(current, "1234", "JAN", "1", "1", initial_totals=totals)
+    with pytest.raises(ValueError, match="totais originais"):
+        controlled_preview(current, "6000", "JAN", "1", "1", initial_totals=["11,00", *totals[1:]])
+
+
+def test_post_save_materializes_only_edited_empty_event_without_changing_payload():
+    before = grid(divergent_ids=True)
+    before["rows"] += [["7000", "Vazio intacto", *([""] * 12), "8000"],
+                       ["8001", "Evento para editar", *([""] * 12), "8010"]]
+    snapshot, payload = controlled_preview(before, "8001", "JAN", "0.01", "1",
+                                           initial_totals=["10,00", *(["0,00"] * 11)])
+    expected = snapshot["expected"]
+    assert expected["rows"][:3] == before["rows"][:3]
+    assert expected["rows"][3][2:14] == ["0,01", *(["0,00"] * 11)]
+    assert b"|8010@0%2C01" + b"@" * 11 + b"&tot_jan" in payload
+    assert before["rows"][3][2:14] == [""] * 12
+
+    observed = deepcopy(expected)
+    observed["rows"].reverse()
+    observed["rows"][0][3] = "00,00"
+    assert same_grid(observed, expected)
+    observed["rows"][0][14] = "8011"
+    assert not same_grid(observed, expected)
+
+    observed = deepcopy(expected)
+    observed["rows"][2][2] = "0,00"
+    assert not same_grid(observed, expected)
+    observed = deepcopy(expected)
+    observed["rows"][3][3] = ""
+    assert not same_grid(observed, expected)
+
+    partial = deepcopy(before)
+    partial["rows"][1][2] = "0,01"
+    assert expected_after_save(before, partial) == partial
+
+
+def test_financial_reconciliation_reports_every_real_grade_difference(tmp_path, monkeypatch, capsys):
+    from modules.local_agent import windows_credentials
+    from scripts.homologar_op380_financeiro import (
+        grade_differences, persist_real_grade, reconcile, report_reconciliation,
+    )
+
+    before = {"budget": "5634", "year": "30", "branch": "2", "rows": [
+        ["5089", "Evento alvo", *([""] * 12), "5089"],
+        ["5091", "Outro evento", *([""] * 12), "5091"],
+    ]}
+    proposed = deepcopy(before)
+    proposed["rows"][0][2] = "0,01"
+    snapshot = {"before": before, "expected": proposed}
+    observed = expected_after_save(before, proposed)
+    observed["rows"][0][2:14] = [",01", *([",00"] * 11)]
+    observed["rows"][1][2:14] = [",01", *([",00"] * 11)]
+    observed["rows"].reverse()
+    totals = ["0,02", *(["0,00"] * 11)]
+
+    differences = grade_differences(before, expected_after_save(before, proposed), observed, totals)
+    assert len(differences) == 12
+    assert {item[0:2] for item in differences} == {("5091", "5091")}
+    report_reconciliation(snapshot, observed, totals)
+    output = capsys.readouterr().out
+    assert output.count("evento=5091 SEQ=5091") == 12
+    assert "mês=JAN anterior='' esperado='' retornado=',01'" in output
+    assert reconcile(lambda: (observed, totals), snapshot) == "ALVO_CONFERE_GRADE_DIVERGENTE"
+
+    monkeypatch.setattr(windows_credentials, "protect_token", lambda value: "DPAPI:" + value)
+    evidence = persist_real_grade(tmp_path, observed, totals)
+    assert evidence.name.startswith("op380-cwb-2030-5089-jan-grade-real-")
+    assert evidence.read_text(encoding="ascii").startswith("DPAPI:")
+
+
+def test_manual_intervention_audit_accepts_only_attested_event(tmp_path, monkeypatch):
+    import base64
+    import json
+    from modules.local_agent import windows_credentials
+    from scripts import homologar_op380_financeiro as financial
+
+    monkeypatch.setattr(windows_credentials, "default_config_path", lambda: tmp_path / "config.json")
+    protect = lambda value: base64.b64encode(value.encode("utf-8")).decode("ascii")
+    unprotect = lambda value: base64.b64decode(value).decode("utf-8")
+    monkeypatch.setattr(windows_credentials, "protect_token", protect)
+    monkeypatch.setattr(windows_credentials, "unprotect_token", unprotect)
+    before = {"budget": "5634", "year": "30", "branch": "2", "rows": [
+        ["5089", "Alvo", *([""] * 12), "5089"],
+        ["5091", "Manual", *([""] * 12), "5091"],
+    ]}
+    expected = deepcopy(before)
+    expected["rows"][0][2] = "0,01"
+    journal = tmp_path / financial.JOURNAL
+    journal.write_text(protect(json.dumps({"before": before, "expected": expected})), encoding="ascii")
+    original = journal.read_bytes()
+    observed = deepcopy(expected)
+    for row in observed["rows"]:
+        row[2:14] = [",01", *([",00"] * 11)]
+    evidence = tmp_path / "op380-cwb-2030-5089-jan-grade-real-fixture.json.dpapi"
+    evidence.write_text(protect(json.dumps({"grid": observed, "totals": ["0,02", *(["0,00"] * 11)]})),
+                        encoding="ascii")
+    audit = financial.reconcile_manual_intervention(evidence)
+    record = json.loads(unprotect(audit.read_text(encoding="ascii")))
+    assert record["remaining_differences"] == 0
+    assert record["manual_event"] == "5091"
+    assert journal.read_bytes() == original
+    observed["rows"][0][3] = "1,00"
+    evidence.write_text(protect(json.dumps({"grid": observed, "totals": ["0,02", *(["0,00"] * 11)]})),
+                        encoding="ascii")
+    with pytest.raises(financial.ControlledStop):
+        financial.reconcile_manual_intervention(evidence)
+
+
+def test_controlled_preview_later_page_recalculates_total_and_rejects_payload_drift():
+    from operations.op380 import verify_financial_payload
+
+    before = grid()
+    before["rows"] += [[str(8000+i), "Evento", *([""] * 12), str(9000+i)] for i in range(100)]
+    before["rows"][-1][2] = "1.234.567,89"
+    totals = ["1.234.577,89", *(["0,00"] * 11)]
+    snapshot, payload = controlled_preview(before, "8099", "JAN", "0.01", "1", initial_totals=totals)
+    assert b"tot_jan=1234577%2C90" in payload
+    assert b"&=1.234.567%2C90&seq_orcamento" in payload
+    assert b"&=10%2C00" not in payload
+    with pytest.raises(ValueError, match="Total mensal"):
+        verify_financial_payload(snapshot["expected"], payload.replace(b"tot_jan=1234577%2C90", b"tot_jan=0%2C00"), 1)
+    with pytest.raises(ValueError, match="Campos renderizados"):
+        verify_financial_payload(snapshot["expected"], payload.replace(b"&=1.234.567%2C90", b"&=0%2C00"), 1)
+
+
+@pytest.mark.parametrize("scenario,result,attempts", [
+    ("sem_autorizacao", None, 0), ("mudanca_concorrente", None, 0), ("orcamento_trocado", None, 0),
+    ("tentativa_anterior", None, 0), ("ano_errado", None, 0), ("sem_grade", None, 0),
+    ("confirmada", "CONFIRMADA", 1), ("timeout_apos_gravacao", "CONFIRMADA", 1),
+    ("nao_confirmada", "NAO_CONFIRMADA", 1), ("divergente", "ALVO_CONFERE_GRADE_DIVERGENTE", 1),
+    ("sem_reconsulta", "CONFERIR", 1),
+])
+def test_financial_cli_scope_confirmation_reservation_and_single_send(tmp_path, monkeypatch, scenario, result, attempts):
+    from modules.local_agent import windows_credentials
+    from operations.op380 import amount
+    from scripts.homologar_op380_financeiro import ControlledStop, execute
+
+    monkeypatch.setattr(windows_credentials, "protect_token", lambda _: "synthetic-dpapi")
+    initial = {"budget": "8001", "year": "30", "branch": "4",
+               "rows": [["5089", "Evento", *([""] * 12), "9132"],
+                        ["5000", "Outro", "1.234.567,89", *([""] * 11), "5001"]]}
+    current = deepcopy(initial)
+    journal = tmp_path / "test.dpapi"
+    sent = []
+    if scenario == "tentativa_anterior":
+        journal.write_text("existing", encoding="ascii")
+
+    def read():
+        if scenario == "sem_grade":
+            raise ValueError
+        if sent and scenario == "sem_reconsulta":
+            raise TimeoutError
+        return deepcopy(current), [str(sum(amount(row[i]) for row in current["rows"])).replace(".", ",")
+                                   for i in range(2, 14)]
+
+    def confirm(prompt):
+        assert "CWB 2030 5089 JAN" in prompt
+        if scenario == "mudanca_concorrente":
+            current["rows"][1][2] = "1.234.568,89"
+        if scenario == "orcamento_trocado":
+            current["budget"] = "8002"
+        return "" if scenario == "sem_autorizacao" else prompt.split("digite ", 1)[1].splitlines()[0]
+
+    def send(payload):
+        assert journal.read_text(encoding="ascii") == "synthetic-dpapi"
+        assert b"act=SRENV|9132@0%2C01" in payload
+        assert b"seq_orcamento=8001&ano=30&cod_fil_pgto=4" in payload
+        assert b"tot_jan=1234567%2C90" in payload
+        sent.append(payload)
+        if scenario in {"confirmada", "timeout_apos_gravacao", "divergente"}:
+            current["rows"][0][2:14] = ["0,01", *(["0,00"] * 11)]
+        if scenario == "divergente":
+            current["rows"][1][3] = "0,00"
+        if scenario == "timeout_apos_gravacao":
+            raise TimeoutError
+
+    if scenario == "ano_errado":
+        current["year"] = "27"
+    if result is None:
+        with pytest.raises(ControlledStop):
+            execute(read, send, journal, confirm=confirm)
+    else:
+        assert execute(read, send, journal, confirm=confirm) == result
+        with pytest.raises(ControlledStop):
+            execute(read, send, journal, confirm=confirm)
+    assert len(sent) == attempts
+
+
+def test_financial_cli_accepts_previous_pairing_without_identity():
+    from scripts.homologar_op380_financeiro import ControlledStop, operator_identity
+
+    assert operator_identity({}, identify=lambda _: "teste.user") == ("ROD", "teste.user")
+    assert operator_identity({"identity": "rod/teste.user"}, identify=lambda _: pytest.fail("Pergunta indevida")) == (
+        "rod", "teste.user",
+    )
+    with pytest.raises(ControlledStop):
+        operator_identity({"identity": "outra/teste.user"})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="O modo financeiro usa o perfil Windows.")
+def test_live_verification_reconciles_legacy_record_and_only_reads_2030(tmp_path, monkeypatch, capsys):
+    from unittest.mock import Mock
+    from modules.local_agent import windows_credentials
+    from operations.op380 import amount
+    from scripts import capturar_op380, homologar_op380_financeiro as financial
+    from ssw import browser_transport, client as ssw_client
+    import json
+
+    config = tmp_path / "config.json"
+    previous = config.with_name(financial.PREVIOUS_JOURNAL)
+    before = {"budget": "5601", "year": "27", "branch": "2",
+              "rows": [["5089", "Evento", *([""] * 12), "5089"],
+                       ["5000", "Outro", *([""] * 12), "5000"]]}
+    expected = deepcopy(before)
+    expected["rows"][0][2] = "0,01"
+    previous.write_text(json.dumps({"before": before, "expected": expected}), encoding="ascii")
+    original = previous.read_bytes()
+    observed = deepcopy(expected)
+    observed["rows"][0][3:14] = ["0,00"] * 11
+    observed["rows"][1][3] = "12,00"
+    current = deepcopy(before)
+    current.update(budget="8001", year="30", branch="4")
+    current["rows"][0][14] = "9132"
+    mocked = Mock(authenticated_unit="CWB")
+    monkeypatch.setattr(windows_credentials, "default_config_path", lambda: config)
+    monkeypatch.setattr(windows_credentials, "load_config", lambda _: {"identity": "rod/operador"})
+    monkeypatch.setattr(windows_credentials, "unprotect_token", lambda value: value)
+    monkeypatch.setattr(capturar_op380, "proxy_config", lambda: None)
+    monkeypatch.setattr(browser_transport, "_individual_proxy_provider", None)
+    monkeypatch.setattr(ssw_client, "SSWClient", Mock(return_value=mocked))
+    readings = []
+
+    def read(client, unit, year, **options):
+        assert client is mocked and unit == "CWB"
+        assert options == {"include_totals": True, "without_replica": True}
+        readings.append(year)
+        data = {2027: observed, 2030: current}[year]
+        return data, [str(sum(amount(row[index]) for row in data["rows"])).replace(".", ",")
+                      for index in range(2, 14)]
+
+    monkeypatch.setattr(financial, "consult", read)
+    financial.run_financial("verificar")
+    output = capsys.readouterr().out
+    assert "ALVO_CONFERE_GRADE_DIVERGENTE" in output and "orçamento 8001" in output and "SEQ 9132" in output
+    assert readings == [2027, 2030]
+    assert previous.read_bytes() == original and not config.with_name(financial.JOURNAL).exists()
+    mocked.session.post.assert_not_called()
+
+
+def prepared(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.db")
+    runs = BudgetRuns(repo)
+    file_hash, units = import_workbook(workbook(), 2027)
+    run = runs.create("rod/operador", "ROD", 2027, file_hash, {"CWB": units["CWB"]})
+    runs.queue(run, "CWB", "rod/operador", "agent", lambda year, key: "job")
+    runs.sync(runs.get(run, "rod/operador"),
+              lambda unit: {"status": "SUCCEEDED", "result": {"op380_grid": grid()}})
+    step = runs.get(run, "rod/operador")["units"][0]
+    with pytest.raises(ValueError):
+        runs.authorize(run, "CWB", "rod/operador", "outra")
+    runs.authorize(run, "CWB", "rod/operador", step["preview"])
+    return repo, run
+
+
+@pytest.mark.parametrize("scenario,status", [
+    ("timeout", "CONFIRMADA"), ("concorrencia", "SIMULACAO_EXPIRADA"),
+    ("divergente", "DIVERGENTE"), ("inalterado", "NAO_CONFIRMADA"), ("rede", "CONFERIR"),
+])
+def test_persistent_safety_with_simulated_write(tmp_path, scenario, status):
+    repo, run = prepared(tmp_path)
+    runs = BudgetRuns(LocalAgentRepository(repo.database_path))
+    actual = grid()
+    if scenario == "concorrencia":
+        actual["rows"][0][2] = "2,00"
+    writes = []
+    def read():
+        if writes and scenario == "rede":
+            raise TimeoutError
+        return deepcopy(actual)
+    def write(expected):
+        nonlocal actual
+        writes.append(expected)
+        if scenario not in {"inalterado", "rede"}:
+            actual = deepcopy(expected)
+        if scenario == "timeout":
+            raise TimeoutError
+        if scenario == "divergente":
+            actual["rows"][1][2] = "1,00"
+    assert runs.apply_offline(run, "CWB", "rod/operador", read, write) == status
+    assert len(writes) == (scenario != "concorrencia")
+    assert BudgetRuns(repo).get(run, "rod/operador")["units"][0]["state"] == status
+    with pytest.raises(ValueError):
+        runs.apply_offline(run, "CWB", "rod/operador", read, write)
+    with pytest.raises(LookupError):
+        runs.get(run, "rod/outro")
+
+
+def test_agent_contract_and_web_csrf(tmp_path, monkeypatch):
+    identity = dict(dominio="ROD", usuario="operador", unidade="CWB", session_binding="z" * 32)
+    assert validate_ssw_payload(TASK, {**identity, "unidade_relatorio": "CWB", "ano": "2027"})["ano"] == "2027"
+    with pytest.raises(ValueError):
+        validate_ssw_payload(TASK, {**identity, "unidade_relatorio": "CWB", "ano": "2027", "act": "SRENV"})
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="example")
+    app.include_router(op380.router)
+    _, run = prepared(tmp_path)
+    runs = BudgetRuns(LocalAgentRepository(tmp_path / "agent.db"))
+    monkeypatch.setattr(op380, "access", lambda req: (None, "rod/operador", runs))
+    with TestClient(app) as client:
+        page = client.get(f"/op380/{run}")
+        assert page.status_code == 200
+        assert "11.01" in page.text and "Gravação indisponível" in page.text
+        assert client.post(f"/op380/{run}/autorizar", data={"csrf": "falso", "unit": "CWB",
+                                                          "preview": "x"}).status_code == 403
+        assert client.get(f"/op380/{run}/auditoria.csv").status_code == 200
+        assert client.post(f"/op380/{run}/gravar", data={}).status_code == 404
+
+
+def test_dashboard_includes_unchanged_ssw_budget_and_preserves_blank_cells(tmp_path):
+    repo, run = prepared(tmp_path)
+    runs = BudgetRuns(repo)
+    record = runs.get(run, "rod/operador")
+    unit = record["units"][0]
+    # Add an untouched row present only in the SSW grid.
+    for key in ("before", "expected"):
+        unit["snapshot"][key]["rows"].append(["9000", "Preservado", "500,37", "0,00", *([""] * 10), "9000"])
+    rows = op380.dashboard(record)[0]["rows"]
+    assert sum(Decimal(row["after"][0]) for row in rows if row["after"][0]) == Decimal("511.38")
+    assert rows[-1]["before"][:3] == ["500.37", "0.00", None]
+    assert all(value == "0.00" for value in rows[-1]["addition"])
+
+
+def test_op380_batch_shares_one_lease_without_admitting_another_run(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.db")
+    options = {"target_agent_id": "agent", "max_attempts": 1, "concurrency_key": "ssw.session:session"}
+    first = repo.enqueue(task=TASK, payload={"unit":"CWB"}, idempotency_key="op380:run:CWB:1", **options)
+    second = repo.enqueue(task=TASK, payload={"unit":"GRU"}, idempotency_key="op380:run:GRU:1", **options)
+    with pytest.raises(RuntimeError, match="operação pendente"):
+        repo.enqueue(task=TASK, payload={}, idempotency_key="op380:other:CWB:1", **options)
+    with pytest.raises(RuntimeError, match="operação pendente"):
+        repo.enqueue(task="ssw.manual.op103", payload={}, **options)
+    claim = dict(agent_id="agent", capabilities={TASK}, lease_seconds=60)
+    leased = repo.claim(**claim)
+    assert leased["id"] == first
+    assert repo.claim(**claim) is None
+    repo.complete(agent_id="agent", job_id=first, lease_token=leased["lease_token"], succeeded=True)
+    assert repo.claim(**claim)["id"] == second
+
+
+def test_interruption_preserves_budget_lock_and_other_units_can_be_resumed(tmp_path):
+    repo, run = prepared(tmp_path)
+    runs = BudgetRuns(repo)
+    def interrupted(_expected):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        runs.apply_offline(run, "CWB", "rod/operador", grid, interrupted)
+    restarted = BudgetRuns(LocalAgentRepository(repo.database_path))
+    assert restarted.get(run, "rod/operador")["units"][0]["state"] == "EM_ENVIO"
+    file_hash, units = import_workbook(workbook(), 2027)
+    second = restarted.create("rod/outro", "ROD", 2027, file_hash, {u: units[u] for u in ("CWB", "MTZ")})
+    assert restarted.overlaps(restarted.get(second, "rod/outro")) == ["CWB"]
+    restarted.queue(second, "CWB", "rod/outro", "agent", lambda _year, _key: "job-cwb")
+    restarted.queue(second, "MTZ", "rod/outro", "agent", lambda _year, _key: "job-mtz")
+    restarted.sync(restarted.get(second, "rod/outro"),
+                   lambda unit: {"status": "SUCCEEDED", "result": {"op380_grid": grid()}})
+    for step in restarted.get(second, "rod/outro")["units"]:
+        restarted.authorize(second, step["unit"], "rod/outro", step["preview"])
+    with pytest.raises(ValueError, match="pendente de conferência"):
+        restarted.apply_offline(second, "CWB", "rod/outro", grid, lambda _: pytest.fail("Duplicação"))
+    actual = grid()
+    def write(expected):
+        actual.update(expected)
+    assert restarted.apply_offline(second, "MTZ", "rod/outro", lambda: actual, write) == "CONFIRMADA"
+
+
+def test_agent_dispatch_uses_bound_transport_and_only_read(monkeypatch):
+    from modules.local_agent import ssw_tasks
+    from operations import op380 as protocol
+    from ssw import browser_transport
+    from unittest.mock import Mock
+
+    transport = Mock(observed_unit="CWB")
+    acquire = Mock(return_value=transport)
+    monkeypatch.setattr(browser_transport, "require_browser_session", acquire)
+    read = Mock(return_value=grid())
+    monkeypatch.setattr(protocol, "consult", read)
+    context = Mock()
+    identity = dict(dominio="ROD", usuario="operador", unidade="CWB", session_binding="y" * 32)
+    result = ssw_tasks._run_manual_ssw(TASK, {**identity, "unidade_relatorio": "CWB", "ano": "2027"}, context)
+    assert result == {"op380_grid": grid()}
+    acquire.assert_called_once_with(domain="ROD", user="operador", session_binding="y" * 32)
+    assert read.call_args.args[0].session is transport
+    transport.acquire_operation.return_value.release.assert_called_once()

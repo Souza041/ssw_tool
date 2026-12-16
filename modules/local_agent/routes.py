@@ -28,6 +28,7 @@ from modules.local_agent.config import (
     GCE_PIPELINE_TASK,
     GCE_QUERY_TASK,
     INDIVIDUAL_TASKS,
+    OP380_SCOPES,
     MANUAL_ARTIFACT_KIND,
     MANUAL_SSW_TASKS,
     individual_task_grants,
@@ -862,7 +863,7 @@ def agent_manager(request: Request):
         agent["capabilities"] = json.loads(agent["capabilities_json"] or "[]")
         agent["permissions"] = sorted(grants & ceiling) if agent["identity_key"] and not agent["revoked_at"] else []
         agent["grantable"] = sorted(ceiling - grants)
-        agent["removable"] = sorted(grants & INDIVIDUAL_TASKS)
+        agent["removable"] = sorted(grants & (INDIVIDUAL_TASKS | OP380_SCOPES))
         if agent["revoked_at"]:
             agent["sync"] = "Revogado"
         elif agent["disabled_at"]:
@@ -902,7 +903,7 @@ def identity_access_permission(request: Request, identity: str = Form(...),
     from fastapi.responses import RedirectResponse
     settings, repo = _admin(request)
     _csrf(request, csrf)
-    if action not in {"grant", "remove"} or task not in INDIVIDUAL_TASKS:
+    if action not in {"grant", "remove"} or task not in (INDIVIDUAL_TASKS | OP380_SCOPES):
         raise HTTPException(422, "Alteração de permissão inválida.")
     actor = obter_client(request)
     try:
@@ -1008,7 +1009,7 @@ def agent_manager_permission(
 
     settings, repo = _admin(request)
     _csrf(request, csrf)
-    if action not in {"grant", "remove"} or task not in INDIVIDUAL_TASKS or agent_id in settings.tokens:
+    if action not in {"grant", "remove"} or task not in (INDIVIDUAL_TASKS | OP380_SCOPES) or agent_id in settings.tokens:
         raise HTTPException(422, "Alteração de permissão indisponível.")
     actor = obter_client(request)
     try:

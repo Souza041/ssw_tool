@@ -41,6 +41,7 @@ _MANUAL_FIELDS = {
     "ssw.manual.incidentes_op930": "data_inicial data_final timeout",
     "ssw.manual.documentos_lg": "modo unidade_relatorio data_final inicio455 fim455 inicio930 fim930 timeout",
     "ssw.manual.metricas_op455": "",
+    "ssw.manual.op380": "unidade_relatorio ano",
 }
 
 
@@ -96,6 +97,11 @@ def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("Parâmetro da automação inválido.")
         if "unidade_relatorio" in params and not re.fullmatch(r"[A-Za-z0-9]{3}", params["unidade_relatorio"]):
             raise ValueError("Informe uma unidade de três caracteres.")
+        if task == "ssw.manual.op380":
+            from operations.op380 import UNITS
+
+            if params["unidade_relatorio"] not in UNITS or not re.fullmatch(r"20[0-9]{2}", params["ano"]):
+                raise ValueError("Unidade ou exercício OP380 inválido.")
         if any(not value.strip() for key, value in params.items() if key.startswith("data_")):
             raise ValueError("Informe as datas da consulta.")
         if task == "ssw.manual.op103" and params["tipo_consulta"] not in {"coleta", "destinataria"}:
@@ -556,6 +562,20 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
         params["unidade"] = params.pop("unidade_relatorio")
     lease = transport.acquire_operation(task)
     try:
+        if task == "ssw.manual.op380":
+            from operations.op380 import BudgetUnitMismatch, consult
+
+            context.raise_if_cancelled()
+            context.set_progress(0, 1)
+            try:
+                grid = consult(client, params["unidade"], int(params["ano"]))
+            except BudgetUnitMismatch:
+                return {"op380_error": "unidade_divergente"}
+            except ValueError:
+                return {"op380_error": "grade_invalida"}
+            context.raise_if_cancelled()
+            context.set_progress(1, 1)
+            return {"op380_grid": grid}
         with TemporaryDirectory(prefix="nexus-manual-ssw-") as temporary:
             root = Path(temporary)
             job = _RemoteJobProgress(context)

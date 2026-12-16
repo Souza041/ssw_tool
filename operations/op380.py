@@ -1,0 +1,381 @@
+"""Importação, comparação e protocolo de leitura do orçamento SSW."""
+
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from hashlib import sha256
+from html.parser import HTMLParser
+from io import BytesIO
+import json
+import re
+import unicodedata
+from urllib.parse import parse_qsl, quote_plus
+from zipfile import BadZipFile, ZipFile
+import xml.etree.ElementTree as ET
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
+
+from modules.local_agent.config import OP380_TASK as TASK
+from ssw.utils import dummy
+
+
+UNITS = ("MTZ", "CWB", "JOI", "GRU", "POA", "FRT")
+MONTHS = "JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".split()
+MAX_UPLOAD = 12 * 1024 * 1024
+CENT = Decimal("0.01")
+SSW_MONEY = re.compile(r"-?(?:[0-9]{0,12}|[0-9]{1,3}(?:\.[0-9]{3}){1,3}),[0-9]{2}\Z")
+NUMBER_ID = re.compile(r"[0-9]{1,15}\Z")
+WRITE_BLOCK = "Gravação indisponível. Materialização nativa e identidade da linha aguardam homologação."
+FORM_PAGE_SIZE = 100
+
+
+class BudgetUnitMismatch(ValueError):
+    """O portal não confirmou a unidade solicitada."""
+
+
+def digest(value):
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+def normalized(value):
+    return " ".join(unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode().upper().split())
+
+
+def decimal_value(value):
+    if value is None:
+        return Decimal("0.00")
+    if type(value) not in (int, float, Decimal, str):
+        raise ValueError("Valor previsto inválido.")
+    number = str(value).strip()
+    if SSW_MONEY.fullmatch(number):
+        number = number.replace(".", "").replace(",", ".")
+    try:
+        amount = Decimal(number)
+        if not amount.is_finite() or not 0 <= amount < 10**12:
+            raise ValueError("Valor previsto negativo ou fora do limite.")
+        rounded = amount.quantize(CENT, rounding=ROUND_HALF_UP)
+        if amount and not rounded:
+            raise ValueError("Valor previsto não zerado inferior à precisão de centavos.")
+        return rounded
+    except InvalidOperation:
+        raise ValueError("Valor previsto inválido.") from None
+
+
+def read_unit(sheet, cached, year, unit):
+    header = None
+    records, errors = {}, []
+    for index, (formula_row, value_row) in enumerate(zip(sheet.iter_rows(max_col=110), cached.iter_rows(max_col=110), strict=True), 1):
+        labels = [normalized(c.value) for c in value_row]
+        if header is None:
+            if index == 1 and labels[9] and labels[9] != unit:
+                raise ValueError("Unidade da aba diverge do cabeçalho.")
+            if index <= 12 and "EVENTO" in labels and "DESCRICAO DO EVENTO" in labels:
+                wanted = ["EVENTO", "DESCRICAO DO EVENTO", *(f"{m}/{year % 100:02d} PREV." for m in MONTHS)]
+                if any(labels.count(label) != 1 for label in wanted):
+                    raise ValueError("Cabeçalhos de previsão ausentes ou duplicados.")
+                header = [labels.index(label) for label in wanted]
+            elif index >= 12:
+                raise ValueError("Cabeçalho orçamentário ausente.")
+            continue
+        try:
+            if any(formula_row[i].data_type == "f" and value_row[i].value is None for i in header):
+                raise ValueError("Há fórmula sem valor calculado em coluna operacional.")
+            if any(value_row[i].data_type == "e" for i in header):
+                raise ValueError("Há erro do Excel em coluna operacional.")
+            code, description, *values = (value_row[i].value for i in header)
+            if code in (None, "") and description in (None, "") and all(v in (None, "") for v in values):
+                continue
+            code = str(code if code is not None else "").strip()
+            amounts = [decimal_value(v) for v in values]
+            if not NUMBER_ID.fullmatch(code) or code in records:
+                raise ValueError("Evento inválido, ausente ou duplicado.")
+            if not isinstance(description, str) or not description.strip() or len(description) > 240:
+                raise ValueError("Descrição do evento inválida.")
+            records[code] = [description.strip(), *map(str, amounts)]
+        except ValueError as error:
+            errors.append(f"Linha {index}: {error}")
+    if header is None or not records:
+        errors.append("A unidade não tem uma grade operacional válida.")
+    return {"records": records, "errors": errors}
+
+
+def import_workbook(raw, year):
+    if not raw or len(raw) > MAX_UPLOAD or not 2000 <= year <= 2099:
+        raise ValueError("Envie um XLSX de até 12 MiB e um exercício válido.")
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            members = archive.infolist()
+            if len(members) > 2000 or sum(member.file_size for member in members) > 192 * 1024 * 1024:
+                raise ValueError("A planilha descompactada excede o limite permitido.")
+        formulas = load_workbook(BytesIO(raw), read_only=True, data_only=False, keep_links=False)
+        try:
+            values = load_workbook(BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+            try:
+                units = {}
+                for sheet in formulas:
+                    match = re.fullmatch(r"([A-Z0-9]{3}) ORC ([0-9]{4})", normalized(sheet.title))
+                    if not match:
+                        continue
+                    unit, declared = match.groups()
+                    if unit not in UNITS or int(declared) != year or unit in units:
+                        raise ValueError("Aba operacional com unidade, exercício ou nome duplicado inválido.")
+                    if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 256:
+                        raise ValueError("Dimensão da aba operacional excede o limite.")
+                    units[unit] = read_unit(sheet, values[sheet.title], year, unit)
+            finally:
+                values.close()
+        finally:
+            formulas.close()
+    except (BadZipFile, KeyError, OSError, ET.ParseError, InvalidFileException, IndexError):
+        raise ValueError("Não foi possível ler a estrutura XLSX.") from None
+    if not units:
+        raise ValueError("Nenhuma aba operacional do exercício foi encontrada.")
+    return sha256(raw).hexdigest(), units
+
+
+class BudgetFields(HTMLParser):
+    def __init__(self, html, names):
+        super().__init__()
+        self.names, self.values = names, {}
+        self.feed(html)
+        if set(self.values) != names:
+            raise ValueError("Campos orçamentários esperados ausentes no SSW.")
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        name = fields.get("name")
+        if tag == "input" and name in self.names:
+            if name in self.values:
+                raise ValueError("Campo orçamentário duplicado no SSW.")
+            self.values[name] = fields.get("value", "")
+
+
+def checked_grid(grid):
+    if not isinstance(grid, dict) or set(grid) != {"budget", "year", "branch", "rows"}:
+        raise ValueError("Grade OP380 inválida.")
+    if any(not isinstance(grid[key], str) or not NUMBER_ID.fullmatch(grid[key]) for key in ("budget", "year", "branch")):
+        raise ValueError("Identidade orçamentária inválida.")
+    rows = grid["rows"]
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 2000:
+        raise ValueError("Quantidade de eventos inválida.")
+    ids, sequences = set(), set()
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 15
+                or not all(isinstance(value, str) for value in row)
+                or not NUMBER_ID.fullmatch(row[0]) or not NUMBER_ID.fullmatch(row[14])
+                or len(row[1]) > 240 or any(v and not SSW_MONEY.fullmatch(v) for v in row[2:14])):
+            raise ValueError("Linha orçamentária inválida.")
+        if row[0] in ids or row[14] in sequences:
+            raise ValueError("Evento ou SEQ ambíguo na grade do SSW.")
+        ids.add(row[0])
+        sequences.add(row[14])
+    return grid
+
+
+def parse_grid(html, year):
+    fields = BudgetFields(html, {"seq_orcamento", "ano", "cod_fil_pgto"}).values
+    blocks = re.findall(r'<xml\s+id=["\']xmlsr["\']\s*>(.*?)</xml\s*>', html, re.I | re.S)
+    if (len(blocks) != 1 or fields["ano"] != f"{year % 100:02d}"
+            or "<!" in blocks[0]):
+        raise ValueError("A grade não corresponde ao exercício solicitado.")
+    try:
+        root = ET.fromstring(blocks[0])
+    except ET.ParseError:
+        raise ValueError("XML orçamentário inválido.") from None
+    tags = [f"f{i}" for i in range(15)]
+    if root.tag != "rs" or any(row.tag != "r" or [c.tag for c in row] != tags or any(len(c) for c in row) for row in root):
+        raise ValueError("Estrutura inesperada na grade orçamentária.")
+    return checked_grid({"budget": fields["seq_orcamento"], "year": fields["ano"],
+                         "branch": fields["cod_fil_pgto"],
+                         "rows": [[cell.text or "" for cell in row] for row in root]})
+
+
+def consult(client, unit, year, *, include_totals=False, without_replica=False):
+    if unit not in UNITS:
+        raise ValueError("Unidade OP380 inválida.")
+    client.post("/bin/menu01", {"act": "TRO", "f2": unit, "f3": "380", "dummy": dummy()}, retries=1)
+    opening = client.post("/bin/ssw1155", {"sequencia": "380", "dummy": dummy()}, retries=1)
+    form = BudgetFields(opening.content.decode("iso-8859-1"),
+                        {"ano_busca", "unid_busca", "unidadeunid_busca", "ano_replica"}).values
+    if form["unid_busca"] != unit or not form["unidadeunid_busca"].strip():
+        raise BudgetUnitMismatch("A abertura não confirmou a unidade solicitada no SSW.")
+    if not form["unidadeunid_busca"].isascii():
+        raise ValueError("Encoding do rótulo da unidade ainda não homologado.")
+    query = {"act": "ENV", "ano_busca": f"{year % 100:02d}", "unid_busca": form["unid_busca"],
+             "unidadeunid_busca": form["unidadeunid_busca"]}
+    if not without_replica:
+        query["ano_replica"] = form["ano_replica"]
+    response = client.post("/bin/ssw1155", {**query, "dummy": dummy()}, retries=1)
+    html = response.content.decode("iso-8859-1")
+    returned_units = re.findall(
+        r'<div\b[^>]*>\s*Unidade:\s*</div>\s*<div\b[^>]*>\s*([A-Z0-9]{3})\s*</div>',
+        html, re.I,
+    )
+    if returned_units != [unit]:
+        raise BudgetUnitMismatch("A grade retornada não confirmou a unidade solicitada no SSW.")
+    grid = parse_grid(html, year)
+    return (grid, form_totals(html)) if include_totals else grid
+
+
+def amount(value):
+    return Decimal(value.replace(".", "").replace(",", ".") if value else "0").quantize(CENT)
+
+
+def same_grid(left, right):
+    """Compara toda a grade por código e SEQ, mantendo vazio distinto de zero."""
+    def comparable(grid):
+        checked_grid(grid)
+        return (grid["budget"], grid["year"], grid["branch"], {
+            (row[0], row[14]): (row[1], tuple(amount(v) if v else None for v in row[2:14]))
+            for row in grid["rows"]
+        })
+    return comparable(left) == comparable(right)
+
+
+def expected_after_save(before, proposed):
+    """Aplica a materialização do servidor somente a eventos antes vazios e editados."""
+    previous = {(row[0], row[14]): row for row in checked_grid(before)["rows"]}
+    rows = []
+    for row in checked_grid(proposed)["rows"]:
+        old = previous.get((row[0], row[14]))
+        if old is not None and not any(old[2:14]) and any(row[2:14]):
+            row = [*row[:2], *(value or "0,00" for value in row[2:14]), row[14]]
+        else:
+            row = row.copy()
+        rows.append(row)
+    return {**proposed, "rows": rows}
+
+
+def simulation(records, grid):
+    checked_grid(grid)
+    expected = {**grid, "rows": [row.copy() for row in grid["rows"]]}
+    by_code = {row[0]: row for row in expected["rows"]}
+    details, errors, warnings, exclusive = [], [], [], []
+    for code, (description, *values) in records.items():
+        row = by_code.get(code)
+        if row is None:
+            if any(Decimal(value) != 0 for value in values):
+                errors.append(f"Evento {code} ausente no SSW com acréscimo previsto.")
+            else:
+                warnings.append(f"Evento {code} ausente no SSW com todos os meses zerados.")
+            exclusive.append({"source": "Planilha", "event": code, "description": description, "months": values})
+        for i, value in enumerate(values, 2):
+            addition = Decimal(value)
+            if not addition:
+                continue
+            before = amount(row[i]) if row else None
+            after = before + addition if before is not None else None
+            if row:
+                row[i] = str(after).replace(".", ",")
+                if not SSW_MONEY.fullmatch(row[i]):
+                    errors.append(f"Valor final fora da faixa no evento {code}, {MONTHS[i - 2]}.")
+            details.append({"event": code, "description": description, "month": MONTHS[i - 2],
+                            "before": str(before) if before is not None else None, "addition": str(addition),
+                            "expected": str(after) if after is not None else None})
+    exclusive.extend({"source": "SSW", "event": row[0], "description": row[1], "months": row[2:14]}
+                     for row in grid["rows"] if row[0] not in records)
+    return {"before": grid, "expected": expected, "changes": details, "errors": sorted(set(errors)),
+            "warnings": warnings, "exclusive": exclusive}
+
+
+def form_totals(html):
+    fields = [f"tot_{month.lower()}" for month in MONTHS]
+    values = BudgetFields(html, set(fields)).values
+    totals = tuple(values[field] for field in fields)
+    if any(value and not SSW_MONEY.fullmatch(value) for value in totals):
+        raise ValueError("Totais originais da OP380 inválidos.")
+    return totals
+
+
+def _group_money(number):
+    return format(number, ",.2f").translate(str.maketrans(",.", ".,"))
+
+
+def controlled_preview(grid, event, month, increment, nonce, *, initial_totals):
+    """Prepara um único acréscimo local. Não envia o formulário."""
+    checked_grid(grid)
+    if month not in MONTHS:
+        raise ValueError("Mês inválido.")
+    value = decimal_value(increment)
+    if value <= 0:
+        raise ValueError("Informe um acréscimo positivo.")
+    position = next((i for i, row in enumerate(grid["rows"]) if row[0] == event), None)
+    if position is None:
+        raise ValueError("O evento selecionado não existe na grade.")
+    idx = MONTHS.index(month)
+    if len(initial_totals) != len(MONTHS) or any(
+        not total or not SSW_MONEY.fullmatch(total)
+        or amount(total) != sum(amount(other[index + 2]) for other in grid["rows"])
+        for index, total in enumerate(initial_totals)
+    ):
+        raise ValueError("Os totais originais não correspondem à grade completa.")
+    row = grid["rows"][position]
+    increments = ["0.00"] * len(MONTHS)
+    increments[idx] = str(value)
+    snapshot = simulation({event: [row[1], *increments]}, grid)
+    if snapshot["errors"] or len(snapshot["changes"]) != 1:
+        raise ValueError("A prévia controlada não corresponde a um único acréscimo válido.")
+    changed = snapshot["expected"]["rows"][position][idx + 2]
+    snapshot["expected"]["rows"][position][idx + 2] = _group_money(amount(changed))
+    page = position // FORM_PAGE_SIZE
+    payload = encode_captured_form(captured_form(snapshot["expected"], nonce, initial_totals=initial_totals,
+                                                 recalculated=(month,), page=page))
+    verify_financial_payload(snapshot["expected"], payload, page)
+    snapshot["expected"] = expected_after_save(grid, snapshot["expected"])
+    return snapshot, payload
+
+
+def captured_form(grid, nonce, *, initial_totals=None, recalculated=(), page=0):
+    """Modelo offline do DOM e de sendXML, para uma página da grade renderizada."""
+    checked_grid(grid)
+    rows = grid["rows"]
+    if not isinstance(page, int) or not 0 <= page * FORM_PAGE_SIZE < len(rows):
+        raise ValueError("Página fora da grade OP380.")
+    if set(recalculated) - set(MONTHS):
+        raise ValueError("Mês recalculado inválido.")
+    if initial_totals is None:
+        initial_totals = tuple(_group_money(sum(amount(r[i]) for r in rows)) for i in range(2, 14))
+    if len(initial_totals) != len(MONTHS) or any(v and not SSW_MONEY.fullmatch(v) for v in initial_totals):
+        raise ValueError("Totais originais da OP380 inválidos.")
+    totals = []
+    for index, (month, original) in enumerate(zip(MONTHS, initial_totals), 2):
+        if month in recalculated:
+            original = format(sum(amount(row[index]) for row in rows), ".2f").replace(".", ",")
+        if original:
+            totals.append(("tot_" + month.lower(), original))
+    action = "SRENV|" + "|".join("@".join([row[14], *row[2:14]]) for row in rows)
+    visible = rows[page * FORM_PAGE_SIZE:(page + 1) * FORM_PAGE_SIZE]
+    return [("act", action), *totals,
+            *(("", _group_money(amount(value))) for row in visible for value in row[2:14] if value),
+            ("seq_orcamento", grid["budget"]), ("ano", grid["year"]), ("cod_fil_pgto", grid["branch"]), ("dummy", nonce)]
+
+
+def encode_captured_form(fields):
+    """Codifica o modelo offline observado para comparação com fixtures."""
+    return "&".join(
+        f"{quote_plus(name, encoding='iso-8859-1')}={quote_plus(value, safe='|@' if name == 'act' else '', encoding='iso-8859-1')}"
+        for name, value in fields
+    ).encode("ascii")
+
+
+def verify_financial_payload(grid, payload, page):
+    """Confere o corpo codificado contra a grade inteira e a página renderizada."""
+    checked_grid(grid)
+    if not 0 <= page * FORM_PAGE_SIZE < len(grid["rows"]):
+        raise ValueError("Página fora da grade OP380.")
+    fields = parse_qsl(payload.decode("ascii"), keep_blank_values=True, strict_parsing=True)
+    names = [f"tot_{month.lower()}" for month in MONTHS]
+    identifiers = [("seq_orcamento", grid["budget"]), ("ano", grid["year"]), ("cod_fil_pgto", grid["branch"])]
+    if (len(fields) < 17 or fields[0][0] != "act" or fields[-4:-1] != identifiers
+            or fields[-1][0] != "dummy" or not fields[-1][1].isdigit()):
+        raise ValueError("Identidade ou estrutura do formulário OP380 divergente.")
+    heading, *sent = fields[0][1].split("|")
+    if heading != "SRENV" or [row.split("@") for row in sent] != [[r[14], *r[2:14]] for r in grid["rows"]]:
+        raise ValueError("Grade completa divergente no formulário OP380.")
+    for idx, ((name, value), expected_name) in enumerate(zip(fields[1:13], names, strict=True), 2):
+        if (name != expected_name or not SSW_MONEY.fullmatch(value)
+                or amount(value) != sum(amount(row[idx]) for row in grid["rows"])):
+            raise ValueError("Total mensal divergente no formulário OP380.")
+    visible = grid["rows"][page * FORM_PAGE_SIZE:(page + 1) * FORM_PAGE_SIZE]
+    expected = [("", _group_money(amount(value))) for row in visible for value in row[2:14] if value]
+    if fields[13:-4] != expected:
+        raise ValueError("Campos renderizados divergentes no formulário OP380.")

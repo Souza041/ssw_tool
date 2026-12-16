@@ -1,0 +1,237 @@
+"""OP380 — prévia delegada ao agente individual e auditoria persistente."""
+
+import csv
+from datetime import date, timedelta
+from io import StringIO
+import secrets
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+
+from modules.local_agent.config import OP380_AUTHORIZE, OP380_QUEUE_SECONDS, load_server_settings
+from modules.local_agent.delegation import enqueue_ssw_task, individual_permission_ceiling
+from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
+from modules.op380_repository import BudgetRuns
+from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNITS, WRITE_BLOCK, amount, import_workbook
+from web.session_store import RemoteAuthenticatedClient, obter_client
+
+
+router = APIRouter(prefix="/op380")
+templates = Jinja2Templates(directory="web/templates")
+PRIVATE = {"Cache-Control": "private, no-store"}
+
+
+def access(request, scope=TASK):
+    client = obter_client(request)
+    if not isinstance(client, RemoteAuthenticatedClient) or not request.session.get("ssw_session_id"):
+        raise HTTPException(401, "Entre com uma sessão SSW do agente individual.")
+    settings = load_server_settings()
+    repo = LocalAgentRepository(settings.database_path)
+    if (not settings.enabled or client.agent_id in settings.tokens
+            or client.agent_id not in repo.bound_agents(dominio=client.dominio, usuario=client.usuario)):
+        raise HTTPException(403, "Agente não vinculado à identidade.")
+    state = repo.permission_state(client.agent_id, individual_permission_ceiling(settings))
+    if not state or TASK not in state["permissions"]:
+        raise HTTPException(403, "OP380 indisponível para este perfil ou dispositivo.")
+    if scope not in state["permissions"]:
+        raise HTTPException(403, "Confirmação de prévia indisponível para este perfil.")
+    request.state.op380_can_authorize = OP380_AUTHORIZE in state["permissions"]
+    return client, f"{client.dominio.casefold()}/{client.usuario.casefold()}", BudgetRuns(repo)
+
+
+def validate_csrf(request, token):
+    issued = request.session.get("op380_csrf", "")
+    if not issued or not secrets.compare_digest(issued, token):
+        raise HTTPException(403, "Reabra a tela da OP380 antes de continuar.")
+
+
+def owned(runs, run, owner):
+    try:
+        return runs.get(run, owner)
+    except LookupError:
+        raise HTTPException(404, "Execução OP380 não encontrada.") from None
+
+
+def sync(record, runs):
+    def lookup(unit):
+        job = runs.repo.get_job(unit["job"], log_limit=0)
+        if not job or job["target_agent_id"] != unit["agent"] or job["task"] != TASK:
+            return None
+        now = utc_text(utc_now())
+        if job["status"] == "LEASED" and job["lease_expires_at"] < now:
+            return None
+        if job["status"] == "QUEUED" and job["created_at"] < utc_text(utc_now() - timedelta(seconds=OP380_QUEUE_SECONDS)):
+            runs.repo.request_cancel(unit["job"])
+            return None
+        return job
+    runs.sync(record, lookup)
+    return owned(runs, record["id"], record["owner"])
+
+
+def queue_units(client, owner, runs, record, selected=None):
+    candidates = {"IMPORTADA", "ERRO_CONSULTA", "DIVERGENCIAS", "SIMULACAO_EXPIRADA"}
+    errors = {}
+    for unit in record["units"]:
+        code = unit["unit"]
+        if selected and code != selected:
+            continue
+        if unit["state"] not in candidates and not (unit["state"] == "AGUARDANDO_AGENTE" and not unit["job"]):
+            continue
+        try:
+            runs.queue(record["id"], code, owner, client.agent_id, lambda year, key: enqueue_ssw_task(
+                TASK, {**client.identity_payload(), "unidade_relatorio": code, "ano": str(year)},
+                idempotency_key=key, concurrency_key=f"ssw.session:{client.session_binding}",
+                target_agent_id=client.agent_id, priority=40))
+        except (ValueError, RuntimeError) as exc:
+            errors[code] = str(exc)
+    return errors
+
+
+def dashboard(record):
+    def money(row):
+        return [str(amount(value)) if value else None for value in row[2:14]]
+
+    result = []
+    for unit in record["units"]:
+        snapshot = unit["snapshot"] or {}
+        before = snapshot.get("before")
+        after = snapshot.get("expected")
+        rows = []
+        if before and after:
+            changes = {(c["event"], c["month"]): c["addition"] for c in snapshot["changes"]}
+            for original, projected in zip(before["rows"], after["rows"], strict=True):
+                rows.append({"event": original[0], "description": original[1],
+                             "before": money(original), "after": money(projected),
+                             "addition": [changes.get((original[0], m), "0.00") for m in MONTHS]})
+        result.append({"unit": unit["unit"], "state": unit["state"],
+                       "phase": "EM_CONSULTA" if unit["job_status"] == "LEASED" else None,
+                       "running": bool(unit["job"]) and
+                       unit["state"] == "AGUARDANDO_AGENTE", "budget": before["budget"] if before else None,
+                       "branch": before["branch"] if before else None, "rows": rows,
+                       "errors": unit["body"]["errors"] + snapshot.get("errors", []),
+                       "warnings": snapshot.get("warnings", []), "exclusive": snapshot.get("exclusive", []),
+                       "changes": snapshot.get("changes", []), "preview": unit["preview"]})
+    return result
+
+
+@router.get("")
+def index(request: Request):
+    _, owner, runs = access(request)
+    return templates.TemplateResponse(request, "op380.html", {
+        "csrf": request.session.setdefault("op380_csrf", secrets.token_urlsafe(32)),
+        "units": UNITS, "year": date.today().year + 1, "history": runs.list(owner),
+    }, headers=PRIVATE)
+
+
+@router.post("/importar")
+async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
+                 units: list[str] = Form(default=[]), workbook: UploadFile = File(...),
+                 action: str = Form(default="import")):
+    client, owner, runs = access(request)
+    validate_csrf(request, csrf)
+    if action not in {"inspect", "import"}:
+        raise HTTPException(422, "Ação de importação inválida.")
+    if action == "import" and (not units or len(units) != len(set(units)) or set(units) - set(UNITS)):
+        raise HTTPException(422, "Escolha as unidades que fazem parte da importação.")
+    if not (workbook.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(422, "Selecione a planilha original XLSX.")
+    try:
+        file_hash, data = await run_in_threadpool(import_workbook, await workbook.read(MAX_UPLOAD + 1), year)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if action == "inspect":
+        return JSONResponse({"year": year, "units": list(data)}, headers=PRIVATE)
+    if any(unit not in data for unit in units):
+        raise HTTPException(422, "Uma das unidades selecionadas está ausente da planilha.")
+    run = runs.create(owner, client.dominio.upper(), year, file_hash, {unit: data[unit] for unit in units})
+    record = owned(runs, run, owner)
+    # Reopening an identical import resumes units left without a job, without replaying results.
+    record["units"] = [u for u in record["units"] if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE"}]
+    errors = await run_in_threadpool(queue_units, client, owner, runs, record)
+    if errors:
+        # Session storage carries only affected unit codes, never a transport exception.
+        request.session["op380_dispatch"] = {"run": run, "units": list(errors)}
+    return RedirectResponse(f"/op380/{run}", status_code=303)
+
+
+@router.post("/simular")
+def start(request: Request, csrf: str = Form(...), run: str = Form(...), unit: str = Form(default="")):
+    client, owner, runs = access(request)
+    validate_csrf(request, csrf)
+    record = owned(runs, run, owner)
+    if unit and unit not in {entry["unit"] for entry in record["units"]}:
+        raise HTTPException(404, "Unidade não encontrada nesta importação.")
+    errors = queue_units(client, owner, runs, record, unit)
+    if request.headers.get("accept") == "application/json":
+        return JSONResponse({"errors": errors}, status_code=202, headers=PRIVATE)
+    if errors:
+        request.session["op380_dispatch"] = {"run": run, "units": list(errors)}
+    return RedirectResponse(f"/op380/{run}", status_code=303)
+
+
+@router.get("/{run}")
+def view(request: Request, run: str):
+    _, owner, runs = access(request)
+    record = sync(owned(runs, run, owner), runs)
+    dispatch = request.session.get("op380_dispatch", {})
+    if dispatch.get("run") == run:
+        request.session.pop("op380_dispatch")
+    return templates.TemplateResponse(request, "op380.html", {
+        "csrf": request.session.setdefault("op380_csrf", secrets.token_urlsafe(32)),
+        "run": record, "overlaps": runs.overlaps(record), "write_block": WRITE_BLOCK, "months": MONTHS,
+        "dashboard": dashboard(record), "audit": runs.history(run),
+        "can_authorize": getattr(request.state, "op380_can_authorize", False),
+        "dispatch": dispatch.get("units", []) if dispatch.get("run") == run else [],
+    }, headers=PRIVATE)
+
+
+@router.get("/{run}/status")
+def status(request: Request, run: str, details: bool = False):
+    _, owner, runs = access(request)
+    record = sync(owned(runs, run, owner), runs)
+    if details:
+        return JSONResponse({"units": dashboard(record), "audit": runs.history(run)}, headers=PRIVATE)
+    return JSONResponse([{"unit": unit["unit"], "state": unit["state"],
+                          "phase": "EM_CONSULTA" if unit["job_status"] == "LEASED" else None,
+                          "revision": [unit["generation"], unit["job_status"], unit["state"]]}
+                         for unit in record["units"]], headers=PRIVATE)
+
+
+@router.post("/{run}/autorizar")
+def authorize(request: Request, run: str, csrf: str = Form(...), unit: str = Form(...), preview: str = Form(...)):
+    validate_csrf(request, csrf)
+    _, owner, runs = access(request, OP380_AUTHORIZE)
+    owned(runs, run, owner)
+    try:
+        runs.authorize(run, unit, owner, preview)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return RedirectResponse(f"/op380/{run}", status_code=303)
+
+
+@router.get("/{run}/auditoria.csv")
+def report(request: Request, run: str):
+    _, owner, runs = access(request)
+    record = sync(owned(runs, run, owner), runs)
+    stream = StringIO()
+    writer = csv.writer(stream, delimiter=";")
+    writer.writerow(["Usuário", "Exercício", "Unidade", "Evento", "Mês", "Anterior", "Acréscimo", "Esperado",
+                     "Confirmado", "Estado", "Importado em"])
+    timestamps = {row["unit"]: row["occurred"] for row in reversed(runs.history(run))}
+    label = record["owner"]
+    if label.startswith(("=", "-", "+", "@", "\t", "\r", "\n")):
+        label = "'" + label
+    for unit in record["units"]:
+        changes = (unit["snapshot"] or {}).get("changes", [])
+        confirmed = {row[0]: row for row in (unit["confirmed"] or {}).get("rows", [])}
+        for change in changes or [{}]:
+            row = confirmed.get(change.get("event"))
+            value = str(amount(row[MONTHS.index(change["month"]) + 2])) if row else ""
+            writer.writerow([label, record["year"], unit["unit"], change.get("event"), change.get("month"),
+                             change.get("before"), change.get("addition"), change.get("expected"), value,
+                             unit["state"], timestamps.get(unit["unit"], record["created"])])
+    return Response("\ufeff" + stream.getvalue(), media_type="text/csv", headers={
+        **PRIVATE, "Content-Disposition": 'attachment; filename="op380-auditoria.csv"',
+    })

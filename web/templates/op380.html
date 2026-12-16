@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block content %}
+<link rel="stylesheet" href="/static/op380.css">
+<div class="budget" id="budget-center">
+  <header class="budget-header">
+    <div><p class="budget-section">Budget Center</p><h1>OP380 · Orçamento</h1>
+    <p>Confira a grade do SSW e simule os acréscimos da planilha por unidade.</p></div>
+    {% if run %}<div class="budget-actions"><a href="/op380">Importações</a><a href="/op380/{{ run.id }}/auditoria.csv">Exportar auditoria CSV</a></div>{% endif %}
+  </header>
+  {% if not run %}
+  <section class="card budget-card">
+    <h2>Nova importação</h2>
+    <form action="/op380/importar" method="post" enctype="multipart/form-data" id="budget-import">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <div class="budget-upload-grid">
+        <div class="budget-drop">
+          <label for="op380-file">Planilha de orçamento</label>
+          <p>Arraste o arquivo original ou selecione um XLSX de até 12 MiB.</p>
+          <input id="op380-file" name="workbook" type="file" accept=".xlsx" required aria-describedby="budget-file-status">
+        </div>
+        <div><label for="op380-year">Exercício</label><input id="op380-year" name="year" type="number" min="2000" max="2099" value="{{ year }}" required></div>
+      </div>
+      <p id="budget-file-status" role="status" aria-live="polite">Selecione um arquivo para identificar as unidades.</p>
+      <fieldset class="budget-select"><legend>Unidades</legend>
+        <div class="budget-actions"><button type="button" data-select="all">Selecionar todas</button><button type="button" data-select="none">Limpar seleção</button></div>
+        <div class="budget-unit-grid">
+        {% for unit in units %}<label class="budget-unit"><input type="checkbox" name="units" value="{{ unit }}"> <span>{{ unit }}</span></label>{% endfor %}
+        </div>
+      </fieldset>
+      <button type="submit">Importar e simular</button>
+    </form>
+  </section>
+  <section class="card budget-card"><h2>Histórico de importações</h2>
+    {% if history %}<ul class="budget-list">
+    {% for item in history %}<li><a href="/op380/{{ item.id }}">Exercício {{ item.year }} <time datetime="{{ item.created }}">{{ item.created }}</time></a></li>{% endfor %}
+    </ul>{% else %}<p>Nenhuma importação registrada para sua identidade.</p>{% endif %}
+  </section>
+  {% else %}
+  <p class="budget-note">{{ write_block }}</p>
+  {% if overlaps %}<p class="budget-note">Possível sobreposição com outra importação em {{ overlaps|join(', ') }}. Confira os valores antes de autorizar.</p>{% endif %}
+  <section class="card budget-card">
+    <div class="budget-heading"><div><h2>Exercício {{ run.year }}</h2><p id="budget-progress" role="status" aria-live="polite"></p></div>
+      <form action="/op380/simular" method="post" id="budget-retry" hidden>
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="run" value="{{ run.id }}">
+        <button type="submit">Simular unidades pendentes</button>
+      </form>
+    </div>
+    <p id="budget-error" role="alert" {% if not dispatch %}hidden{% endif %}>{% if dispatch %}Não foi possível enfileirar {{ dispatch|join(', ') }}. Confira a conexão e a versão do agente antes de retomar.{% endif %}</p>
+    <div id="budget-units" class="budget-unit-grid" role="group" aria-label="Orçamento por unidade"></div>
+    <noscript><p>Ative o JavaScript para acompanhar as unidades, consultar a grade e confirmar a prévia.</p>
+      <ul>{% for unit in run.units %}<li>{{ unit.unit }} · {{ unit.state }}</li>{% endfor %}</ul>
+    </noscript>
+  </section>
+  <section class="card budget-card" aria-labelledby="budget-indicators-title">
+    <div class="budget-heading"><h2 id="budget-indicators-title">Orçamento consolidado</h2><p id="budget-coverage"></p></div>
+    <div class="budget-metrics">
+      <div><span>Orçamento atual</span><strong id="budget-before">—</strong></div>
+      <div><span>Acréscimos na grade</span><strong id="budget-addition">—</strong></div>
+      <div><span>Total final previsto</span><strong id="budget-after">—</strong></div>
+    </div>
+    <details open><summary>Distribuição mensal</summary><div id="budget-chart" class="budget-chart"></div></details>
+  </section>
+  <section class="card budget-card">
+    <h2>Detalhamento orçamentário</h2>
+    <div class="budget-actions" role="group" aria-label="Visualização">
+      <button type="button" data-view="changes" aria-pressed="true">Comparativo</button>
+      <button type="button" data-view="matrix" aria-pressed="false">Matriz mensal</button>
+      <button type="button" data-view="issues" aria-pressed="false">Divergências</button>
+      <button type="button" data-view="history" aria-pressed="false">Histórico</button>
+    </div>
+    <div class="budget-tools" id="budget-tools">
+      <label>Pesquisar evento <input type="search" id="budget-search" placeholder="Código, descrição ou unidade"></label>
+      <label>Orçamento existente <select id="budget-existing"><option value="all">Todos</option><option value="yes">Com valor atual</option><option value="no">Sem valor atual</option></select></label>
+      <label id="budget-kind-label" hidden>Tipo de ocorrência <select id="budget-kind"><option value="all">Todas</option><option value="error">Impedimentos</option><option value="warning">Avisos</option><option value="exclusive">Eventos exclusivos</option></select></label>
+      <label id="budget-mode-label" hidden>Valores da matriz <select id="budget-mode"><option value="before">Atuais</option><option value="addition">Acréscimos</option><option value="after" selected>Finais previstos</option></select></label>
+    </div>
+    <div class="budget-table-wrap" tabindex="0" role="region" aria-label="Dados orçamentários">
+      <table class="budget-table" id="budget-table"></table>
+    </div>
+    <div class="budget-pagination"><button id="budget-prev" type="button">Anterior</button><span id="budget-page"></span><button id="budget-next" type="button">Próxima</button></div>
+    <div id="budget-approval"></div>
+  </section>
+  <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize}|tojson }}</script>
+  {% endif %}
+</div>
+<script src="/static/op380.js" defer></script>
+{% endblock %}

@@ -482,7 +482,14 @@ class _BrowserWorker:
             "headers": headers,
         }
         values = request_data.get("params") if method == "GET" else request_data.get("data")
-        kwargs["params" if method == "GET" else "form"] = values or {}
+        if isinstance(values, bytes):
+            if (method != "POST" or parsed.path != "/bin/ssw1155" or parsed.query
+                    or not values.startswith(b"act=SRENV|") or kwargs["max_redirects"]):
+                raise SSWBrowserTransportError("Corpo bruto fora do contrato de homologação OP380.")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            kwargs.update(data=values, max_retries=0)
+        else:
+            kwargs["params" if method == "GET" else "form"] = values or {}
         try:
             raw = context.request.fetch(url, **kwargs)
         except Exception as exc:

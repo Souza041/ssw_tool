@@ -25,7 +25,8 @@ from modules.local_agent.contracts import (
 )
 from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS,
-    MANUAL_ARTIFACT_KIND, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
+    MANUAL_ARTIFACT_KIND, MANUAL_SSW_ARTIFACT_TASKS, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
+    OP380_QUEUE_SECONDS, OP380_TASK,
 )
 
 
@@ -733,10 +734,15 @@ class LocalAgentRepository:
                 if row is None or task not in self._effective_tasks(row, paired_ceiling):
                     raise RuntimeError("O agente não tem permissão para esta tarefa.")
             self._recover_expired(db, timestamp)
+            # Only the reads from this OP380 import can wait together. Claim still checks
+            # the same session key before leasing any member of the batch.
+            op380_prefix = idempotency_key.rsplit(":", 2)[0] + ":" if task == OP380_TASK and idempotency_key else ""
             if task in MANUAL_SSW_TASKS and concurrency_key and db.execute("""
                 SELECT 1 FROM local_agent_jobs WHERE concurrency_key=? AND status IN ('QUEUED','LEASED')
+                  AND NOT (? AND task=? AND target_agent_id=?
+                           AND COALESCE(substr(idempotency_key, 1, length(?)), '')=?)
                 LIMIT 1
-            """, (concurrency_key,)).fetchone():
+            """, (concurrency_key, bool(op380_prefix), OP380_TASK, target_agent_id, op380_prefix, op380_prefix)).fetchone():
                 raise RuntimeError("Já existe uma operação pendente ou em andamento nesta sessão SSW.")
             if idempotency_key:
                 existing = db.execute(
@@ -796,12 +802,14 @@ class LocalAgentRepository:
             WHERE task=? AND status='QUEUED' AND created_at < ?
         """, (now_text, now_text, GCE_QUERY_TASK, queue_cutoff))
         manual_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=MANUAL_SSW_QUEUE_SECONDS))
+        op380_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=OP380_QUEUE_SECONDS))
         db.execute("""
             UPDATE local_agent_jobs
             SET status='CANCELLED', payload_json='{}', cancellation_requested=1, finished_at=?, updated_at=?,
                 error_message='Automação manual expirou na fila.'
-            WHERE task GLOB 'ssw.manual.*' AND status='QUEUED' AND created_at < ?
-        """, (now_text, now_text, manual_cutoff))
+            WHERE task GLOB 'ssw.manual.*' AND status='QUEUED'
+              AND created_at < CASE WHEN task=? THEN ? ELSE ? END
+        """, (now_text, now_text, OP380_TASK, op380_cutoff, manual_cutoff))
         db.execute("""
             UPDATE local_agent_agents SET current_job_id=NULL
             WHERE current_job_id IN (
@@ -1129,7 +1137,7 @@ class LocalAgentRepository:
                             for report in reports
                         },
                     }, maximum_bytes=self.max_result_bytes, label="Auditoria GCE")
-            if status == "SUCCEEDED" and row["task"] in MANUAL_SSW_TASKS:
+            if status == "SUCCEEDED" and row["task"] in MANUAL_SSW_ARTIFACT_TASKS:
                 artifact = db.execute(
                     """SELECT digest, length(content) AS size FROM local_agent_gce_reports
                        WHERE job_id=? AND kind=? AND expires_at>=?""",
@@ -1181,7 +1189,7 @@ class LocalAgentRepository:
 
     def check_manual_artifact_lease(self, *, job_id: str, agent_id: str, lease_token: str) -> None:
         with self._connect() as db:
-            if self._report_lease_task(db, job_id, agent_id, lease_token, utc_now()) not in MANUAL_SSW_TASKS:
+            if self._report_lease_task(db, job_id, agent_id, lease_token, utc_now()) not in MANUAL_SSW_ARTIFACT_TASKS:
                 raise LookupError("Lease inválido para transferência.")
 
     def store_gce_report(self, *, job_id: str, agent_id: str, lease_token: str,
@@ -1192,7 +1200,7 @@ class LocalAgentRepository:
             raise ValueError("Integridade do relatório GCE inválida.")
         current = utc_now()
         with self._transaction(immediate=True) as db:
-            eligible_tasks = MANUAL_SSW_TASKS if kind == MANUAL_ARTIFACT_KIND else {GCE_QUERY_TASK}
+            eligible_tasks = MANUAL_SSW_ARTIFACT_TASKS if kind == MANUAL_ARTIFACT_KIND else {GCE_QUERY_TASK}
             if self._report_lease_task(db, job_id, agent_id, lease_token, current) not in eligible_tasks:
                 raise LookupError("Lease inválido para transferência GCE.")
             # A tabela existente tem dois slots fixos. O resultado manual usa um
@@ -1214,9 +1222,9 @@ class LocalAgentRepository:
 
     def take_gce_reports(self, *, job_id: str, agent_id: str,
                          task: str = GCE_QUERY_TASK) -> dict[str, tuple[str, bytes]]:
-        if task != GCE_QUERY_TASK and task not in MANUAL_SSW_TASKS:
+        if task != GCE_QUERY_TASK and task not in MANUAL_SSW_ARTIFACT_TASKS:
             raise ValueError("Tarefa sem transferência de arquivos.")
-        expected = {"op455"} if task in MANUAL_SSW_TASKS else set(GCE_REPORTS)
+        expected = {"op455"} if task in MANUAL_SSW_ARTIFACT_TASKS else set(GCE_REPORTS)
         with self._transaction(immediate=True) as db:
             rows = db.execute("""
                 SELECT r.kind, r.digest, r.content FROM local_agent_gce_reports r
@@ -1227,7 +1235,7 @@ class LocalAgentRepository:
             if {row["kind"] for row in rows} != expected:
                 raise LookupError("Relatórios GCE indisponíveis ou já consumidos.")
             db.execute("DELETE FROM local_agent_gce_reports WHERE job_id=?", (job_id,))
-        if task in MANUAL_SSW_TASKS:
+        if task in MANUAL_SSW_ARTIFACT_TASKS:
             return {MANUAL_ARTIFACT_KIND: (rows[0]["digest"], rows[0]["content"])}
         return {row["kind"]: (row["digest"], row["content"]) for row in rows}
 

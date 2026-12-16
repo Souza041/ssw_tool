@@ -7,7 +7,8 @@ import os
 from typing import Any
 
 from modules.local_agent.config import (
-    GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, MANUAL_SSW_TASKS, TRUE_VALUES,
+    GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, MANUAL_SSW_TASKS,
+    OP380_SCOPES, OP380_TASK, TRUE_VALUES,
     individual_task_grants, load_server_settings,
     remote_auth_agent_for,
 )
@@ -54,7 +55,9 @@ def individual_permission_ceiling(settings) -> frozenset[str]:
         return frozenset()
     available = {task for task in delegated_tasks() if delegation_enabled(task)} if delegation_enabled() else set()
     available.add("system.ping")
-    return INDIVIDUAL_TASKS & settings.allowed_tasks & settings.paired_tasks & available
+    if OP380_TASK in available and OP380_TASK in settings.allowed_tasks and OP380_TASK in settings.paired_tasks:
+        available.update(OP380_SCOPES)
+    return (INDIVIDUAL_TASKS | OP380_SCOPES) & settings.allowed_tasks & settings.paired_tasks & available
 
 
 def initial_individual_grants(settings) -> frozenset[str]:
@@ -112,7 +115,7 @@ def enqueue_ssw_task(
             agent_id=target_agent_id, session_binding=clean_payload["session_binding"],
             offline_seconds=settings.agent_offline_seconds,
         )
-        if state["state"] != "authenticated":
+        if state["state"] != "authenticated" and not (task == OP380_TASK and state["state"] == "busy"):
             raise RuntimeError(state["message"])
         if not repository.agent_has_capability(target_agent_id, task):
             raise RuntimeError("O agente não anunciou suporte para esta automação. Verifique a versão instalada.")
