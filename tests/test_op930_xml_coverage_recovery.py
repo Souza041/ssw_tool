@@ -115,6 +115,11 @@ def test_only_explicit_no_content_response_proves_unavailability():
     response.status_code = 200
     with pytest.raises(ValueError, match="arquivo vazio"):
         XMLCTeDownloader.validar_resposta(response, "42")
+    # O diagnóstico do job de 16/12 aponta para este ValueError: HTTP 200 com HTML.
+    response.content = b"<html><body>Resposta do SSW</body></html>"
+    response.headers = {"content-type": "text/html; charset=iso-8859-1"}
+    with pytest.raises(ValueError, match="página HTML em vez do ZIP"):
+        XMLCTeDownloader.validar_resposta(response, "42")
 
 
 def test_coverage_distinguishes_transport_parser_and_not_applicable():
