@@ -14,7 +14,7 @@ a = Analysis(
     pathex=[root],
     binaries=playwright_binaries,
     datas=datas,
-    hiddenimports=playwright_hidden + ["PySide6.QtNetwork", "PySide6.QtWidgets", "PySide6.QtGui"],
+    hiddenimports=playwright_hidden + ["PySide6.QtNetwork", "PySide6.QtWidgets", "PySide6.QtGui", "operations.op380"],
     excludes=["pytest"],
     noarchive=False,
 )

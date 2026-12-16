@@ -1,0 +1,11 @@
+{
+  "version": "0.2.17",
+  "sha256": "84d0e2c04730782a4b68a7af7cc4c0021c58e258fe9d3a877112da30526cb53f",
+  "size": 375816225,
+  "published_at": null,
+  "changelog": "# Nexus Local Agent 0.2.17\n\n- Preserva a resiliência OP101/OP930 e publica execuções completas com pendências XML isoladas sem apresentar totais financeiros parciais como definitivos.\n- Inclui a OC52 nos Incidentes sem atribuir regra de débito automática.\n- Integra a consulta e prévia OP380 com importação, agente local e auditoria; a gravação financeira permanece bloqueada até homologação.\n- Mantém pareamento automático, permissões operacionais, revogação, DPAPI, proxy e sessões entre abas.\n",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}
