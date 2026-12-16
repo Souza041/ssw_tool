@@ -10,6 +10,8 @@ import hashlib
 import secrets
 import shutil
 import time
+import re
+from datetime import timezone
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
 from web import automation_metrics
@@ -22,12 +24,15 @@ class Job:
     module: str = "SSW Tool"
     status: str = "running"
     logs: queue.Queue = field(default_factory=queue.Queue)
+    log_events: list[dict[str, str]] = field(default_factory=list, repr=False)
     result_file: Path | None = None
     result_files: list[dict] = field(default_factory=list)
     progress: int = 0
     total: int = 0
     error: str | None = None
     outcome: str | None = None
+    publication_status: str | None = None
+    xml_coverage: dict[str, int] = field(default_factory=dict)
     owner: str | None = None
     private_results: TemporaryDirectory | None = field(default=None, repr=False)
     results_expire_at: float = 0
@@ -47,9 +52,23 @@ def criar_job(module: str = "SSW Tool") -> Job:
     return job
 
 
-def add_log(job: Job, mensagem: str) -> None:
-    agora = datetime.now().strftime("%H:%M:%S")
-    job.logs.put(f"[{agora}] {mensagem}")
+def add_log(job: Job, mensagem: str, *, event_at: str | None = None,
+            received_at: str | None = None) -> None:
+    now = datetime.now(timezone.utc)
+    clean = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", str(mensagem), count=1)
+    try:
+        received = datetime.fromisoformat(received_at).astimezone(timezone.utc) if received_at else now
+    except (TypeError, ValueError):
+        received = now
+    try:
+        occurred = datetime.fromisoformat(event_at).astimezone(timezone.utc) if event_at else received
+    except (TypeError, ValueError):
+        occurred = received
+    display = occurred if abs((received - occurred).total_seconds()) <= 300 else received
+    if hasattr(job, "log_events"):
+        job.log_events.append({"event_at": occurred.isoformat(), "received_at": received.isoformat(),
+                               "message": clean})
+    job.logs.put(f"[{display.astimezone().strftime('%H:%M:%S')}] {clean}")
 
 def set_progress(job: Job, progress: int, total: int) -> None:
     job.progress = progress
@@ -102,6 +121,8 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
+            if job.module == "OP930":
+                job.publication_status = "not_published"
 
             add_log(job, f"Erro: {exc}")
         finally:
@@ -188,7 +209,8 @@ def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
                 raise RuntimeError("Execução remota indisponível.")
             for entry in remote["logs"]:
                 if entry["id"] > seen:
-                    add_log(job, entry["message"])
+                    add_log(job, entry["message"], event_at=entry.get("event_at"),
+                            received_at=entry.get("created_at"))
                     seen = entry["id"]
             set_progress(job, remote["progress_current"], remote["progress_total"])
             status = remote["status"]
@@ -300,8 +322,10 @@ def _finish_manual_result(job, task, result, root, files):
 
         if len(files) != 2:
             raise RuntimeError("Arquivos de publicação OP930 incompletos.")
+        job.xml_coverage = result.get("op930_xml_coverage") or {}
         if result.get("op930_partial") is True:
             job.outcome = "partial"
+            job.publication_status = "not_published"
             job.error = "Relatório parcial. A auditoria está disponível para download e o dashboard não foi atualizado."
             return files
         # Os publishers usam nomes com extensão. A exposição web continua por índice.
@@ -314,7 +338,8 @@ def _finish_manual_result(job, task, result, root, files):
         )
         audit.rename(root / "0")
         volume.unlink()
-        job.outcome = "complete"
+        job.outcome = "complete_with_absence" if job.xml_coverage.get("INDISPONIVEL_COMPROVADO", 0) else "complete"
+        job.publication_status = "published"
         return files[:1]
     if task == "ssw.manual.documentos_lg":
         from modules.documentos_lg.service import importar_com_log

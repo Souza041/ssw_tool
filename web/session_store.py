@@ -76,6 +76,13 @@ SESSOES_CRIADAS_EM: dict[str, float] = {}
 SESSION_MAX_AGE_SECONDS = 60 * 60 * 8
 
 
+def _remote_repository():
+    from modules.local_agent.config import load_server_settings
+    from modules.local_agent.repository import LocalAgentRepository
+
+    return LocalAgentRepository(load_server_settings().database_path)
+
+
 def _fechar_client(client: Any | None) -> None:
     if client is None:
         return
@@ -86,6 +93,12 @@ def _fechar_client(client: Any | None) -> None:
 
 def criar_sessao(client: Any) -> str:
     session_id = str(uuid.uuid4())
+    if isinstance(client, RemoteAuthenticatedClient):
+        _remote_repository().save_web_remote_session(
+            session_id, dominio=client.dominio, usuario=client.usuario,
+            unidade=client.unidade, agent_id=client.agent_id,
+            session_binding=client.session_binding, ttl_seconds=SESSION_MAX_AGE_SECONDS,
+        )
     CLIENTS[session_id] = client
     SESSOES_CRIADAS_EM[session_id] = time.monotonic()
     return session_id
@@ -99,13 +112,34 @@ def obter_client(request: Request) -> Any | None:
 
     client = CLIENTS.get(session_id)
     criada_em = SESSOES_CRIADAS_EM.get(session_id)
+    if client is None or isinstance(client, RemoteAuthenticatedClient):
+        try:
+            stored = _remote_repository().load_web_remote_session(session_id)
+        except OSError:
+            stored = None
+        if stored is not None and client is None:
+            client = RemoteAuthenticatedClient(
+                stored["dominio"], stored["usuario"], stored["unidade"],
+                stored["session_binding"], stored["agent_id"],
+            )
+            CLIENTS[session_id] = client
+            SESSOES_CRIADAS_EM[session_id] = time.monotonic()
+            criada_em = SESSOES_CRIADAS_EM[session_id]
+        elif stored is None and isinstance(client, RemoteAuthenticatedClient):
+            client = None
     expirada = (
         criada_em is None
         or time.monotonic() - criada_em > SESSION_MAX_AGE_SECONDS
     )
     if client is None or expirada:
-        _fechar_client(CLIENTS.pop(session_id, None))
+        previous = CLIENTS.pop(session_id, None)
+        _fechar_client(previous)
         SESSOES_CRIADAS_EM.pop(session_id, None)
+        if previous is None or isinstance(previous, RemoteAuthenticatedClient):
+            try:
+                _remote_repository().delete_web_remote_session(session_id)
+            except OSError:
+                pass
         request.session.clear()
         return None
     if getattr(client, "remote_authenticated", False):
@@ -121,6 +155,7 @@ def obter_client(request: Request) -> Any | None:
         if not active:
             _fechar_client(CLIENTS.pop(session_id, None))
             SESSOES_CRIADAS_EM.pop(session_id, None)
+            _remote_repository().delete_web_remote_session(session_id)
             request.session.clear()
             return None
     return client
@@ -130,8 +165,11 @@ def remover_sessao(request: Request) -> None:
     session_id = request.session.get("ssw_session_id")
 
     if session_id:
-        _fechar_client(CLIENTS.pop(session_id, None))
+        previous = CLIENTS.pop(session_id, None)
+        _fechar_client(previous)
         SESSOES_CRIADAS_EM.pop(session_id, None)
+        if previous is None or isinstance(previous, RemoteAuthenticatedClient):
+            _remote_repository().delete_web_remote_session(session_id)
 
     request.session.clear()
 

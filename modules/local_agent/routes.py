@@ -5,6 +5,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from datetime import datetime
 from typing import Any
 
 from fastapi import Form, APIRouter, Header, HTTPException, Path as ApiPath, Query, Request, UploadFile, File
@@ -102,6 +103,7 @@ class HeartbeatRequest(LeaseRequest):
 class LogEntry(BaseModel):
     level: str = Field(default="INFO", max_length=10)
     message: str = Field(min_length=1)
+    event_at: datetime | None = None
 
 
 class LogsRequest(LeaseRequest):
@@ -193,6 +195,10 @@ def _agent(
         if repository.agent_revoked_or_disabled(agent_id=agent_id, token=token):
             raise HTTPException(status_code=403, detail="Acesso do agente revogado.")
         raise HTTPException(status_code=401, detail="Credenciais do agente inválidas ou revogadas.")
+    repository.sync_operational_profile(agent_id, individual_permission_ceiling(settings))
+    dynamic_tasks = repository.authenticate_dynamic_agent(agent_id=agent_id, token=token)
+    if dynamic_tasks is None:
+        raise HTTPException(status_code=403, detail="Acesso do agente revogado.")
     return agent_id, individual_task_grants(dynamic_tasks) & individual_permission_ceiling(settings)
 
 

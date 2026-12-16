@@ -33,6 +33,7 @@ def web_request(monkeypatch):
     monkeypatch.setenv("NEXUS_SSW_DELEGATION_ENABLED", "true")
     monkeypatch.setenv("NEXUS_SSW_DELEGATED_TASKS", "ssw.documentos_gce.collect_ssw")
     monkeypatch.setattr("modules.documentos.remote_ssw.queue_repository", lambda: SimpleNamespace(
+        sync_operational_profile=lambda *_: None,
         permission_state=lambda *_: {
             "identity_key": "rod/admin_teste",
             "permissions": {"ssw.documentos_gce.collect_ssw"},
@@ -41,7 +42,6 @@ def web_request(monkeypatch):
         },
         gce_pipeline_running=lambda: False,
     ))
-    monkeypatch.setattr(documentos_web, "is_admin", lambda request: True)
     return type("RequestStub", (), {"session": {
         "ssw_session_id": "sessao-teste",
         "documentos_gce_csrf": "csrf-teste",
@@ -60,11 +60,44 @@ def test_manual_endpoint_requires_valid_csrf(web_request, monkeypatch):
     assert "CSRF" in error.value.detail
 
 
-def test_manual_endpoint_requires_admin(web_request, monkeypatch):
-    monkeypatch.setattr(documentos_web, "is_admin", lambda request: False)
+def test_manual_endpoint_allows_authorized_operator(web_request, monkeypatch):
+    monkeypatch.setattr(documentos_web, "acquire_execution_lock", FakeLease)
+    monkeypatch.setattr(documentos_web, "executar_job", lambda *_args, **_kwargs: None)
+    assert documentos_web.documentos_executar(web_request, "csrf-teste")["accepted"] is True
+
+
+def test_dashboard_visibility_uses_same_operational_gate_as_endpoint(web_request, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(documentos_web, "dashboard_snapshot", lambda **_: {})
+    monkeypatch.setattr(documentos_web.templates, "TemplateResponse",
+                        lambda name, context: captured.update(context) or context)
+    documentos_web.documentos_dashboard(web_request)
+    assert captured["documents_can_execute"] is True
+    monkeypatch.setenv("NEXUS_SSW_DELEGATION_ENABLED", "false")
+    documentos_web.documentos_dashboard(web_request)
+    assert captured["documents_can_execute"] is False
     with pytest.raises(HTTPException) as error:
         documentos_web.documentos_executar(web_request, "csrf-teste")
-    assert error.value.status_code == 403
+    assert error.value.status_code == 503
+
+
+def test_non_admin_operator_can_execute_gce_with_bound_identity(web_request, monkeypatch):
+    operator = RemoteAuthenticatedClient("ROD", "operador", "CWB", "o" * 48, "windows-operator")
+    monkeypatch.setattr(operator, "session_status", lambda: {"state": "authenticated"})
+    monkeypatch.setattr(documentos_web, "obter_client", lambda request: operator)
+    monkeypatch.setattr("modules.documentos.remote_ssw.queue_repository", lambda: SimpleNamespace(
+        sync_operational_profile=lambda *_: None,
+        permission_state=lambda *_: {
+            "identity_key": "rod/operador",
+            "permissions": {"ssw.documentos_gce.collect_ssw"},
+            "capabilities": {"ssw.documentos_gce.collect_ssw"},
+            "version": "0.2.16", "synchronized": True,
+        },
+        gce_pipeline_running=lambda: False,
+    ))
+    monkeypatch.setattr(documentos_web, "acquire_execution_lock", FakeLease)
+    monkeypatch.setattr(documentos_web, "executar_job", lambda *_args, **_kwargs: None)
+    assert documentos_web.documentos_executar(web_request, "csrf-teste")["accepted"] is True
 
 
 def test_manual_endpoint_starts_background_job_without_running_pipeline(
@@ -112,6 +145,7 @@ def test_manual_endpoint_diagnoses_permission_and_agent_support(
     web_request, monkeypatch, permissions, capabilities, status, message,
 ):
     monkeypatch.setattr("modules.documentos.remote_ssw.queue_repository", lambda: SimpleNamespace(
+        sync_operational_profile=lambda *_: None,
         permission_state=lambda *_: {
             "identity_key": "rod/admin_teste", "permissions": permissions,
             "capabilities": capabilities, "version": "0.2.1", "synchronized": False,

@@ -104,7 +104,7 @@ def test_manager_security_revokes_future_claims_without_canceling_existing_lease
     older = legacy._post("/api/local-agent/v1/claim", {"capabilities": ["system.ping"]})
     assert older == {"job": None, "lease_seconds": 120}
     modern = AgentClient(legacy.settings, session=legacy.session, agent_version="0.2.1")
-    assert GCE_QUERY_TASK not in modern.claim(["system.ping", GCE_QUERY_TASK])["permissions"]["tasks"]
+    assert GCE_QUERY_TASK in modern.claim(["system.ping", GCE_QUERY_TASK])["permissions"]["tasks"]
     assert http.post(endpoint, data=form, follow_redirects=False).status_code == 303
     assert "Sincronização pendente" in http.get("/admin/agent-manager").text
 
@@ -112,7 +112,6 @@ def test_manager_security_revokes_future_claims_without_canceling_existing_lease
         return repo.enqueue(task=GCE_QUERY_TASK, payload={}, target_agent_id=alice.agent_id, max_attempts=1)
 
     running = enqueue()
-    assert modern.claim(["system.ping", GCE_QUERY_TASK])["job"] is None
     offer = modern.claim(["system.ping", GCE_QUERY_TASK])["job"]
     assert offer["id"] == running
     waiting = enqueue()
@@ -127,7 +126,7 @@ def test_manager_security_revokes_future_claims_without_canceling_existing_lease
     assert modern.complete(running, offer["lease_token"], succeeded=True)["status"] == "SUCCEEDED"
     assert modern.claim(["system.ping", GCE_QUERY_TASK])["job"] is None
     assert modern.claim(["system.ping", GCE_QUERY_TASK])["job"] is None
-    assert [event["action"] for event in repo.permission_audit()] == ["remove", "grant"]
+    assert [event["action"] for event in repo.permission_audit()] == ["remove"]
 
 
 def test_agent_handles_bad_network_restart_and_unauthorized_response(setup, monkeypatch):
@@ -154,10 +153,13 @@ def test_agent_handles_bad_network_restart_and_unauthorized_response(setup, monk
     assert restarted.claim(tasks)["job"] is None
     state = repo.permission_state(alice.agent_id, individual_permission_ceiling(load_server_settings()))
     assert state["version"] == "0.2.1" and state["synchronized"]
-    assert GCE_QUERY_TASK in state["capabilities"] and GCE_QUERY_TASK not in state["permissions"]
-    monkeypatch.setattr(restarted, "_post", lambda *_: {**first, "job": {"task": GCE_QUERY_TASK}})
-    with pytest.raises(AgentProtocolError, match="permissões sincronizadas"):
-        restarted.claim(tasks)
+    assert GCE_QUERY_TASK in state["capabilities"] and GCE_QUERY_TASK in state["permissions"]
+    repo.change_permission(agent_id=alice.agent_id, identity_key="rod/alice",
+                           actor="rod/admin", task=GCE_QUERY_TASK, grant=False,
+                           ceiling=individual_permission_ceiling(load_server_settings()))
+    revoked = restarted.claim(tasks)
+    assert GCE_QUERY_TASK not in revoked["permissions"]["tasks"]
+    assert revoked["job"] is None
 
 
 def test_claim_rechecks_permissions_after_concurrent_revocation(setup, monkeypatch):

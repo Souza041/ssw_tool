@@ -367,8 +367,10 @@ class _RemoteJobProgress:
 
         class _Logs:
             def put(_self, message: str) -> None:
+                import re
                 context.raise_if_cancelled()
-                context.log(str(message)[:4000])
+                clean = re.sub(r"^\[\d{2}:\d{2}:\d{2}\]\s*", "", str(message), count=1)
+                context.log(clean[:4000])
 
         self.logs = _Logs()
 
@@ -679,7 +681,8 @@ def _collect_manual_ssw(task, client, params, root, job):
                     xml_checkpoint.clear()
 
             job.context.on_confirmed = clear_checkpoints
-        return {"op930_partial": job.op930_partial}
+        return {"op930_partial": job.op930_partial,
+                "op930_xml_coverage": getattr(job, "op930_xml_coverage", {})}
 
     from web.documentos_lg import configurar
     from modules.documentos_lg.service import executar

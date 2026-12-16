@@ -75,7 +75,6 @@ def validar_login(request: Request):
         return RedirectResponse("/login", status_code=303)
 
     if not obter_client(request):
-        request.session.clear()
         return RedirectResponse("/login", status_code=303)
 
     return None
@@ -768,6 +767,10 @@ def job_stream(request: Request, job_id: str):
                 }
                 if job.outcome:
                     payload["outcome"] = job.outcome
+                if job.publication_status:
+                    payload["publication_status"] = job.publication_status
+                if job.xml_coverage:
+                    payload["xml_coverage"] = job.xml_coverage
                 if (job.owner or job.module == "OP930") and job.error:
                     payload["warning"] = job.error
 
@@ -775,7 +778,7 @@ def job_stream(request: Request, job_id: str):
                 return
 
             if job.status == "error":
-                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.', 'outcome': job.outcome or 'failed'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.', 'outcome': job.outcome or 'failed', 'publication_status': job.publication_status})}\n\n"
                 return
 
             time.sleep(1)
@@ -869,7 +872,8 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
                 count=1,
             )
 
-            add_log(job, message)
+            add_log(job, message, event_at=entry.get("event_at"),
+                    received_at=entry.get("created_at"))
         seen_logs = len(logs)
         set_progress(job, int(remote.get("progress_current") or 0), int(remote.get("progress_total") or 0))
         status = remote.get("status")

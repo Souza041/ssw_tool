@@ -1193,7 +1193,7 @@ body.nexus-dark .manual-execution.error { border-color: #8b3a42; background: #32
                 ↻ Recarregar painel
             </a>
 
-            {% if documents_is_admin %}
+            {% if documents_can_execute %}
                 <button id="execute-now" class="execute-now-btn" type="button">
                     ▶ Executar agora
                 </button>
@@ -1201,7 +1201,7 @@ body.nexus-dark .manual-execution.error { border-color: #8b3a42; background: #32
         </div>
     </div>
 
-    {% if documents_is_admin %}
+    {% if documents_can_execute %}
         <section id="manual-execution" class="manual-execution" aria-live="polite">
             <div class="manual-execution-head">
                 <strong id="manual-execution-message">Preparando execução...</strong>

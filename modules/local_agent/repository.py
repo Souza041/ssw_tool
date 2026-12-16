@@ -325,6 +325,12 @@ class LocalAgentRepository:
                     agent_id TEXT PRIMARY KEY REFERENCES local_agent_credentials(agent_id),
                     source TEXT NOT NULL, created_at TEXT NOT NULL, bound_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS nexus_web_remote_sessions (
+                    session_hash TEXT PRIMARY KEY,
+                    dominio TEXT NOT NULL, usuario TEXT NOT NULL, unidade TEXT NOT NULL,
+                    agent_id TEXT NOT NULL, session_binding TEXT NOT NULL,
+                    created_at TEXT NOT NULL, expires_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS local_agent_login_flows (
                     request_id TEXT PRIMARY KEY,
                     code_challenge TEXT NOT NULL,
@@ -423,6 +429,9 @@ class LocalAgentRepository:
             credential_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_agent_credentials)")}
             if "expires_at" not in credential_columns:
                 db.execute("ALTER TABLE local_agent_credentials ADD COLUMN expires_at TEXT")
+            log_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_agent_logs)")}
+            if "event_at" not in log_columns:
+                db.execute("ALTER TABLE local_agent_logs ADD COLUMN event_at TEXT")
             db.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_local_agent_jobs_idempotency
                 ON local_agent_jobs(idempotency_key)
@@ -1036,9 +1045,16 @@ class LocalAgentRepository:
             level = str(entry.get("level") or "INFO").upper()
             if level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
                 raise ValueError("Nível de log inválido.")
+            event_at = entry.get("event_at")
+            if isinstance(event_at, datetime):
+                event_at = utc_text(event_at)
+            elif event_at is not None:
+                try:
+                    event_at = utc_text(datetime.fromisoformat(str(event_at)))
+                except ValueError:
+                    event_at = None
             normalized.append((
-                level,
-                checked_log_message(entry.get("message"), maximum_bytes=self.max_log_bytes),
+                level, checked_log_message(entry.get("message"), maximum_bytes=self.max_log_bytes), event_at,
             ))
         with self._transaction(immediate=True) as db:
             timestamp = utc_text(now or utc_now())
@@ -1050,9 +1066,9 @@ class LocalAgentRepository:
             if lease is None:
                 raise LookupError("Lease inválido para logs.")
             db.executemany("""
-                INSERT INTO local_agent_logs(job_id, created_at, level, message)
-                VALUES (?, ?, ?, ?)
-            """, [(job_id, timestamp, level, message) for level, message in normalized])
+                INSERT INTO local_agent_logs(job_id, created_at, level, message, event_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, [(job_id, timestamp, level, message, event_at) for level, message, event_at in normalized])
         return len(normalized)
 
     def complete(
@@ -1246,7 +1262,7 @@ class LocalAgentRepository:
             if row is None:
                 return None
             logs = db.execute("""
-                SELECT id, created_at, level, message FROM local_agent_logs
+                SELECT id, created_at, event_at, level, message FROM local_agent_logs
                 WHERE job_id=? ORDER BY id DESC LIMIT ?
             """, (job_id, max(1, min(log_limit, 1000)))).fetchall()
         result = dict(row)
@@ -1581,6 +1597,46 @@ class LocalAgentRepository:
             "synchronized": bool(agent and agent["permission_ack"] == permission_revision(tasks)),
         }
 
+    def sync_operational_profile(self, agent_id: str, ceiling: frozenset[str]) -> None:
+        """Completa grants operacionais; a última remoção explícita prevalece."""
+        if not ceiling:
+            return
+        with self._transaction(immediate=True) as db:
+            binding = self._active_binding(db, agent_id)
+            if binding is None:
+                return
+            identity = binding["identity_key"]
+            current = frozenset(json.loads(binding["tasks_json"]))
+            audit = db.execute("""
+                SELECT task, action FROM local_agent_permission_audit
+                WHERE identity_key=? ORDER BY id DESC
+            """, (identity,)).fetchall()
+            latest = {}
+            for row in audit:
+                latest.setdefault(row["task"], row["action"])
+            denied = {task for task, action in latest.items() if action == "remove"}
+            allowed = ceiling - denied
+            updated = (current - denied) | allowed
+            if updated == current:
+                return
+            now = utc_text(utc_now())
+            serialized = json.dumps(sorted(updated))
+            db.execute("""
+                INSERT INTO local_agent_identity_permissions(identity_key,tasks_json,updated_at)
+                VALUES (?,?,?) ON CONFLICT(identity_key) DO UPDATE SET
+                    tasks_json=excluded.tasks_json, updated_at=excluded.updated_at
+            """, (identity, serialized, now))
+            db.execute("""
+                UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id IN (
+                    SELECT agent_id FROM local_agent_identity_agents WHERE identity_key=? AND revoked_at IS NULL
+                    UNION SELECT agent_id FROM local_agent_user_bindings WHERE identity_key=? AND revoked_at IS NULL
+                ) AND revoked_at IS NULL
+            """, (serialized, identity, identity))
+            db.execute("""
+                INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
+                VALUES (?,?,?,?, 'sync-operational-profile')
+            """, (now, identity, agent_id, "profile"))
+
     def change_permission(self, *, agent_id: str, identity_key: str, actor: str,
                           task: str, grant: bool, ceiling: frozenset[str]) -> bool:
         checked_task(task)
@@ -1709,6 +1765,34 @@ class LocalAgentRepository:
                 ORDER BY id DESC LIMIT 100
             """).fetchall()
         return [dict(row) for row in rows]
+
+    def save_web_remote_session(self, session_id: str, *, dominio: str, usuario: str,
+                                unidade: str, agent_id: str, session_binding: str,
+                                ttl_seconds: int) -> None:
+        now = utc_now()
+        digest = hashlib.sha256(session_id.encode()).hexdigest()
+        with self._transaction(immediate=True) as db:
+            db.execute("""
+                INSERT INTO nexus_web_remote_sessions
+                    (session_hash,dominio,usuario,unidade,agent_id,session_binding,created_at,expires_at)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (digest, dominio, usuario, unidade, agent_id, session_binding,
+                  utc_text(now), utc_text(now + timedelta(seconds=ttl_seconds))))
+
+    def load_web_remote_session(self, session_id: str) -> dict[str, str] | None:
+        digest = hashlib.sha256(session_id.encode()).hexdigest()
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT dominio,usuario,unidade,agent_id,session_binding,created_at
+                FROM nexus_web_remote_sessions
+                WHERE session_hash=? AND expires_at>?
+            """, (digest, utc_text(utc_now()))).fetchone()
+        return dict(row) if row else None
+
+    def delete_web_remote_session(self, session_id: str) -> None:
+        digest = hashlib.sha256(session_id.encode()).hexdigest()
+        with self._transaction(immediate=True) as db:
+            db.execute("DELETE FROM nexus_web_remote_sessions WHERE session_hash=?", (digest,))
 
     def permission_audit(self) -> list[dict[str, Any]]:
         with self._connect() as db:

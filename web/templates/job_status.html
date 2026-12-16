@@ -72,7 +72,11 @@
 
         if (data.type === "done") {
             if (data.outcome === "partial") {
-                document.getElementById("download-outcome").textContent = "Relatório parcial disponível.";
+                document.getElementById("download-outcome").textContent = "Execução parcial recuperável; relatório não publicado.";
+            } else if (data.outcome === "complete_with_absence") {
+                document.getElementById("download-outcome").textContent = "Execução completa com XMLs comprovadamente indisponíveis; relatório publicado com cobertura limitada.";
+            } else if (data.publication_status === "published") {
+                document.getElementById("download-outcome").textContent = "Execução completa; relatório publicado.";
             }
             if (data.total && data.total > 0) {
                 progressText.textContent = `${data.progress}/${data.total}`;

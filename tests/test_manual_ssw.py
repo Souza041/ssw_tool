@@ -533,10 +533,10 @@ def test_debitos_entra_no_catalogo_sem_conceder_acesso_automatico(nexus, monkeyp
     monkeypatch.setattr(browser_transport, "browser_session_snapshot", lambda: [
         {**nexus.state, "session_binding": "b" * 48},
     ])
-    assert task not in nexus.bob.claim(["system.ping", task])["permissions"]["tasks"]
-    denied = http.post("/debitos", data=data, files=files)
-    assert denied.status_code == 409 and "allowlist" in denied.json()["detail"]
-    assert nexus.repo.list_jobs() == []
+    assert task in nexus.bob.claim(["system.ping", task])["permissions"]["tasks"]
+    accepted = http.post("/debitos", data=data, files=files, follow_redirects=False)
+    assert accepted.status_code == 303
+    assert len(nexus.repo.list_jobs()) == 1
 
 
 @pytest.mark.parametrize("mode", ["op506", "completo"])

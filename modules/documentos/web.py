@@ -16,7 +16,6 @@ from modules.documentos.services.dashboard import (
 )
 from modules.documentos.execution import execute_daily_documents
 from modules.documentos.services.daily_pipeline import acquire_execution_lock
-from web.admin_access import is_admin
 from web.jobs import JOBS, add_log, criar_job, executar_job, set_progress
 from web.session_store import RemoteAuthenticatedClient, obter_client
 
@@ -34,11 +33,42 @@ _latest_manual_job_id: str | None = None
 _manual_job_owners: dict[str, str] = {}
 
 
-def _require_documents_admin(request: Request) -> None:
-    if not request.session.get("ssw_session_id") or obter_client(request) is None:
-        raise HTTPException(status_code=401, detail="Sessão expirada. Entre novamente.")
-    if not is_admin(request):
-        raise HTTPException(status_code=403, detail="Execução restrita a administradores.")
+def _gce_operational_client(request: Request) -> RemoteAuthenticatedClient:
+    from modules.local_agent.config import GCE_QUERY_TASK, load_server_settings
+    from modules.local_agent.delegation import delegation_enabled, individual_permission_ceiling
+    from modules.documentos.remote_ssw import queue_repository
+
+    client = obter_client(request)
+    if client is None:
+        raise HTTPException(401, "Sessão expirada. Entre novamente.")
+    if not isinstance(client, RemoteAuthenticatedClient):
+        raise HTTPException(409, "Entre no Nexus pelo agente deste computador antes de executar GCE.")
+    if not delegation_enabled(GCE_QUERY_TASK):
+        raise HTTPException(503, "A coleta GCE no agente individual está desativada.")
+    status = client.session_status()
+    if status["state"] != "authenticated":
+        raise HTTPException(409, status["message"])
+    settings = load_server_settings()
+    repo = queue_repository()
+    if client.agent_id == settings.remote_auth_agent_id:
+        raise HTTPException(403, "O GCE manual exige sessão no agente individual.")
+    if client.agent_id in settings.tokens:
+        if GCE_QUERY_TASK not in settings.agent_tasks.get(client.agent_id, ()):
+            raise HTTPException(403, "Este agente não tem permissão para a coleta GCE.")
+        if not repo.agent_has_capability(client.agent_id, GCE_QUERY_TASK):
+            raise HTTPException(409, "O agente não anuncia suporte à coleta GCE.")
+    else:
+        ceiling = individual_permission_ceiling(settings)
+        repo.sync_operational_profile(client.agent_id, ceiling)
+        state = repo.permission_state(client.agent_id, ceiling)
+        identity = f"{client.dominio}/{client.usuario}".casefold()
+        if state is None or state["identity_key"] != identity or GCE_QUERY_TASK not in state["permissions"]:
+            raise HTTPException(403, "Este agente não tem permissão para a coleta GCE.")
+        if GCE_QUERY_TASK not in state["capabilities"]:
+            raise HTTPException(409, "O agente não suporta a coleta GCE. Atualize o Nexus Local Agent.")
+        if state["version"] and not state["synchronized"]:
+            raise HTTPException(409, "Sincronização de permissões pendente. Aguarde o próximo contato do agente.")
+    return client
 
 
 def _job_logs(job) -> list[str]:
@@ -83,8 +113,14 @@ def documentos_dashboard(
     pending_status: str = "",
     lifecycle_status: str = "ACTIVE",
 ):
-    if not request.session.get("ssw_session_id"):
+    if obter_client(request) is None:
         return RedirectResponse("/login", status_code=303)
+
+    try:
+        _gce_operational_client(request)
+        can_execute = True
+    except HTTPException:
+        can_execute = False
 
     snapshot = dashboard_snapshot(
         page=page,
@@ -105,7 +141,7 @@ def documentos_dashboard(
         {
             "request": request,
             "dashboard": snapshot,
-            "documents_is_admin": is_admin(request),
+            "documents_can_execute": can_execute,
             "documents_csrf_token": csrf_token,
         },
     )
@@ -118,43 +154,14 @@ def documentos_executar(
 ):
     """Reserva a trava e entrega o pipeline existente a uma thread daemon."""
     global _latest_manual_job_id
-    _require_documents_admin(request)
+    client = _gce_operational_client(request)
 
     expected = str(request.session.get("documentos_gce_csrf") or "")
     if not expected or not csrf_token or not secrets.compare_digest(expected, csrf_token):
         raise HTTPException(status_code=403, detail="Token CSRF inválido. Recarregue a página.")
 
-    from modules.local_agent.config import GCE_QUERY_TASK, load_server_settings
-    from modules.local_agent.delegation import delegation_enabled, individual_permission_ceiling
-
-    client = obter_client(request)
-    if not isinstance(client, RemoteAuthenticatedClient):
-        raise HTTPException(409, "Entre no Nexus pelo agente deste computador antes de executar GCE.")
-    if not delegation_enabled(GCE_QUERY_TASK):
-        raise HTTPException(503, "A coleta GCE no agente individual está desativada.")
-    status = client.session_status()
-    if status["state"] != "authenticated":
-        raise HTTPException(409, status["message"])
-
     from modules.documentos.remote_ssw import queue_repository
     repo = queue_repository()
-    settings = load_server_settings()
-    if client.agent_id == settings.remote_auth_agent_id:
-        raise HTTPException(403, "O GCE manual exige sessão no agente individual.")
-    if client.agent_id in settings.tokens:
-        if GCE_QUERY_TASK not in settings.agent_tasks.get(client.agent_id, ()):
-            raise HTTPException(403, "Este agente não tem permissão para a coleta GCE.")
-        if not repo.agent_has_capability(client.agent_id, GCE_QUERY_TASK):
-            raise HTTPException(409, "O agente não anuncia suporte à coleta GCE.")
-    else:
-        state = repo.permission_state(client.agent_id, individual_permission_ceiling(settings))
-        identity = f"{client.dominio}/{client.usuario}".casefold()
-        if state is None or state["identity_key"] != identity or GCE_QUERY_TASK not in state["permissions"]:
-            raise HTTPException(403, "Este agente não tem permissão para a coleta GCE. Solicite autorização no Agent Manager.")
-        if GCE_QUERY_TASK not in state["capabilities"]:
-            raise HTTPException(409, "O agente não suporta a coleta GCE. Atualize para o Nexus Local Agent 0.2.1.")
-        if state["version"] and not state["synchronized"]:
-            raise HTTPException(409, "Sincronização de permissões pendente. Aguarde o próximo contato do agente.")
 
     try:
         execution_lease = acquire_execution_lock()
@@ -190,7 +197,7 @@ def documentos_executar(
 
 @router.get("/documentos/executar/status")
 def documentos_execution_status(request: Request, job_id: str = ""):
-    _require_documents_admin(request)
+    _gce_operational_client(request)
     selected_id = job_id or _latest_manual_job_id or ""
     owner = _manual_job_owners.get(selected_id)
     job = JOBS.get(selected_id) if owner == request.session.get("ssw_session_id") else None

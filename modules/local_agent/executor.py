@@ -404,7 +404,8 @@ class LocalAgentExecutor:
         buffered_logs: list[dict[str, str]] = []
 
         def log_callback(level: str, message: str) -> None:
-            buffered_logs.append({"level": level, "message": message})
+            buffered_logs.append({"level": level, "message": message,
+                                  "event_at": datetime.now(timezone.utc).isoformat()})
             if len(buffered_logs) >= 10:
                 try:
                     self.client.logs(job_id, lease_token, list(buffered_logs))
