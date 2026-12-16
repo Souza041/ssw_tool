@@ -6,6 +6,7 @@ import pandas as pd
 
 from operations.incidentes.danfe_downloader import (
     XMLCTeDownloader,
+    XMLIndisponivelSSW,
 )
 from operations.incidentes.enrich import (
     encontrar_coluna_ctrc,
@@ -166,13 +167,14 @@ def baixar_xmls_cte(
 
             base.at[
                 indice,
-                "STATUS_DOWNLOAD_XML",
-            ] = "OK"
-
-            base.at[
-                indice,
                 "ARQUIVO_ZIP_CTE",
             ] = str(arquivo_zip)
+
+        except XMLIndisponivelSSW:
+            falhas_consecutivas = 0
+            base.at[indice, "STATUS_DOWNLOAD_XML"] = "INDISPONIVEL_SSW"
+            base.at[indice, "ERRO_DOWNLOAD_XML"] = "SSW confirmou ausência de XML (HTTP 204)."
+            log(f"XML indisponível no SSW | CTRC={ctrc} | sequencial={sequencial}")
 
         except Exception as exc:
             check_cancel()

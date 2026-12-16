@@ -982,10 +982,18 @@
 
         setText(
             elements.kpiCargoValue,
-            formatCurrency(
-                kpis.valor_total_carga
-            )
+            kpis.valor_total_carga == null
+                ? 'Indisponível (XML ausente)'
+                : formatCurrency(kpis.valor_total_carga)
         );
+        const coverageNotice = document.getElementById('xmlCoverageNotice');
+        if (coverageNotice) {
+            const missing = Number(kpis.xml_indisponivel_comprovado || 0);
+            coverageNotice.hidden = missing === 0;
+            coverageNotice.textContent = missing
+                ? `${missing} XML(s) comprovadamente indisponível(is) no SSW. O valor total de carga é desconhecido; indicadores financeiros derivados não representam o total integral.`
+                : '';
+        }
 
         setText(
             elements.kpiDebits,

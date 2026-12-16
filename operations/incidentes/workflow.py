@@ -469,9 +469,16 @@ def executar_incidentes_op930(
         log=log,
     )
 
-    falhas_xml = base_enriquecida["STATUS_DOWNLOAD_XML"].isin(
-        {"ERRO", "ERRO_CACHE", "SEM_SEQUENCIAL"}
-    ) | ~base_enriquecida["STATUS_PARSER_XML"].isin({"OK", "CACHE"})
+    from operations.incidentes.xml_coverage import PENDING, UNAVAILABLE, with_xml_coverage
+
+    base_enriquecida, cobertura_xml = with_xml_coverage(base_enriquecida)
+    log("Cobertura XML: " + ", ".join(f"{chave}={valor}" for chave, valor in sorted(cobertura_xml.items())))
+    if job is not None:
+        job.op930_xml_coverage = cobertura_xml
+    falhas_xml = base_enriquecida["COBERTURA_XML"].isin(PENDING)
+    ausencias_xml = cobertura_xml.get(UNAVAILABLE, 0)
+    if ausencias_xml:
+        log(f"{ausencias_xml} XML(s) comprovadamente indisponível(is) no SSW; dados financeiros do XML permanecem desconhecidos.")
     if falhas_xml.any():
         parcial = True
         aviso = f"Relatório parcial. {int(falhas_xml.sum())} registro(s) com XML pendente."

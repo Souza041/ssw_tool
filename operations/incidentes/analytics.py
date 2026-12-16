@@ -214,6 +214,11 @@ def serie_numerica(
     )
 
 
+def soma_valor_conhecido(valores: pd.Series) -> float:
+    """Não apresenta subtotal incompleto como se fosse um total conhecido."""
+    return float(valores.sum()) if valores.notna().all() else float("nan")
+
+
 def serie_data(
     df: pd.DataFrame,
     coluna: Optional[str],
@@ -494,6 +499,10 @@ def preparar_base_analitica(
         base,
         coluna_valor_carga,
     )
+    if "COBERTURA_XML" in base:
+        base["AN_VALOR_CARGA"] = base["AN_VALOR_CARGA"].where(
+            base["COBERTURA_XML"].eq("PROCESSADO")
+        )
 
     base["AN_DATA"] = serie_data(
         base,
@@ -611,10 +620,7 @@ def gerar_indicadores(
         .nunique()
     )
 
-    valor_total_carga = float(
-        base_unica["AN_VALOR_CARGA"]
-        .sum()
-    )
+    valor_total_carga = soma_valor_conhecido(base_unica["AN_VALOR_CARGA"])
 
     debitos = int(
         base_unica["AN_STATUS_DEBITO"]
@@ -757,7 +763,7 @@ def _ranking_generico(
             ),
             VALOR_CARGA=(
                 "AN_VALOR_CARGA",
-                "sum",
+                soma_valor_conhecido,
             ),
         )
         .reset_index()
@@ -942,7 +948,7 @@ def gerar_ranking_produtos(
             ),
             VALOR_CARGA=(
                 "AN_VALOR_CARGA",
-                "sum",
+                soma_valor_conhecido,
             ),
         )
         .reset_index()
@@ -1053,7 +1059,7 @@ def gerar_status_debitos(
             ),
             VALOR_CARGA=(
                 "AN_VALOR_CARGA",
-                "sum",
+                soma_valor_conhecido,
             ),
         )
         .reset_index()
@@ -1312,7 +1318,7 @@ def gerar_evolucao_mensal(
             ),
             VALOR_CARGA=(
                 "AN_VALOR_CARGA",
-                "sum",
+                soma_valor_conhecido,
             ),
         )
         .reset_index()
@@ -1387,7 +1393,7 @@ def gerar_evolucao_diaria(
             ),
             VALOR_CARGA=(
                 "AN_VALOR_CARGA",
-                "sum",
+                soma_valor_conhecido,
             ),
         )
         .reset_index()

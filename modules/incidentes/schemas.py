@@ -151,7 +151,8 @@ class DashboardKPIs(BaseModel):
     indice_incidencia_op930: Optional[float] = None
     total_registros: int = 0
 
-    valor_total_carga: float = 0.0
+    valor_total_carga: Optional[float] = None
+    xml_indisponivel_comprovado: int = 0
 
     total_debitos: int = 0
     total_nao_debitos: int = 0

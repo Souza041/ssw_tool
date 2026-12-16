@@ -253,6 +253,8 @@ class IncidentesService:
                 coluna_valor,
             )
         )
+        cobertura = base.get("COBERTURA_XML")
+        xml_indisponivel = int(cobertura.astype(str).eq("INDISPONIVEL_COMPROVADO").sum()) if cobertura is not None else 0
 
         contagem_status = (
             self._contar_valores(
@@ -346,10 +348,8 @@ class IncidentesService:
             total_ctrcs_volume_op930=volume_kpis[0],
             indice_incidencia_op930=volume_kpis[1],
             total_registros=total_registros,
-            valor_total_carga=round(
-                valor_total_carga,
-                2,
-            ),
+            valor_total_carga=None if xml_indisponivel else round(valor_total_carga, 2),
+            xml_indisponivel_comprovado=xml_indisponivel,
             total_debitos=total_debitos,
             total_nao_debitos=(
                 total_nao_debitos

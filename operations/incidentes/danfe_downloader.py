@@ -8,6 +8,10 @@ from urllib.parse import unquote
 
 from ssw.client import SSWClient
 
+
+class XMLIndisponivelSSW(RuntimeError):
+    """O SSW respondeu explicitamente que não há conteúdo XML."""
+
 class XMLCTeDownloader:
     PREFIXO_ARQUIVO = "000800"
 
@@ -106,6 +110,8 @@ class XMLCTeDownloader:
         response,
         sequencial: str,
     ) -> None:
+        if response.status_code == 204:
+            raise XMLIndisponivelSSW("O SSW respondeu sem conteúdo XML (HTTP 204).")
         if response.status_code != 200:
             raise ValueError(
                 "Falha ao baixar ZIP do CT-e "
@@ -256,6 +262,8 @@ class XMLCTeDownloader:
             },
         )
 
+        if response.status_code == 204:
+            raise XMLIndisponivelSSW("O SSW respondeu sem conteúdo XML (HTTP 204).")
         if response.status_code != 200:
             raise ValueError(
                 "Falha ao preparar ZIP do CT-e "
