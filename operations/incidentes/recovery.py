@@ -5,9 +5,12 @@ from pathlib import Path
 import pandas as pd
 
 from operations.incidentes.exporter import exportar_incidentes
-from operations.incidentes.xml_coverage import PENDING, with_xml_coverage
+from operations.incidentes.xml_coverage import (
+    PENDING, download_pendencies_are_publishable, with_xml_coverage,
+)
 from operations.incidentes.xml_enricher import baixar_xmls_cte
 from operations.incidentes.xml_parser_enricher import enriquecer_base_com_xml_cte
+from modules.incidentes.integridade import validar_identidade_origem_disponivel
 
 
 def recuperar_xmls_pendentes(
@@ -56,3 +59,43 @@ def recuperar_xmls_pendentes(
     output_dir.mkdir(parents=True, exist_ok=True)
     exportar_incidentes(df=base, caminho_saida=target)
     return target, counts
+
+
+def preparar_publicacao_existente(
+    auditoria: Path, base_original: Path | None, volume: Path, *, output_dir: Path,
+    expected_rows: int, extraction_verified: bool, download_finished_verified: bool,
+) -> tuple[Path, Path, dict[str, int]]:
+    """Prepara uma cópia publicável sem consultar SSW ou alterar snapshots ativos."""
+    if not extraction_verified or not download_finished_verified:
+        raise ValueError("Manifesto de extração e conclusão do download não comprovados.")
+    auditoria = Path(auditoria).resolve(strict=True)
+    base_original = Path(base_original).resolve(strict=True) if base_original is not None else None
+    volume = Path(volume).resolve(strict=True)
+    output_dir = Path(output_dir).resolve()
+    if expected_rows <= 0 or any(output_dir / "incidentes_op930_validado.xlsx" == path for path in
+                                  (auditoria, base_original, volume) if path is not None):
+        raise ValueError("Destino ou total esperado inválido.")
+    original = pd.read_excel(base_original) if base_original is not None else None
+    atual = pd.read_excel(auditoria, sheet_name="AUDITORIA")
+    base_volume = pd.read_excel(volume)
+    if (original is not None and len(original) != expected_rows) or len(atual) != expected_rows:
+        raise ValueError("Contagem OP930 original ou auditoria divergente.")
+    if (base_volume.empty or "CTRC" not in base_volume or base_volume["CTRC"].isna().any()
+            or base_volume["CTRC"].astype(str).str.strip().eq("").any()
+            or base_volume["CTRC"].astype(str).duplicated().any()):
+        raise ValueError("Base de volume OP930 ausente ou inválida.")
+    if original is not None:
+        validar_identidade_origem_disponivel(
+            original=original, atual=atual, etapa="PUBLICACAO_EXISTENTE", log=lambda _: None,
+        )
+    elif "CTRC" not in atual or atual["CTRC"].isna().any():
+        raise ValueError("Chaves CTRC ausentes na auditoria.")
+    if "STATUS_OP101" not in atual or not atual["STATUS_OP101"].eq("OK").all():
+        raise ValueError("Consultas OP101 incompletas na auditoria.")
+    atual, counts = with_xml_coverage(atual)
+    if not download_pendencies_are_publishable(atual, finished=True):
+        raise ValueError("Falha XML estrutural ou processamento incompleto.")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / "incidentes_op930_validado.xlsx"
+    exportar_incidentes(df=atual, caminho_saida=target)
+    return target, volume, counts

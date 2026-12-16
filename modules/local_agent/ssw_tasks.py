@@ -663,9 +663,12 @@ def _collect_manual_ssw(task, client, params, root, job):
             log_failure("xml_checkpoint_abertura", exc, job_id=job.agent_job_id)
             xml_checkpoint = None
         job.op930_partial = False
+        job.op930_pending = 0
 
         def publicar(auditoria, volume):
-            label = "Auditoria parcial" if job.op930_partial else f"{params['data_inicial']} até {params['data_final']}"
+            label = ("Auditoria parcial" if job.op930_partial else
+                     "Concluído com pendências" if job.op930_pending else
+                     f"{params['data_inicial']} até {params['data_final']}")
             job.result_files = [
                 {"path": auditoria, "periodo": label},
                 {"path": volume, "periodo": "Volume OP930"},
@@ -674,7 +677,7 @@ def _collect_manual_ssw(task, client, params, root, job):
         timeout = params.pop("timeout")
         executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job,
                                   publicar=publicar, checkpoint=checkpoint, xml_checkpoint=xml_checkpoint, **params)
-        if not job.op930_partial:
+        if not job.op930_partial and not job.op930_pending:
             def clear_checkpoints():
                 checkpoint.clear()
                 if xml_checkpoint is not None:
@@ -682,6 +685,7 @@ def _collect_manual_ssw(task, client, params, root, job):
 
             job.context.on_confirmed = clear_checkpoints
         return {"op930_partial": job.op930_partial,
+                "op930_pending": job.op930_pending,
                 "op930_xml_coverage": getattr(job, "op930_xml_coverage", {})}
 
     from web.documentos_lg import configurar

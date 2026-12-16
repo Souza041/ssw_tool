@@ -38,6 +38,17 @@ class Repository:
         return self.volume.copy()
 
 
+def test_dashboard_keeps_pending_xml_financial_values_unknown():
+    known = {**row("A", valor="100,00"), "COBERTURA_XML": "PROCESSADO"}
+    unknown = {**row("B", status="PENDENTE", valor=None),
+               "COBERTURA_XML": "CAUSA_DESCONHECIDA"}
+    service = IncidentesService(Repository([known, unknown], [row("A"), row("B")]))
+    dashboard = service.dashboard()
+    assert dashboard.kpis.xml_pendente == 1
+    assert dashboard.kpis.valor_total_carga is None
+    assert service._numero_linha(pd.Series(unknown), ["VALOR_CARGA_CTE"]) is None
+
+
 def test_op930_volume_distinct_scope_period_and_oc11_separation():
     incidents = [
         row("A", valor="100,00"), row("A", grupo="G2", cliente="C2", codigo="011.0", valor="100,00"),

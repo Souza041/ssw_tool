@@ -983,15 +983,16 @@
         setText(
             elements.kpiCargoValue,
             kpis.valor_total_carga == null
-                ? 'Indisponível (XML ausente)'
+                ? 'Desconhecido (cobertura XML incompleta)'
                 : formatCurrency(kpis.valor_total_carga)
         );
         const coverageNotice = document.getElementById('xmlCoverageNotice');
         if (coverageNotice) {
             const missing = Number(kpis.xml_indisponivel_comprovado || 0);
-            coverageNotice.hidden = missing === 0;
-            coverageNotice.textContent = missing
-                ? `${missing} XML(s) comprovadamente indisponível(is) no SSW. O valor total de carga é desconhecido; indicadores financeiros derivados não representam o total integral.`
+            const pending = Number(kpis.xml_pendente || 0);
+            coverageNotice.hidden = missing + pending === 0;
+            coverageNotice.textContent = missing + pending
+                ? `Concluído com pendências. XMLs processados: ${Number(kpis.total_registros || 0) - missing - pending}; indisponíveis comprovados: ${missing}; pendentes: ${pending}. O valor total de carga é desconhecido; indicadores financeiros derivados não representam o total integral.`
                 : '';
         }
 
@@ -3299,6 +3300,9 @@
 
 
     function formatCurrency(value) {
+        if (value == null || value === '') {
+            return 'Desconhecido';
+        }
         return new Intl.NumberFormat(
             'pt-BR',
             {

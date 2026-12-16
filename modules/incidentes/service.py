@@ -255,6 +255,9 @@ class IncidentesService:
         )
         cobertura = base.get("COBERTURA_XML")
         xml_indisponivel = int(cobertura.astype(str).eq("INDISPONIVEL_COMPROVADO").sum()) if cobertura is not None else 0
+        xml_pendente = int(cobertura.astype(str).isin({
+            "FALHA_TEMPORARIA", "FALHA_PROCESSAMENTO", "CAUSA_DESCONHECIDA",
+        }).sum()) if cobertura is not None else 0
 
         contagem_status = (
             self._contar_valores(
@@ -348,8 +351,9 @@ class IncidentesService:
             total_ctrcs_volume_op930=volume_kpis[0],
             indice_incidencia_op930=volume_kpis[1],
             total_registros=total_registros,
-            valor_total_carga=None if xml_indisponivel else round(valor_total_carga, 2),
+            valor_total_carga=None if xml_indisponivel or xml_pendente else round(valor_total_carga, 2),
             xml_indisponivel_comprovado=xml_indisponivel,
+            xml_pendente=xml_pendente,
             total_debitos=total_debitos,
             total_nao_debitos=(
                 total_nao_debitos
@@ -456,6 +460,8 @@ class IncidentesService:
     def _valor_cargas_oc11(self, df: pd.DataFrame) -> Optional[float]:
         if df.empty:
             return 0.0
+        if "COBERTURA_XML" in df and not df["COBERTURA_XML"].eq("PROCESSADO").all():
+            return None
         ctrc = self._encontrar_coluna(df, ["CTRC", "NUMERO_CTRC", "NUM_CTRC"])
         valor = self._encontrar_coluna(df, ["VALOR_CARGA_CTE", "VALOR_CARGA", "VALOR_TOTAL_CARGA"])
         if ctrc is None or valor is None:
@@ -1175,6 +1181,10 @@ class IncidentesService:
                     base[coluna_valor]
                 )
             )
+            if "COBERTURA_XML" in base:
+                base_temporaria["VALOR"] = base_temporaria["VALOR"].where(
+                    base["COBERTURA_XML"].eq("PROCESSADO")
+                )
         else:
             base_temporaria["VALOR"] = 0.0
 
@@ -1202,7 +1212,7 @@ class IncidentesService:
                 ),
                 VALOR_CARGA=(
                     "VALOR",
-                    "sum",
+                    lambda values: values.sum() if values.notna().all() else float("nan"),
                 ),
             )
             .reset_index()
@@ -1277,16 +1287,8 @@ class IncidentesService:
                         ),
                         2,
                     ),
-                    valor_carga=round(
-                        float(
-                            linha.get(
-                                "VALOR_CARGA",
-                                0,
-                            )
-                            or 0
-                        ),
-                        2,
-                    ),
+                    valor_carga=(None if pd.isna(linha.get("VALOR_CARGA")) else
+                                 round(float(linha["VALOR_CARGA"]), 2)),
                 )
             )
 
@@ -1827,10 +1829,13 @@ class IncidentesService:
         self,
         linha: pd.Series,
         aliases: List[str],
-    ) -> float:
+    ) -> Optional[float]:
         for alias in aliases:
             if alias not in linha.index:
                 continue
+            raw = linha.get(alias)
+            if raw is None or pd.isna(raw) or str(raw).strip() == "":
+                return None
 
             serie = pd.Series(
                 [linha.get(alias)]
@@ -1845,4 +1850,4 @@ class IncidentesService:
                 2,
             )
 
-        return 0.0
+        return None

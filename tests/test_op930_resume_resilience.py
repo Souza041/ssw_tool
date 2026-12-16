@@ -150,7 +150,7 @@ def test_xml_checkpoint_resumes_only_verified_current_scope(tmp_path, monkeypatc
     assert resumed.restore("BBB123456", "2", tmp_path) is None
 
 
-def test_incomplete_xml_keeps_rows_and_blocks_dashboard(tmp_path, monkeypatch):
+def test_isolated_xml_download_failure_keeps_rows_and_publishes_with_pending(tmp_path, monkeypatch):
     from operations.incidentes import workflow
     from web.jobs import Job
 
@@ -166,12 +166,13 @@ def test_incomplete_xml_keeps_rows_and_blocks_dashboard(tmp_path, monkeypatch):
                         lambda **kw: kw["df"].assign(STATUS_DOWNLOAD_XML=["OK", "ERRO"]))
     monkeypatch.setattr(workflow, "enriquecer_base_com_xml_cte",
                         lambda **kw: kw["df"].assign(STATUS_PARSER_XML=["OK", "IGNORADO_DOWNLOAD"]))
-    monkeypatch.setattr(workflow, "publicar_incidentes",
-                        lambda **_: pytest.fail("Relatório incompleto não pode atualizar o dashboard"))
+    published = []
+    monkeypatch.setattr(workflow, "publicar_incidentes", lambda **kw: published.append(kw))
     job = Job("job")
     audit = workflow.executar_incidentes_op930(
         object(), "01/12/2026", "02/12/2026", tmp_path / "work", grupos={"G": ["111"]}, job=job,
     )
-    assert job.op930_partial and "XML pendente" in job.error
-    assert "parcial" in audit.name
+    assert not getattr(job, "op930_partial", False) and job.op930_pending == 1
+    assert "Concluído com pendências" in job.error
+    assert "auditoria" in audit.name and published
     assert len(pd.read_excel(audit, sheet_name="AUDITORIA")) == 2

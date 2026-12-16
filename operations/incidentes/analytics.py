@@ -667,6 +667,8 @@ def gerar_indicadores(
         )
         .sum()
     )
+    cobertura = base.get("COBERTURA_XML", pd.Series("", index=base.index)).astype(str)
+    xml_pendentes = int(cobertura.isin({"FALHA_TEMPORARIA", "FALHA_PROCESSAMENTO", "CAUSA_DESCONHECIDA"}).sum())
 
     dados = [
         {
@@ -693,6 +695,7 @@ def gerar_indicadores(
             "INDICADOR": "Valor total da carga",
             "VALOR": valor_total_carga,
         },
+        {"INDICADOR": "XMLs pendentes", "VALOR": xml_pendentes},
         {
             "INDICADOR": "Débitos confirmados",
             "VALOR": debitos,

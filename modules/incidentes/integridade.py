@@ -114,6 +114,19 @@ def validar_identidade_registros(
         f"{len(atual)} registros preservados."
     )
 
+
+def validar_identidade_origem_disponivel(*, original: pd.DataFrame, atual: pd.DataFrame,
+                                        etapa: str, log) -> None:
+    """Compara as colunas de origem presentes, inclusive ocorrências duplicadas."""
+    colunas = [c for c in COLUNAS_ORIGEM_OP930 if c in original.columns]
+    if "CTRC" not in colunas or any(c not in atual.columns for c in colunas):
+        raise ValueError(f"Integridade [{etapa}]: colunas de origem ausentes.")
+    def contador(base):
+        return Counter(assinatura_registro(linha) for linha in base[colunas].itertuples(index=False, name=None))
+    if contador(original) != contador(atual):
+        raise ValueError(f"Integridade comprometida [{etapa}]: linhas de origem alteradas.")
+    log(f"Integridade de origem OK [{etapa}]: {len(atual)} linhas preservadas.")
+
 def validar_quantidade_linhas(*, etapa: str, quantidade_esperada: int, quantidade_obtida: int, log) -> None:
     if quantidade_obtida != quantidade_esperada:
         raise ValueError(

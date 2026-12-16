@@ -14,6 +14,21 @@ UNKNOWN = "CAUSA_DESCONHECIDA"
 PENDING = frozenset({TEMPORARY, PROCESSING, UNKNOWN})
 
 
+def download_pendencies_are_publishable(base: pd.DataFrame, *, finished: bool) -> bool:
+    """Aceita só falhas isoladas de download após percorrer o lote inteiro."""
+    if not finished or base.empty or "COBERTURA_XML" not in base:
+        return False
+    pending = base["COBERTURA_XML"].isin(PENDING)
+    if not pending.any():
+        return True
+    if not base["COBERTURA_XML"].eq(PROCESSED).any():
+        return False  # Todas as tentativas de download falharam: falha sistêmica possível.
+    return bool(
+        base.loc[pending, "STATUS_DOWNLOAD_XML"].isin({"ERRO", "ERRO_CACHE"}).all()
+        and base.loc[pending, "STATUS_PARSER_XML"].eq("IGNORADO_DOWNLOAD").all()
+    )
+
+
 def classify_xml(download: object, parser: object, error: object = "") -> str:
     download = "" if pd.isna(download) else str(download).strip().upper()
     parser = "" if pd.isna(parser) else str(parser).strip().upper()

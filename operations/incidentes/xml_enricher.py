@@ -14,6 +14,18 @@ from operations.incidentes.enrich import (
 from ssw.client import SSWClient
 
 
+def _sanitized_failure_signature(exc: Exception) -> tuple[str, str]:
+    cause = exc
+    while cause.__cause__ is not None:
+        cause = cause.__cause__
+    trace = cause.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    if trace is None:
+        return type(cause).__name__, "-"
+    return type(cause).__name__, f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
+
+
 def baixar_xmls_cte(
     df: pd.DataFrame,
     client: SSWClient,
@@ -44,7 +56,7 @@ def baixar_xmls_cte(
 
     total = len(base)
     baixados_cache: dict[str, Path] = {}
-    erros_cache: dict[str, str] = {}
+    erros_cache: dict[str, tuple[str, str, str]] = {}
     falhas_consecutivas = 0
     base["STATUS_DOWNLOAD_XML"] = "PENDENTE"
 
@@ -83,6 +95,8 @@ def baixar_xmls_cte(
             indice,
             "ERRO_DOWNLOAD_XML",
         ] = ""
+        base.at[indice, "TIPO_ERRO_DOWNLOAD_XML"] = ""
+        base.at[indice, "ORIGEM_ERRO_DOWNLOAD_XML"] = ""
 
         base.at[
             indice,
@@ -123,10 +137,10 @@ def baixar_xmls_cte(
                 "STATUS_DOWNLOAD_XML",
             ] = "ERRO_CACHE"
 
-            base.at[
-                indice,
-                "ERRO_DOWNLOAD_XML",
-            ] = erros_cache[sequencial]
+            error, kind, origin = erros_cache[sequencial]
+            base.at[indice, "ERRO_DOWNLOAD_XML"] = error
+            base.at[indice, "TIPO_ERRO_DOWNLOAD_XML"] = kind
+            base.at[indice, "ORIGEM_ERRO_DOWNLOAD_XML"] = origin
 
             continue
 
@@ -186,8 +200,8 @@ def baixar_xmls_cte(
                 raise
             falhas_consecutivas = falhas_consecutivas + 1 if OP101History.transient(exc) else 0
             mensagem_erro = f"Falha no download XML ({category})."
-
-            erros_cache[sequencial] = mensagem_erro
+            kind, origin = _sanitized_failure_signature(exc)
+            erros_cache[sequencial] = (mensagem_erro, kind, origin)
 
             base.at[
                 indice,
@@ -198,6 +212,8 @@ def baixar_xmls_cte(
                 indice,
                 "ERRO_DOWNLOAD_XML",
             ] = mensagem_erro
+            base.at[indice, "TIPO_ERRO_DOWNLOAD_XML"] = kind
+            base.at[indice, "ORIGEM_ERRO_DOWNLOAD_XML"] = origin
 
             log(
                 f"Erro ao baixar XML | "
@@ -208,9 +224,11 @@ def baixar_xmls_cte(
 
             if falhas_consecutivas >= 3:
                 log("Download XML interrompido após falhas de comunicação consecutivas.")
+                base.attrs["xml_download_interrompido"] = True
                 return base
 
     check_cancel()
     if progress is not None:
         progress(total)
+    base.attrs["xml_download_interrompido"] = False
     return base

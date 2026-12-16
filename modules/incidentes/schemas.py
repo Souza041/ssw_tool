@@ -153,6 +153,7 @@ class DashboardKPIs(BaseModel):
 
     valor_total_carga: Optional[float] = None
     xml_indisponivel_comprovado: int = 0
+    xml_pendente: int = 0
 
     total_debitos: int = 0
     total_nao_debitos: int = 0
@@ -250,7 +251,7 @@ class DebitRuleRow(BaseModel):
     quantidade: int = 0
     percentual: float = 0.0
     percentual_acumulado: float = 0.0
-    valor_carga: float = 0.0
+    valor_carga: Optional[float] = None
 
 
 class AttentionRecord(BaseModel):
@@ -277,7 +278,7 @@ class AttentionRecord(BaseModel):
     regra_debito: str = ""
 
     produto: str = ""
-    valor_carga: float = 0.0
+    valor_carga: Optional[float] = None
 
     status_xml: str = ""
     mensagem: str = ""

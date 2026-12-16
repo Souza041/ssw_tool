@@ -371,6 +371,9 @@ def preparar_resumo(
         .isin(["ERRO", "ERRO_CACHE"])
         .sum()
     )
+    cobertura = df.get("COBERTURA_XML", pd.Series("", index=df.index)).astype(str)
+    xml_pendentes = int(cobertura.isin({"FALHA_TEMPORARIA", "FALHA_PROCESSAMENTO", "CAUSA_DESCONHECIDA"}).sum())
+    xml_indisponiveis = int(cobertura.eq("INDISPONIVEL_COMPROVADO").sum())
 
     com_sku = int(
         df.get(
@@ -449,6 +452,8 @@ def preparar_resumo(
             "INDICADOR": "XML com erro",
             "VALOR": xml_erro,
         },
+        {"INDICADOR": "XML pendente de download/processamento", "VALOR": xml_pendentes},
+        {"INDICADOR": "XML indisponível comprovado", "VALOR": xml_indisponiveis},
         {
             "INDICADOR": "Registros com SKU identificado",
             "VALOR": com_sku,

@@ -75,6 +75,10 @@
                 document.getElementById("download-outcome").textContent = "Execução parcial recuperável; relatório não publicado.";
             } else if (data.outcome === "complete_with_absence") {
                 document.getElementById("download-outcome").textContent = "Execução completa com XMLs comprovadamente indisponíveis; relatório publicado com cobertura limitada.";
+            } else if (data.outcome === "complete_with_pending") {
+                const coverage = data.xml_coverage || {};
+                const pending = Number(coverage.FALHA_TEMPORARIA || 0) + Number(coverage.FALHA_PROCESSAMENTO || 0) + Number(coverage.CAUSA_DESCONHECIDA || 0);
+                document.getElementById("download-outcome").textContent = `CONCLUÍDO COM PENDÊNCIAS XML — ${pending} linha(s) pendente(s); relatório publicado com valores desconhecidos indicados.`;
             } else if (data.publication_status === "published") {
                 document.getElementById("download-outcome").textContent = "Execução completa; relatório publicado.";
             }

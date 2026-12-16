@@ -338,7 +338,9 @@ def _finish_manual_result(job, task, result, root, files):
         )
         audit.rename(root / "0")
         volume.unlink()
-        job.outcome = "complete_with_absence" if job.xml_coverage.get("INDISPONIVEL_COMPROVADO", 0) else "complete"
+        job.outcome = ("complete_with_pending" if result.get("op930_pending", 0) else
+                       "complete_with_absence" if job.xml_coverage.get("INDISPONIVEL_COMPROVADO", 0) else
+                       "complete")
         job.publication_status = "published"
         return files[:1]
     if task == "ssw.manual.documentos_lg":

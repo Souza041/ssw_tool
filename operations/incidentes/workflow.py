@@ -34,6 +34,7 @@ from modules.incidentes.publicacao_integrada import (
 )
 
 from modules.incidentes.integridade import (
+    validar_identidade_origem_disponivel,
     validar_quantidade_linhas,
 )
 
@@ -444,6 +445,7 @@ def executar_incidentes_op930(
         check_cancel=check_cancel,
         checkpoint=xml_checkpoint,
     )
+    download_xml_interrompido = bool(base_enriquecida.attrs.get("xml_download_interrompido", False))
 
     validar_quantidade_linhas(
         etapa="DOWNLOAD_XML",
@@ -468,24 +470,42 @@ def executar_incidentes_op930(
         quantidade_obtida=len(base_enriquecida),
         log=log,
     )
+    validar_identidade_origem_disponivel(
+        original=base_final, atual=base_enriquecida, etapa="PARSER_XML", log=log,
+    )
 
-    from operations.incidentes.xml_coverage import PENDING, UNAVAILABLE, with_xml_coverage
+    from operations.incidentes.xml_coverage import (
+        PENDING, UNAVAILABLE, download_pendencies_are_publishable, with_xml_coverage,
+    )
 
     base_enriquecida, cobertura_xml = with_xml_coverage(base_enriquecida)
     log("Cobertura XML: " + ", ".join(f"{chave}={valor}" for chave, valor in sorted(cobertura_xml.items())))
     if job is not None:
         job.op930_xml_coverage = cobertura_xml
     falhas_xml = base_enriquecida["COBERTURA_XML"].isin(PENDING)
+    pendencias_xml = int(falhas_xml.sum())
     ausencias_xml = cobertura_xml.get(UNAVAILABLE, 0)
     if ausencias_xml:
         log(f"{ausencias_xml} XML(s) comprovadamente indisponível(is) no SSW; dados financeiros do XML permanecem desconhecidos.")
-    if falhas_xml.any():
+    xml_publicavel = download_pendencies_are_publishable(
+        base_enriquecida, finished=not download_xml_interrompido,
+    )
+    if pendencias_xml and xml_publicavel and not parcial:
+        aviso = (f"Concluído com pendências: {pendencias_xml} linha(s) sem XML; "
+                 "valores financeiros dessas linhas são desconhecidos.")
+        log(aviso)
+        if job is not None:
+            job.op930_pending = pendencias_xml
+            job.error = aviso
+    elif pendencias_xml or download_xml_interrompido or not xml_publicavel:
         parcial = True
-        aviso = f"Relatório parcial. {int(falhas_xml.sum())} registro(s) com XML pendente."
+        aviso = (f"Relatório parcial. {pendencias_xml} linha(s) com XML pendente; "
+                 "download interrompido ou falha estrutural de XML.")
         log(aviso)
         if job is not None:
             job.op930_partial = True
             job.error = aviso
+    if falhas_xml.any():
         if xml_checkpoint is not None:
             for _, linha in base_enriquecida.loc[falhas_xml].iterrows():
                 try:
