@@ -64,7 +64,10 @@ def add_log(job: Job, mensagem: str, *, event_at: str | None = None,
         occurred = datetime.fromisoformat(event_at).astimezone(timezone.utc) if event_at else received
     except (TypeError, ValueError):
         occurred = received
-    display = occurred if abs((received - occurred).total_seconds()) <= 300 else received
+    # A fila remota pode entregar eventos antigos depois de eventos recentes.
+    # Use sempre o relógio do servidor para a cronologia exibida; preserve a
+    # hora original separadamente para diagnóstico, sem misturar os relógios.
+    display = received
     if hasattr(job, "log_events"):
         job.log_events.append({"event_at": occurred.isoformat(), "received_at": received.isoformat(),
                                "message": clean})

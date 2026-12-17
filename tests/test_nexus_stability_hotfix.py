@@ -328,7 +328,7 @@ def test_partial_rows_resume_completed_queries_and_preserve_scope(tmp_path):
 
 @pytest.mark.parametrize("exception,count", [
     (SSWBrowserAuthenticationError("sessão expirada"), 1),
-    (requests.Timeout("falha sistêmica"), 3),
+    (requests.Timeout("falha sistêmica"), 6),
 ])
 def test_op101_stops_on_session_loss_or_systemic_error(exception, count):
     frame = pd.DataFrame({"CTRC": ["AAA123456", "BBB123456", "CCC123456", "DDD123456"]})
@@ -340,7 +340,8 @@ def test_op101_stops_on_session_loss_or_systemic_error(exception, count):
 
     result = enriquecer_base_com_op101(frame, SimpleNamespace(consultar_historico=read))
     assert len(calls) == count and result.attrs["op101_interrompida"]
-    assert result["STATUS_OP101"].tolist() == ["ERRO"] * count + ["PENDENTE"] * (4 - count)
+    affected = min(count, 3)
+    assert result["STATUS_OP101"].tolist() == ["ERRO"] * affected + ["PENDENTE"] * (4 - affected)
 
 
 def test_cancellation_keeps_previous_checkpoint_and_stops_next_ctrc(tmp_path):

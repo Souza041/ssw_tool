@@ -49,9 +49,8 @@ class OP101Checkpoint:
         self.on_read_error = None
         self.directory = root / key
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for file in self.directory.glob("*.json"):
-            if time.time() - file.stat().st_mtime > self.MAX_AGE:
-                file.unlink(missing_ok=True)
+        # Um registro expirado não é reutilizado por _read. Preserve o arquivo
+        # original para auditoria e eventual recuperação controlada.
 
     def _path(self, ctrc):
         key = hashlib.sha256(ctrc.encode()).hexdigest()

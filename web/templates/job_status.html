@@ -12,8 +12,11 @@
     <div style="margin-bottom:16px;">
         <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
             <strong>Progresso</strong>
-            <span id="progress-text">0/0</span>
+            <span id="progress-text">Preparando execução</span>
         </div>
+        <p id="stage-text" aria-live="polite">Etapa: preparação</p>
+        <p id="metrics-text">Registros: aguardando contagem · Consultas: 0 · Cache: 0 · Checkpoints: 0</p>
+        <p id="time-text">Tempo decorrido: 0s</p>
         <div style="background:#e2e8f0;border-radius:999px;height:12px;overflow:hidden;">
             <div id="progress-bar" style="height:12px;width:0%;background:#2563eb;border-radius:999px;"></div>
         </div>
@@ -51,6 +54,22 @@
 
     const progressText = document.getElementById("progress-text");
     const progressBar = document.getElementById("progress-bar");
+    const startedAt = Date.now();
+    const stageText = document.getElementById("stage-text");
+    const metricsText = document.getElementById("metrics-text");
+    const timeText = document.getElementById("time-text");
+    const counters = {records: 0, queries: 0, cache: 0, checkpoints: 0};
+    let stage = "preparação", stageStart = startedAt, stageProgress = 0, stageTotal = 0;
+    setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        let estimate = "";
+        const stageElapsed = (Date.now() - stageStart) / 1000;
+        if (stageElapsed >= 30 && stageProgress >= 20 && stageTotal > stageProgress) {
+            const remaining = Math.round(stageElapsed * (stageTotal - stageProgress) / stageProgress);
+            estimate = ` · Estimativa da etapa: ${Math.ceil(remaining / 60)} min`;
+        }
+        timeText.textContent = `Tempo decorrido: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s${estimate}`;
+    }, 1000);
 
     evtSource.onmessage = function(event) {
         const data = JSON.parse(event.data);
@@ -58,13 +77,31 @@
         if (data.type === "log") {
             logbox.textContent += data.message + "\n";
             logbox.scrollTop = logbox.scrollHeight;
+            const message = data.message;
+            const nextStage = /Consultando OP101|Iniciando enriquecimento pela OP101/.test(message) ? "consulta OP101"
+                : /Gerando OP930|Extraindo volume|Tratando relatório/.test(message) ? "extração OP930"
+                : /Salvando base de volume/.test(message) ? "preparação do volume"
+                : /Iniciando download dos XMLs/.test(message) ? "download XML"
+                : /Iniciando leitura dos XMLs/.test(message) ? "leitura XML"
+                : stage;
+            if (nextStage !== stage) { stage = nextStage; stageStart = Date.now(); stageProgress = 0; stageTotal = 0; }
+            const record = message.match(/registro=(\d+)\/(\d+)/);
+            if (record) { counters.records = Number(record[1]); stageProgress = Number(record[1]); stageTotal = Number(record[2]); }
+            const query = message.match(/consulta=(\d+)/);
+            if (query) counters.queries = Number(query[1]);
+            const live = message.match(/OP101 progresso registros=(\d+)\/(\d+) consultas=(\d+) cache=(\d+) checkpoints=(\d+)/);
+            if (live) { counters.records = Number(live[1]); stageProgress = Number(live[1]); stageTotal = Number(live[2]); counters.queries = Number(live[3]); counters.cache = Number(live[4]); counters.checkpoints = Number(live[5]); }
+            const summary = message.match(/OP101 registros=(\d+) CTRCs=(\d+) consultas_logicas=(\d+) cache_hits=(\d+) checkpoints=(\d+)/);
+            if (summary) { counters.records = Number(summary[1]); counters.queries = Number(summary[3]); counters.cache = Number(summary[4]); counters.checkpoints = Number(summary[5]); }
+            stageText.textContent = `Etapa: ${stage}${stageTotal ? ` · ${stageProgress}/${stageTotal}` : ""}`;
+            metricsText.textContent = `Registros: ${counters.records || "aguardando contagem"} · Consultas: ${counters.queries} · Cache: ${counters.cache} · Checkpoints: ${counters.checkpoints}`;
         }
 
         if (data.type === "progress") {
             const progress = data.progress || 0;
             const total = data.total || 0;
 
-            progressText.textContent = `${progress}/${total}`;
+            progressText.textContent = total > 0 ? `${progress}/${total} no total` : "Preparando execução";
 
             const percent = total > 0 ? Math.round((progress / total) * 100) : 0;
             progressBar.style.width = `${percent}%`;

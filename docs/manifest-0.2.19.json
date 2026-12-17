@@ -1,0 +1,11 @@
+{
+  "version": "0.2.19",
+  "sha256": "53264da32e876a928a89292c685290eed80275a90009d9e5c4bde172e95a8e4c",
+  "size": 375823182,
+  "published_at": null,
+  "changelog": "OP101 com recuperação limitada de falhas HTTP 503 isoladas; checkpoints preservados, retomada por auditoria e volume verificados, Excel de volume em fluxo, progresso e cronologia de logs corrigidos.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}

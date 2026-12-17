@@ -65,6 +65,18 @@ def test_0217_checkpoint_format_remains_readable_without_touching_original(tmp_p
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
+def test_expired_checkpoint_is_preserved_but_never_reused(tmp_path):
+    scope = ("agent", "rod", "alice", "CWB", "start", "end")
+    checkpoint = OP101Checkpoint(tmp_path, scope)
+    checkpoint.save("AAA123456", record("AAA123456"))
+    original = checkpoint._path("AAA123456")
+    os.utime(original, (1, 1))
+    before = original.read_bytes()
+    reopened = OP101Checkpoint(tmp_path, scope)
+    assert reopened.load("AAA123456") is None
+    assert original.read_bytes() == before
+
+
 def test_checkpoint_serialization_failure_does_not_interrupt_op101(tmp_path, monkeypatch):
     checkpoint = OP101Checkpoint(tmp_path, ("scope",))
     monkeypatch.setattr(checkpoint, "save", lambda *_: (_ for _ in ()).throw(TypeError("unsupported")))
@@ -106,6 +118,128 @@ def test_1540_rows_resume_with_duplicate_ctrcs_and_second_read_pass(tmp_path):
     }
     assert progress[-1] == 1540 and progress == sorted(progress)
     assert not result.attrs["op101_interrompida"]
+
+
+def test_three_isolated_http_503s_are_retried_before_global_abort():
+    ids = ["POA241700-6", "VIP528724-3", "ARA912324-5", "AAA123456"]
+    calls = Counter()
+
+    def read(*, serie_numero_ctrc, limite):
+        ctrc = serie_numero_ctrc
+        calls[ctrc] += 1
+        if ctrc in ids[:3] and calls[ctrc] == 1:
+            response = requests.Response()
+            response.status_code = 503
+            raise requests.HTTPError("SSW unavailable", response=response)
+        return record(ctrc)
+
+    result = enrich.enriquecer_base_com_op101(
+        pd.DataFrame({"CTRC": ids + ids[:2]}),
+        SimpleNamespace(consultar_historico=read),
+    )
+    assert not result.attrs["op101_interrompida"]
+    assert result["STATUS_OP101"].tolist() == ["OK"] * 6
+    assert calls == {ids[0]: 2, ids[1]: 2, ids[2]: 2, ids[3]: 1}
+
+
+def test_persistent_http_503s_stop_after_bounded_probes():
+    ids = ["POA241700-6", "VIP528724-3", "ARA912324-5", "AAA123456"]
+    calls = Counter()
+
+    def read(*, serie_numero_ctrc, limite):
+        calls[serie_numero_ctrc] += 1
+        response = requests.Response()
+        response.status_code = 503
+        raise requests.HTTPError("SSW unavailable", response=response)
+
+    result = enrich.enriquecer_base_com_op101(
+        pd.DataFrame({"CTRC": ids}), SimpleNamespace(consultar_historico=read),
+    )
+    assert result.attrs["op101_interrompida"]
+    assert result["STATUS_OP101"].tolist() == ["ERRO", "ERRO", "ERRO", "PENDENTE"]
+    assert calls == {ids[0]: 2, ids[1]: 2, ids[2]: 2}
+
+
+def test_http_407_stops_without_retry():
+    calls = []
+
+    def read(*, serie_numero_ctrc, limite):
+        calls.append(serie_numero_ctrc)
+        response = requests.Response()
+        response.status_code = 407
+        raise requests.HTTPError("Proxy authentication", response=response)
+
+    result = enrich.enriquecer_base_com_op101(
+        pd.DataFrame({"CTRC": ["AAA123456", "BBB123456"]}),
+        SimpleNamespace(consultar_historico=read),
+    )
+    assert result.attrs["op101_interrompida"]
+    assert calls == ["AAA123456"]
+
+
+def test_resume_uses_verified_audit_and_volume_without_op930_extraction(tmp_path, monkeypatch):
+    from operations.incidentes import workflow
+
+    audit = pd.DataFrame({"CTRC": ["AAA123456", "AAA123456", "BBB123456"],
+                          "VALOR_CARGA": [120.5, 120.5, 999.75]})
+    volume = pd.DataFrame({"CTRC": ["AAA123456", "BBB123456"],
+                           "VALOR_CARGA": [120.5, 999.75]})
+    audit_path, volume_path = tmp_path / "audit.xlsx", tmp_path / "volume.xlsx"
+    audit.to_excel(audit_path, index=False)
+    volume.to_excel(volume_path, index=False)
+    monkeypatch.setattr(workflow, "OP930Report", lambda *_: (_ for _ in ()).throw(AssertionError("OP930 repetida")))
+
+    def stop_after_op101(**kwargs):
+        result = kwargs["df"].assign(STATUS_OP101=["OK", "OK", "ERRO"])
+        result.attrs["op101_interrompida"] = True
+        return result
+
+    monkeypatch.setattr(workflow, "enriquecer_base_com_op101", stop_after_op101)
+    published = []
+    result = workflow.executar_incidentes_op930(
+        object(), "171226", "171226", tmp_path / "out", grupos={"G": ["1"]},
+        resume_audit=audit_path, resume_volume=volume_path,
+        expected_records=3, expected_volume=2,
+        publicar=lambda a, v: published.append((a, v)),
+    )
+    restored = pd.read_excel(result)
+    assert len(restored) == 3
+    assert restored["VALOR_CARGA"].tolist() == audit["VALOR_CARGA"].tolist()
+    assert published[0][1].is_file()
+    with pytest.raises(ValueError, match="incompatível"):
+        workflow.executar_incidentes_op930(
+            object(), "171226", "171226", tmp_path / "bad", grupos={"G": ["1"]},
+            resume_audit=audit_path, resume_volume=volume_path,
+            expected_records=4, expected_volume=2,
+        )
+
+
+def test_volume_writer_preserves_values_and_formula_like_identifiers(tmp_path):
+    from operations.incidentes.xlsx_fast import save_table
+
+    frame = pd.DataFrame({"CTRC": ["AAA123456", "=NOT_A_FORMULA"],
+                          "VALOR_CARGA": [121.75, None]})
+    path = tmp_path / "volume.xlsx"
+    save_table(frame, path)
+    restored = pd.read_excel(path)
+    assert restored["CTRC"].tolist() == frame["CTRC"].tolist()
+    assert restored.loc[0, "VALOR_CARGA"] == 121.75
+    assert pd.isna(restored.loc[1, "VALOR_CARGA"])
+
+
+def test_agent_logs_use_server_receipt_clock_for_display():
+    from web.jobs import Job, add_log
+
+    job = Job("clock")
+    add_log(job, "primeiro", event_at="2026-12-17T17:40:00+00:00",
+            received_at="2026-12-17T17:40:10+00:00")
+    add_log(job, "segundo", event_at="2026-12-17T17:39:59+00:00",
+            received_at="2026-12-17T17:40:11+00:00")
+    from datetime import timezone
+    expected = datetime(2026, 12, 17, 17, 40, 10, tzinfo=timezone.utc).astimezone()
+    assert job.logs.get_nowait().startswith(f"[{expected:%H:%M:%S}]")
+    assert job.logs.get_nowait().startswith(f"[{expected.replace(second=11):%H:%M:%S}]")
+    assert job.log_events[1]["event_at"].endswith("17:39:59+00:00")
 
 
 def test_debit_error_halts_with_persistent_sanitized_trace(tmp_path, monkeypatch):

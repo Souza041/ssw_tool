@@ -1,4 +1,5 @@
 from pathlib import Path
+import shutil
 
 import pandas as pd
 
@@ -15,6 +16,7 @@ from modules.incidentes.volume_publisher import (
 from operations.op930.report import OP930Report
 from operations.incidentes.enrich import enriquecer_base_com_op101
 from operations.incidentes.op101_history import OP101History
+from operations.incidentes.xlsx_fast import save_table
 from operations.incidentes.analytics import preparar_base_analitica
 from operations.incidentes.xml_enricher import baixar_xmls_cte
 from operations.incidentes.publisher import IncidentPublisher
@@ -51,6 +53,10 @@ def executar_incidentes_op930(
     publicar=None,
     checkpoint=None,
     xml_checkpoint=None,
+    resume_audit: Path | None = None,
+    resume_volume: Path | None = None,
+    expected_records: int | None = None,
+    expected_volume: int | None = None,
 ) -> Path:
     def log(msg: str):
         if log_func:
@@ -70,12 +76,28 @@ def executar_incidentes_op930(
     tratado_dir.mkdir(parents=True, exist_ok=True)
     consolidado_dir.mkdir(parents=True, exist_ok=True)
 
-    op930 = OP930Report(client)
+    op930 = OP930Report(client) if resume_audit is None else None
 
     bases = []
     volumes = []
 
-    total = sum(len(cnpjs) for cnpjs in grupos.values())
+    if resume_audit is not None or resume_volume is not None:
+        if (resume_audit is None or resume_volume is None or expected_records is None
+                or expected_volume is None or expected_records <= 0 or expected_volume <= 0):
+            raise ValueError("Recuperação requer auditoria, volume e contagens verificadas.")
+        audit_source = pd.read_excel(resume_audit, sheet_name=0)
+        volume_source = pd.read_excel(resume_volume, sheet_name=0)
+        if (len(audit_source) != expected_records or len(volume_source) != expected_volume
+                or "CTRC" not in audit_source or "CTRC" not in volume_source
+                or audit_source["CTRC"].isna().any()
+                or volume_source["CTRC"].isna().any()
+                or volume_source["CTRC"].astype(str).duplicated().any()):
+            raise ValueError("Auditoria ou volume incompatível com a execução original.")
+        bases.append(audit_source)
+        volumes.append(volume_source)
+        log(f"Recuperando {expected_records} registros OP930 e {expected_volume} CTRCs de volume verificados.")
+
+    total = 0 if resume_audit is not None else sum(len(cnpjs) for cnpjs in grupos.values())
     atual = 0
     falhas_extracao = []
     sem_dados = []
@@ -86,7 +108,7 @@ def executar_incidentes_op930(
         # Uma etapa fica em aberto até sabermos a quantidade de consultas OP101.
         set_progress(job, 0, total + 1)
 
-    for grupo, cnpjs in grupos.items():
+    for grupo, cnpjs in ({} if resume_audit is not None else grupos).items():
         for cnpj in cnpjs:
             atual += 1
 
@@ -317,10 +339,10 @@ def executar_incidentes_op930(
         f"com {len(base_volume)} CTRCs únicos..."
     )
 
-    base_volume.to_excel(
-        arquivo_volume,
-        index=False,
-    )
+    if resume_volume is None:
+        save_table(base_volume, arquivo_volume)
+    else:
+        shutil.copyfile(resume_volume, arquivo_volume)
 
     log(
         "Base de volume OP930 gerada: "
@@ -352,10 +374,10 @@ def executar_incidentes_op930(
         / "incidentes_op930_base.xlsx"
     )
 
-    base_final.to_excel(
-        output_file,
-        index=False,
-    )
+    if resume_audit is None:
+        base_final.to_excel(output_file, index=False)
+    else:
+        shutil.copyfile(resume_audit, output_file)
 
     log(
         f"Base consolidada inicial gerada: "

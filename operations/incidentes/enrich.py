@@ -69,6 +69,7 @@ def enriquecer_base_com_op101(
     historicos_cache: dict[str, dict] = {}
     falhas_cache: dict[str, str] = {}
     falhas_consecutivas = 0
+    ctrcs_consecutivos: list[str] = []
     consultas_op101 = 0
     consultas_retry = 0
     cache_hits = 0
@@ -158,6 +159,7 @@ def enriquecer_base_com_op101(
                         except (OSError, TypeError, ValueError, RuntimeError) as exc:
                             log_failure("op101_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
                     falhas_consecutivas = 0
+                    ctrcs_consecutivos.clear()
                 else:
                     checkpoint_hits += 1
                 historicos_cache[ctrc] = historico
@@ -371,6 +373,10 @@ def enriquecer_base_com_op101(
                 categoria = failure_category(exc)
                 transitoria = OP101History.transient(exc)
                 falhas_consecutivas = falhas_consecutivas + 1 if transitoria else 0
+                if transitoria:
+                    ctrcs_consecutivos.append(ctrc)
+                else:
+                    ctrcs_consecutivos.clear()
                 status = getattr(getattr(exc, "response", None), "status_code", None)
                 interromper = (
                     etapa != "consulta"
@@ -378,10 +384,44 @@ def enriquecer_base_com_op101(
                     or categoria in {"session_expired", "proxy", "tls"}
                     or status in {401, 403, 407, 429}
                     or not isinstance(exc, (ValueError, requests.RequestException, SSWBrowserTransportError))
-                    or falhas_consecutivas >= 3
                 )
                 if transitoria and not interromper and not reconsulta:
                     retry_ctrcs.add(ctrc)
+                    if falhas_consecutivas >= 3:
+                        # Três CTRCs com falha podem ser casos isolados. Antes de
+                        # abrir o circuito, faça uma única nova consulta por CTRC.
+                        # Se nenhuma recuperar, trate como indisponibilidade global.
+                        recuperados = 0
+                        for pendente in dict.fromkeys(ctrcs_consecutivos):
+                            check_cancel()
+                            consultas_op101 += 1
+                            consultas_retry += 1
+                            try:
+                                recuperado = op101.consultar_historico(
+                                    serie_numero_ctrc=pendente, limite=5)
+                            except Exception as retry_exc:
+                                if (isinstance(retry_exc, SSWBrowserAuthenticationError)
+                                        or failure_category(retry_exc) in {"session_expired", "proxy", "tls"}
+                                        or getattr(getattr(retry_exc, "response", None), "status_code", None)
+                                        in {401, 403, 407, 429}
+                                        or not OP101History.transient(retry_exc)):
+                                    interromper = True
+                                    break
+                            else:
+                                historicos_cache[pendente] = recuperado
+                                falhas_cache.pop(pendente, None)
+                                recuperados += 1
+                                if checkpoint:
+                                    try:
+                                        checkpoint.save(pendente, recuperado)
+                                    except (OSError, TypeError, ValueError, RuntimeError) as save_exc:
+                                        log_failure("op101_checkpoint_gravacao", save_exc,
+                                                    job_id=getattr(job, "agent_job_id", None))
+                        if not recuperados:
+                            interromper = True
+                        else:
+                            falhas_consecutivas = 0
+                            ctrcs_consecutivos.clear()
                 origem = etapa
                 if etapa == "consulta":
                     origem = getattr(exc, "op101_phase", None) or (
@@ -454,6 +494,9 @@ def enriquecer_base_com_op101(
             )
         if progress and not reconsulta:
             progress(posicao, total)
+        if not reconsulta and (posicao % 100 == 0 or posicao == total):
+            log(f"OP101 progresso registros={posicao}/{total} consultas={consultas_op101} "
+                f"cache={cache_hits} checkpoints={checkpoint_hits}")
         if interromper:
             base.attrs["op101_interrompida"] = True
             break
