@@ -55,8 +55,9 @@ def baixar_xmls_cte(
     )
 
     total = len(base)
-    baixados_cache: dict[str, Path] = {}
-    erros_cache: dict[str, tuple[str, str, str]] = {}
+    baixados_cache: dict[tuple[str, str], Path] = {}
+    erros_cache: dict[tuple[str, str], tuple[str, str, str]] = {}
+    downloads = cache_hits = checkpoint_hits = 0
     falhas_consecutivas = 0
     base["STATUS_DOWNLOAD_XML"] = "PENDENTE"
 
@@ -126,18 +127,16 @@ def baixar_xmls_cte(
 
             continue
 
-        log(
-            f"Baixando XML {posicao}/{total} | "
-            f"CTRC={ctrc} | sequencial={sequencial}"
-        )
+        document_key = (ctrc, sequencial)
 
-        if sequencial in erros_cache:
+        if document_key in erros_cache:
+            cache_hits += 1
             base.at[
                 indice,
                 "STATUS_DOWNLOAD_XML",
             ] = "ERRO_CACHE"
 
-            error, kind, origin = erros_cache[sequencial]
+            error, kind, origin = erros_cache[document_key]
             base.at[indice, "ERRO_DOWNLOAD_XML"] = error
             base.at[indice, "TIPO_ERRO_DOWNLOAD_XML"] = kind
             base.at[indice, "ORIGEM_ERRO_DOWNLOAD_XML"] = origin
@@ -146,7 +145,7 @@ def baixar_xmls_cte(
 
         try:
             veio_do_cache = (
-                sequencial in baixados_cache
+                document_key in baixados_cache
             )
 
             if not veio_do_cache:
@@ -156,19 +155,24 @@ def baixar_xmls_cte(
                         restored = checkpoint.restore(ctrc, sequencial, output_dir)
                     except (OSError, ValueError, RuntimeError) as exc:
                         log_failure("xml_checkpoint_leitura", exc, job_id=getattr(job, "agent_job_id", None))
+                if restored is None:
+                    downloads += 1
+                    log(f"Baixando XML | registro={posicao}/{total} | download={downloads} | CTRC={ctrc} | sequencial={sequencial}")
+                else:
+                    checkpoint_hits += 1
                 arquivo = restored or downloader.baixar(sequencial=sequencial, ctrc=ctrc)
                 if restored is None:
                     falhas_consecutivas = 0
-                baixados_cache[sequencial] = arquivo
+                baixados_cache[document_key] = arquivo
                 if restored is None and checkpoint is not None:
                     try:
                         checkpoint.remember(ctrc, sequencial, arquivo)
                     except (OSError, ValueError, RuntimeError) as exc:
                         log_failure("xml_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
 
-            arquivo_zip = baixados_cache[
-                sequencial
-            ]
+            if veio_do_cache:
+                cache_hits += 1
+            arquivo_zip = baixados_cache[document_key]
 
             base.at[
                 indice,
@@ -201,7 +205,7 @@ def baixar_xmls_cte(
             falhas_consecutivas = falhas_consecutivas + 1 if OP101History.transient(exc) else 0
             mensagem_erro = f"Falha no download XML ({category})."
             kind, origin = _sanitized_failure_signature(exc)
-            erros_cache[sequencial] = (mensagem_erro, kind, origin)
+            erros_cache[document_key] = (mensagem_erro, kind, origin)
 
             base.at[
                 indice,
@@ -225,10 +229,16 @@ def baixar_xmls_cte(
             if falhas_consecutivas >= 3:
                 log("Download XML interrompido após falhas de comunicação consecutivas.")
                 base.attrs["xml_download_interrompido"] = True
+                base.attrs["xml_metricas"] = {"registros": total, "downloads": downloads,
+                                              "cache_hits": cache_hits, "checkpoint_hits": checkpoint_hits,
+                                              "tentativas_http": getattr(downloader, "http_attempts", None)}
                 return base
 
     check_cancel()
     if progress is not None:
         progress(total)
     base.attrs["xml_download_interrompido"] = False
+    base.attrs["xml_metricas"] = {"registros": total, "downloads": downloads,
+                                  "cache_hits": cache_hits, "checkpoint_hits": checkpoint_hits,
+                                  "tentativas_http": getattr(downloader, "http_attempts", None)}
     return base

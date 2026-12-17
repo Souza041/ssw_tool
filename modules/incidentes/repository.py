@@ -61,6 +61,8 @@ class IncidentesRepository:
         self._cache_path: Optional[Path] = None
         self._cache_mtime: Optional[float] = None
         self._cache_size: Optional[int] = None
+        self._volume_cache: Optional[pd.DataFrame] = None
+        self._volume_key: Optional[tuple] = None
 
         self._lock = RLock()
 
@@ -115,6 +117,8 @@ class IncidentesRepository:
             self._cache_path = None
             self._cache_mtime = None
             self._cache_size = None
+            self._volume_cache = None
+            self._volume_key = None
 
     def _cache_valido(
         self,
@@ -377,16 +381,40 @@ class IncidentesRepository:
                 return pd.DataFrame()
 
         try:
-            base = pd.read_excel(arquivo, dtype=str)
-        except (OSError, ValueError, BadZipFile):
+            stat = arquivo.stat()
+            snapshot_key = None
+            if snapshot is not None:
+                snapshot_stat = snapshot.path.stat()
+                snapshot_key = (str(snapshot.path.resolve()), snapshot_stat.st_mtime_ns,
+                                snapshot_stat.st_size, snapshot_stat.st_ctime_ns)
+            key = (str(arquivo.resolve()), stat.st_mtime_ns, stat.st_size,
+                   stat.st_ctime_ns, snapshot_key)
+        except OSError:
             return pd.DataFrame()
 
-        base.columns = [
-            str(coluna)
-            .strip()
-            .upper()
-            for coluna
-            in base.columns
-        ]
-
-        return base
+        with self._lock:
+            if key == self._volume_key and self._volume_cache is not None:
+                return self._volume_cache.copy()
+            try:
+                base = pd.read_excel(arquivo, dtype=str)
+            except (OSError, ValueError, BadZipFile):
+                return pd.DataFrame()
+            base.columns = [str(coluna).strip().upper() for coluna in base.columns]
+            # A publicação pode substituir o arquivo durante a leitura.
+            try:
+                current_stat = arquivo.stat()
+                current_snapshot_stat = snapshot.path.stat() if snapshot is not None else None
+            except OSError:
+                return pd.DataFrame()
+            if (current_stat.st_mtime_ns, current_stat.st_size, current_stat.st_ctime_ns) != key[1:4]:
+                return pd.DataFrame()
+            if snapshot_key is not None and (
+                current_snapshot_stat.st_mtime_ns, current_snapshot_stat.st_size,
+                current_snapshot_stat.st_ctime_ns
+            ) != snapshot_key[1:]:
+                return pd.DataFrame()
+            if current_snapshot_stat is not None and current_stat.st_ctime_ns < current_snapshot_stat.st_ctime_ns:
+                return pd.DataFrame()
+            self._volume_cache = base
+            self._volume_key = key
+            return base.copy()

@@ -152,6 +152,7 @@ class DashboardKPIs(BaseModel):
     total_registros: int = 0
 
     valor_total_carga: Optional[float] = None
+    valor_total_carga_parcial: bool = False
     xml_indisponivel_comprovado: int = 0
     xml_pendente: int = 0
 

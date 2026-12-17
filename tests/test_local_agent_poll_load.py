@@ -71,6 +71,23 @@ def test_idle_poll_skips_contended_writer_but_refreshes_changed_state(tmp_path):
     assert repo.poll(**options, now=now + timedelta(seconds=5))["job"]["id"] == job
 
 
+def test_unchanged_operational_profile_never_takes_writer_slot(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "profile.sqlite3")
+    code = repo.create_pairing(identity_key="rod/alice", tasks=frozenset({"system.ping"}),
+                               created_by="test", ttl_seconds=120)
+    agent = repo.redeem_pairing(code=code, machine_name="alice-pc")
+    ceiling = frozenset({"system.ping", "ssw.manual.incidentes_op930"})
+    repo.sync_operational_profile(agent["agent_id"], ceiling)
+    assert ceiling <= repo.dynamic_agent_tasks(agent_id=agent["agent_id"])
+    # Um heartbeat pode chamar sync enquanto outro writer ocupa o banco.
+    with _writer_slot(repo.database_path):
+        repo.sync_operational_profile(agent["agent_id"], ceiling)
+    assert repo.revoke_agent(agent["agent_id"])
+    with _writer_slot(repo.database_path):
+        repo.sync_operational_profile(agent["agent_id"], ceiling)
+    assert repo.dynamic_agent_tasks(agent_id=agent["agent_id"]) is None
+
+
 def test_long_external_sqlite_lock_does_not_block_idle_poll(tmp_path):
     import sqlite3
     from contextlib import closing

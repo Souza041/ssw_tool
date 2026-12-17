@@ -68,6 +68,10 @@ def enriquecer_base_com_op101(
     historicos_cache: dict[str, dict] = {}
     falhas_cache: dict[str, str] = {}
     falhas_consecutivas = 0
+    consultas_op101 = 0
+    consultas_retry = 0
+    cache_hits = 0
+    checkpoint_hits = 0
     base["STATUS_OP101"] = "PENDENTE"
     base.attrs["op101_interrompida"] = False
 
@@ -122,15 +126,12 @@ def enriquecer_base_com_op101(
 
             continue
 
-        log(
-            f"Consultando OP101 {posicao}/{total} | CTRC={ctrc}"
-        )
-
         mensagem = falhas_cache.get(ctrc)
         interromper = False
         etapa = "consulta"
         try:
             if mensagem is not None:
+                cache_hits += 1
                 raise ValueError(mensagem)
             if ctrc not in historicos_cache:
                 try:
@@ -141,6 +142,10 @@ def enriquecer_base_com_op101(
                 if historico and "ultima_ocorrencia" not in historico:
                     historico = None
                 if historico is None:
+                    consultas_op101 += 1
+                    if reconsulta:
+                        consultas_retry += 1
+                    log(f"Consultando OP101 | registro={posicao}/{total} | consulta={consultas_op101} | CTRC={ctrc}")
                     historico = op101.consultar_historico(serie_numero_ctrc=ctrc, limite=5)
                     if checkpoint:
                         try:
@@ -148,7 +153,11 @@ def enriquecer_base_com_op101(
                         except (OSError, TypeError, ValueError, RuntimeError) as exc:
                             log_failure("op101_checkpoint_gravacao", exc, job_id=getattr(job, "agent_job_id", None))
                     falhas_consecutivas = 0
+                else:
+                    checkpoint_hits += 1
                 historicos_cache[ctrc] = historico
+            else:
+                cache_hits += 1
 
             etapa = "dataframe"
             historico = historicos_cache[ctrc]
@@ -431,4 +440,12 @@ def enriquecer_base_com_op101(
     if progress and not base.attrs["op101_interrompida"]:
         progress(total, total)
 
+    base.attrs["op101_metricas"] = {
+        "registros": total,
+        "ctrcs_unicos": base[coluna_ctrc].astype(str).str.strip().replace("", pd.NA).nunique(),
+        "consultas": consultas_op101,
+        "cache_hits": cache_hits,
+        "checkpoint_hits": checkpoint_hits,
+        "retries": consultas_retry,
+    }
     return base

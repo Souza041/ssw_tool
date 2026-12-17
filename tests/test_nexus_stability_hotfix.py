@@ -161,6 +161,71 @@ def test_heartbeat_continues_after_one_op930_transient_error():
     assert len(calls) == 2 and not context.cancelled()
 
 
+def test_op930_heartbeat_retries_proxy_connection_within_lease_grace():
+    calls = []
+    context = executor.ExecutionContext(lambda *_: None)
+
+    def renew(*_args):
+        calls.append(True)
+        if len(calls) <= 2:
+            raise executor.AgentProtocolError("proxy indisponível", category="proxy")
+        heartbeat.stop_event.set()
+        return {}
+
+    heartbeat = executor._Heartbeat(SimpleNamespace(heartbeat=renew), "job", "private", context, 90,
+                                    tolerate_transient=True)
+    heartbeat.interval = 0
+    heartbeat.stop_event.wait = lambda _: heartbeat.stop_event.is_set()
+    heartbeat.start()
+    heartbeat.thread.join(5)
+    assert len(calls) == 3 and not context.cancelled() and not heartbeat.lost_lease.is_set()
+    assert not executor.AgentProtocolError("proxy auth", category="proxy", status=407).transient
+
+
+@pytest.mark.parametrize("persistence_delay", [1, 3, 5, 10])
+def test_op930_heartbeat_survives_delayed_backend_persistence(persistence_delay, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(executor.time, "monotonic", lambda: clock[0])
+    context = executor.ExecutionContext(lambda *_: None)
+    calls = []
+
+    def renew(*_args):
+        calls.append(True)
+        clock[0] += persistence_delay
+        if len(calls) == 1:
+            raise executor.AgentProtocolError("backend busy", status=503)
+        heartbeat.stop_event.set()
+        return {}
+
+    heartbeat = executor._Heartbeat(SimpleNamespace(heartbeat=renew), "job", "lease", context, 90,
+                                    tolerate_transient=True)
+    heartbeat.stop_event.wait = lambda delay: (
+        clock.__setitem__(0, clock[0] + delay) or heartbeat.stop_event.is_set()
+    )
+    heartbeat._run()
+    assert len(calls) == 2
+    assert not context.cancelled()
+
+
+def test_op930_heartbeat_reports_unconfirmed_lease_after_proxy_grace(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(executor.time, "monotonic", lambda: clock[0])
+    context = executor.ExecutionContext(lambda *_: None)
+
+    def failed(*_args):
+        clock[0] += 31
+        raise executor.AgentProtocolError("private proxy address", category="proxy")
+
+    heartbeat = executor._Heartbeat(SimpleNamespace(heartbeat=failed), "job", "lease", context, 90,
+                                    tolerate_transient=True)
+    heartbeat.stop_event.wait = lambda delay: clock.__setitem__(0, clock[0] + delay) or False
+    heartbeat._run()
+    assert heartbeat.lost_lease.is_set() and context.cancelled()
+    with pytest.raises(RuntimeError, match="Heartbeat sem confirmação"):
+        context.raise_if_cancelled()
+    assert "private proxy address" not in context.cancellation_reason
+
+
 def test_gce_upload_retries_503_without_reexecuting_handler(monkeypatch):
     responses = []
 
@@ -197,6 +262,7 @@ def test_op101_only_retries_failed_read(monkeypatch):
     op101 = OP101History(SimpleNamespace(get=get, post=post))
     assert op101.consultar_historico("AAA123456")["sequencial"] == "9"
     assert [(act, retries) for _, act, retries in calls] == [(None, 1), ("P1", 1), ("O", 1), ("O", 1)]
+    assert (op101.http_attempts, op101.http_retries) == (4, 1)
 
 
 def test_partial_rows_resume_completed_queries_and_preserve_scope(tmp_path):

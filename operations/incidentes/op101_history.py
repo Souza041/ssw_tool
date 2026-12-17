@@ -16,6 +16,8 @@ class OP101History:
     def __init__(self, client: SSWClient, *, check_cancel=lambda: None) -> None:
         self.client = client
         self.check_cancel = check_cancel
+        self.http_attempts = 0
+        self.http_retries = 0
 
     @staticmethod
     def transient(exc):
@@ -33,6 +35,9 @@ class OP101History:
         for attempt in range(3):
             self.check_cancel()
             try:
+                self.http_attempts += 1
+                if attempt:
+                    self.http_retries += 1
                 return request(path, *args, retries=1, **kwargs)
             except (requests.RequestException, SSWUncertainResultError) as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", None)

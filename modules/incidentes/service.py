@@ -247,11 +247,16 @@ class IncidentesService:
             coluna_ctrc,
         )
 
+        valores_carga = (
+            self._serie_numerica(base[coluna_valor], preserve_missing=True)
+            if coluna_valor is not None else pd.Series(dtype=float)
+        )
         valor_total_carga = (
-            self._somar_coluna_numerica(
-                base,
-                coluna_valor,
-            )
+            round(float(valores_carga.sum()), 2)
+            if valores_carga.notna().any() else None
+        )
+        valor_carga_parcial = bool(
+            valor_total_carga is not None and valores_carga.isna().any()
         )
         cobertura = base.get("COBERTURA_XML")
         xml_indisponivel = int(cobertura.astype(str).eq("INDISPONIVEL_COMPROVADO").sum()) if cobertura is not None else 0
@@ -351,7 +356,8 @@ class IncidentesService:
             total_ctrcs_volume_op930=volume_kpis[0],
             indice_incidencia_op930=volume_kpis[1],
             total_registros=total_registros,
-            valor_total_carga=None if xml_indisponivel or xml_pendente else round(valor_total_carga, 2),
+            valor_total_carga=valor_total_carga,
+            valor_total_carga_parcial=valor_carga_parcial or bool(xml_indisponivel or xml_pendente),
             xml_indisponivel_comprovado=xml_indisponivel,
             xml_pendente=xml_pendente,
             total_debitos=total_debitos,
@@ -1478,14 +1484,13 @@ class IncidentesService:
     @staticmethod
     def _serie_numerica(
         serie: pd.Series,
+        *, preserve_missing: bool = False,
     ) -> pd.Series:
         if pd.api.types.is_numeric_dtype(
             serie
         ):
-            return pd.to_numeric(
-                serie,
-                errors="coerce",
-            ).fillna(0.0)
+            parsed = pd.to_numeric(serie, errors="coerce")
+            return parsed if preserve_missing else parsed.fillna(0.0)
 
         texto = (
             serie
@@ -1523,10 +1528,11 @@ class IncidentesService:
             )
         )
 
-        return pd.to_numeric(
+        parsed = pd.to_numeric(
             texto,
             errors="coerce",
-        ).fillna(0.0)
+        )
+        return parsed if preserve_missing else parsed.fillna(0.0)
 
     def _somar_coluna_numerica(
         self,

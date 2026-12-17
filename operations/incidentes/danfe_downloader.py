@@ -22,6 +22,7 @@ class XMLCTeDownloader:
     ):
         self.client = client
         self.output_dir = Path(output_dir)
+        self.http_attempts = 0
 
         self.output_dir.mkdir(
             parents=True,
@@ -233,6 +234,7 @@ class XMLCTeDownloader:
             sequencial_normalizado
         )
 
+        self.http_attempts += 1
         response = self.client.post(
             "/bin/ssw0053",
             data={
@@ -297,6 +299,7 @@ class XMLCTeDownloader:
             sequencial=sequencial_normalizado,
         )
 
+        self.http_attempts += 1
         response = self.client.get(
             "/bin/ssw0424",
             params={

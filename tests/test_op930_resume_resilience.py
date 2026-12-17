@@ -81,6 +81,10 @@ def test_1540_rows_resume_with_duplicate_ctrcs_and_second_read_pass(tmp_path):
     assert len(result) == 1540
     assert result["STATUS_OP101"].value_counts().to_dict() == {"OK": 1155, "ERRO": 385}
     assert calls == {ids[1]: 2, ids[2]: 1, ids[3]: 1}
+    assert result.attrs["op101_metricas"] == {
+        "registros": 1540, "ctrcs_unicos": 4, "consultas": 4,
+        "cache_hits": 1920, "checkpoint_hits": 1, "retries": 1,
+    }
     assert progress[-1] == 1540 and progress == sorted(progress)
     assert not result.attrs["op101_interrompida"]
 
@@ -148,6 +152,26 @@ def test_xml_checkpoint_resumes_only_verified_current_scope(tmp_path, monkeypatc
     entry = resumed._path(resumed._identity("BBB123456", "2"))
     entry.write_text("corrupt", encoding="ascii")
     assert resumed.restore("BBB123456", "2", tmp_path) is None
+
+
+def test_xml_cache_uses_document_and_sequence_identity(tmp_path, monkeypatch):
+    calls = []
+
+    def constructor(client, output_dir):
+        def download(*, sequencial, ctrc):
+            calls.append((ctrc, sequencial))
+            return tmp_path / f"{ctrc}-{sequencial}.zip"
+        return SimpleNamespace(baixar=download)
+
+    monkeypatch.setattr(xml_enricher, "XMLCTeDownloader", constructor)
+    rows = pd.DataFrame({"CTRC": ["A", "A", "B", "B"],
+                         "SEQUENCIAL_CTRC": ["1", "1", "1", "1"]})
+    result = xml_enricher.baixar_xmls_cte(rows, None, tmp_path)
+    assert calls == [("A", "1"), ("B", "1")]
+    assert result["STATUS_DOWNLOAD_XML"].tolist() == ["OK", "CACHE", "OK", "CACHE"]
+    assert result.attrs["xml_metricas"] == {"registros": 4, "downloads": 2,
+                                             "cache_hits": 2, "checkpoint_hits": 0,
+                                             "tentativas_http": None}
 
 
 def test_isolated_xml_download_failure_keeps_rows_and_publishes_with_pending(tmp_path, monkeypatch):

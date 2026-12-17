@@ -386,6 +386,13 @@ def executar_incidentes_op930(
         progress=progresso_op101,
         check_cancel=check_cancel,
     )
+    metricas_op101 = base_enriquecida.attrs.get("op101_metricas")
+    if metricas_op101:
+        log("OP101 registros={registros} CTRCs={ctrcs_unicos} consultas_logicas={consultas} "
+            "cache_hits={cache_hits} checkpoints={checkpoint_hits} retries={retries}".format(**metricas_op101))
+        if hasattr(op101_history, "http_attempts"):
+            log(f"OP101 tentativas_http={op101_history.http_attempts} "
+                f"retries_http={op101_history.http_retries}")
 
     validar_quantidade_linhas(
         etapa="OP101",
@@ -445,6 +452,10 @@ def executar_incidentes_op930(
         check_cancel=check_cancel,
         checkpoint=xml_checkpoint,
     )
+    metricas_xml = base_enriquecida.attrs.get("xml_metricas")
+    if metricas_xml:
+        log("XML registros={registros} downloads_logicos={downloads} cache_hits={cache_hits} "
+            "checkpoints={checkpoint_hits} tentativas_http={tentativas_http}".format(**metricas_xml))
     download_xml_interrompido = bool(base_enriquecida.attrs.get("xml_download_interrompido", False))
 
     validar_quantidade_linhas(

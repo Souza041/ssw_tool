@@ -1609,10 +1609,11 @@ class LocalAgentRepository:
         """Completa grants operacionais; a última remoção explícita prevalece."""
         if not ceiling:
             return
-        with self._transaction(immediate=True) as db:
+
+        def planned(db):
             binding = self._active_binding(db, agent_id)
             if binding is None:
-                return
+                return None
             identity = binding["identity_key"]
             current = frozenset(json.loads(binding["tasks_json"]))
             audit = db.execute("""
@@ -1625,8 +1626,23 @@ class LocalAgentRepository:
             denied = {task for task, action in latest.items() if action == "remove"}
             allowed = ceiling - denied
             updated = (current - denied) | allowed
-            if updated == current:
+            return identity, current, updated
+
+        # A maioria das chamadas do agente não altera permissões. Evita tomar
+        # o slot de escrita (inclusive em heartbeat/logs) nesses casos.
+        uri = self.database_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=_LOCK_SLICE_MS / 1000)) as reader:
+            reader.row_factory = sqlite3.Row
+            reader.execute("BEGIN")
+            plan = planned(reader)
+        if plan is None or plan[1] == plan[2]:
+            return
+
+        with self._transaction(immediate=True) as db:
+            plan = planned(db)  # Reconfere revogação e remoções sob o lock.
+            if plan is None or plan[1] == plan[2]:
                 return
+            identity, _, updated = plan
             now = utc_text(utc_now())
             serialized = json.dumps(sorted(updated))
             db.execute("""

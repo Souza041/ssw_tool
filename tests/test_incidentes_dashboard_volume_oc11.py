@@ -38,15 +38,19 @@ class Repository:
         return self.volume.copy()
 
 
-def test_dashboard_keeps_pending_xml_financial_values_unknown():
+def test_dashboard_shows_only_known_financial_sum_with_partial_coverage():
     known = {**row("A", valor="100,00"), "COBERTURA_XML": "PROCESSADO"}
     unknown = {**row("B", status="PENDENTE", valor=None),
                "COBERTURA_XML": "CAUSA_DESCONHECIDA"}
     service = IncidentesService(Repository([known, unknown], [row("A"), row("B")]))
     dashboard = service.dashboard()
     assert dashboard.kpis.xml_pendente == 1
-    assert dashboard.kpis.valor_total_carga is None
+    assert dashboard.kpis.valor_total_carga == 100.0
+    assert dashboard.kpis.valor_total_carga_parcial is True
     assert service._numero_linha(pd.Series(unknown), ["VALOR_CARGA_CTE"]) is None
+    zero = {**known, "VALOR_CARGA_CTE": "0,00"}
+    assert IncidentesService(Repository([zero, unknown], [row("A"), row("B")])).dashboard().kpis.valor_total_carga == 0.0
+    assert IncidentesService(Repository([unknown], [row("B")])).dashboard().kpis.valor_total_carga is None
 
 
 def test_op930_volume_distinct_scope_period_and_oc11_separation():
@@ -125,6 +129,33 @@ def test_volume_repository_uses_published_path_and_missing_file(tmp_path, monkey
     assert repo.carregar_volume()["CTRC"].tolist() == ["A"]
     (current / "volume_atual.xlsx").write_bytes(b"volume corrompido")
     assert repo.carregar_volume().empty
+
+
+def test_volume_repository_caches_published_version_and_returns_copies(tmp_path, monkeypatch):
+    monkeypatch.setenv("INCIDENTES_VOLUME_DATA_DIR", str(tmp_path / "volume"))
+    repo = IncidentesRepository(snapshots_dir=str(tmp_path / "snapshots"))
+    current = tmp_path / "volume" / "current"
+    current.mkdir(parents=True)
+    path = current / "volume_atual.xlsx"
+    pd.DataFrame([row("A")]).to_excel(path, index=False)
+    original = pd.read_excel
+    reads = []
+
+    def counted(*args, **kwargs):
+        reads.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_excel", counted)
+    first = repo.carregar_volume()
+    first.loc[0, "CTRC"] = "alterado"
+    assert repo.carregar_volume()["CTRC"].tolist() == ["A"]
+    assert len(reads) == 1
+    pd.DataFrame([row("B"), row("C")]).to_excel(path, index=False)
+    assert repo.carregar_volume()["CTRC"].tolist() == ["B", "C"]
+    assert len(reads) == 2
+    repo.limpar_cache()
+    assert repo.carregar_volume()["CTRC"].tolist() == ["B", "C"]
+    assert len(reads) == 3
 
 
 def test_oc11_table_follows_attention_with_same_columns_and_renderer():

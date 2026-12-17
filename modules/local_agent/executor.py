@@ -29,7 +29,9 @@ class AgentProtocolError(RuntimeError):
 
     @property
     def transient(self):
-        return self.category in {"timeout", "connection", "dns"} or self.status in {500, 502, 503, 504}
+        return (self.category in {"timeout", "connection", "dns"}
+                or (self.category == "proxy" and self.status is None)
+                or self.status in {500, 502, 503, 504})
 
 
 def failure_category(exc):
@@ -294,6 +296,7 @@ class ExecutionContext:
                  gce_upload: Callable[[str, bytes], None] | None = None) -> None:
         self.progress = Progress()
         self.cancel_event = threading.Event()
+        self.cancellation_reason = "Execução cancelada pelo servidor."
         self._log_callback = log_callback
         self._gce_upload = gce_upload
         self._lock = threading.Lock()
@@ -321,7 +324,7 @@ class ExecutionContext:
 
     def raise_if_cancelled(self) -> None:
         if self.cancelled():
-            raise RuntimeError("Execução cancelada pelo servidor.")
+            raise RuntimeError(self.cancellation_reason)
 
     def upload_gce_report(self, kind: str, content: bytes) -> None:
         self.raise_if_cancelled()
@@ -362,21 +365,24 @@ class _Heartbeat:
         wait = self.interval
         while not self.stop_event.wait(wait):
             progress = self.context.progress_snapshot()
-            started = time.monotonic()
             try:
                 state = self.client.heartbeat(
                     self.job_id, self.lease_token, progress.current, progress.total
                 )
                 if state.get("cancellation_requested"):
+                    self.context.cancellation_reason = "Execução cancelada pelo servidor."
                     self.context.cancel_event.set()
                     return
-                last_confirmed, wait = started, self.interval
+                last_confirmed, wait = time.monotonic(), self.interval
             except AgentProtocolError as exc:
                 log_failure("heartbeat", exc, job_id=self.job_id)
                 if exc.transient and time.monotonic() + 2 < last_confirmed + self.grace:
                     wait = 2
                     continue
                 self.lost_lease.set()
+                self.context.cancellation_reason = (
+                    f"Heartbeat sem confirmação; lease não confiável ({exc.category})."
+                )
                 self.context.cancel_event.set()
                 return
 
@@ -452,7 +458,11 @@ class LocalAgentExecutor:
             context.log("Handler concluído com sucesso.")
         except BaseException as exc:
             log_failure("handler", exc, job_id=job_id)
-            error_message = f"{type(exc).__name__}: falha no handler"
+            error_message = (
+                f"{type(exc).__name__}: {context.cancellation_reason}"
+                if isinstance(exc, RuntimeError) and context.cancelled()
+                else f"{type(exc).__name__}: falha no handler ({failure_category(exc)})"
+            )
             try:
                 context.log(error_message, "ERROR")
             except Exception:
