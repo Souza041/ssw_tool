@@ -50,11 +50,11 @@ def test_existing_agent_configuration_survives_0216_upgrade(tmp_path):
     assert token not in path.read_text(encoding="utf-8")
 
 
-def test_0216_installer_keeps_upgrade_identity():
+def test_0218_installer_keeps_upgrade_identity():
     from modules.local_agent.config import INDIVIDUAL_AGENT_VERSION
 
     setup = (ROOT / "deploy/local_agent/NexusAgentSetup.iss").read_text(encoding="utf-8")
-    assert INDIVIDUAL_AGENT_VERSION == "0.2.17"
-    assert '#define MyAppVersion "0.2.17"' in setup
+    assert INDIVIDUAL_AGENT_VERSION == "0.2.18"
+    assert '#define MyAppVersion "0.2.18"' in setup
     assert "AppId={{C80DEBF4-04D8-4D5D-961B-C6007B7F2CB2}" in setup
     assert "DefaultDirName={localappdata}\\Programs\\Nexus Local Agent" in setup

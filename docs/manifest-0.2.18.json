@@ -1,0 +1,11 @@
+{
+  "version": "0.2.18",
+  "sha256": "42cf7357f5ed726059d441b77ab3111e72aadfcdaaacee0021cac836403b19de",
+  "size": 375818766,
+  "published_at": null,
+  "changelog": "# Nexus Local Agent 0.2.18\n\n- OP930 mantém o lease durante falhas transitórias de proxy no heartbeat, com nova tentativa dentro da janela segura; HTTP 407 e perda persistente continuam interrompendo a execução.\n- A OP101 reutiliza a consulta por CTRC no mesmo job e informa registros, consultas lógicas, tentativas HTTP, cache e retries. O XML reutiliza resultados por CTRC e sequencial.\n- O backend evita transações de escrita ao sincronizar permissões operacionais inalteradas.\n- O dashboard mostra a soma dos valores de carga conhecidos com indicação de cobertura parcial e reutiliza o Excel de volume enquanto a versão publicada não muda.\n- Preserva pareamento, revogação, DPAPI, checkpoints OP101/XML, proxy, OC52, OP380 e as demais automações da 0.2.17.\n",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}

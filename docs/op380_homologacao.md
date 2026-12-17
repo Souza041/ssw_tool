@@ -1,7 +1,7 @@
 # OP380 · Homologação
 
 > Registro histórico da implementação local anterior à integração 0.2.17.
-> Para permissões, versão e deploy atuais, consultar `docs/nexus_agent_release_0217.md`.
+> Para permissões, versão e deploy atuais, consultar `docs/nexus_agent_release_0218.md`.
 
 O Nexus importa a planilha original, delega somente a consulta ao agente individual e armazena as prévias por unidade. O Access Center controla `ssw.manual.op380`. A confirmação registra a prévia autorizada para auditoria. Nenhum handler desta entrega envia `SRENV` ao SSW.
 

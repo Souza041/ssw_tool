@@ -226,6 +226,19 @@ def test_op930_heartbeat_reports_unconfirmed_lease_after_proxy_grace(monkeypatch
     assert "private proxy address" not in context.cancellation_reason
 
 
+def test_op930_heartbeat_rejects_proxy_auth_407_without_grace():
+    context = executor.ExecutionContext(lambda *_: None)
+
+    def rejected(*_args):
+        raise executor.AgentProtocolError("proxy credential", category="proxy", status=407)
+
+    heartbeat = executor._Heartbeat(SimpleNamespace(heartbeat=rejected), "job", "lease", context, 90,
+                                    tolerate_transient=True)
+    heartbeat.stop_event.wait = lambda _: False
+    heartbeat._run()
+    assert context.cancelled() and heartbeat.lost_lease.is_set()
+
+
 def test_gce_upload_retries_503_without_reexecuting_handler(monkeypatch):
     responses = []
 
@@ -263,6 +276,30 @@ def test_op101_only_retries_failed_read(monkeypatch):
     assert op101.consultar_historico("AAA123456")["sequencial"] == "9"
     assert [(act, retries) for _, act, retries in calls] == [(None, 1), ("P1", 1), ("O", 1), ("O", 1)]
     assert (op101.http_attempts, op101.http_retries) == (4, 1)
+
+
+def test_op101_duplicate_occurrences_make_one_http_sequence_per_ctrc():
+    calls = []
+    logs = []
+
+    def get(path, *, params, retries):
+        calls.append(("GET", path, params["dd_chave"]))
+        return SimpleNamespace(json=lambda: {"sequencial": "9"})
+
+    def post(path, payload, *, retries):
+        calls.append(("POST", path, payload["act"]))
+        return SimpleNamespace(text="")
+
+    op101 = OP101History(SimpleNamespace(get=get, post=post))
+    rows = pd.DataFrame({"CTRC": ["AAA123456"] * 4 + ["BBB123456"],
+                         "_OC_NORMALIZADA": ["11", "52", "11", "54", "11"]})
+    result = enriquecer_base_com_op101(rows, op101, log_func=logs.append)
+    assert len(result) == 5 and result["STATUS_OP101"].eq("OK").all()
+    assert result["_OC_NORMALIZADA"].tolist() == ["11", "52", "11", "54", "11"]
+    assert len(calls) == op101.http_attempts == 6
+    assert [call[0] for call in calls] == ["GET", "POST", "POST"] * 2
+    assert len([line for line in logs if line.startswith("Consultando OP101")]) == 2
+    assert result.attrs["op101_metricas"]["cache_hits"] == 3
 
 
 def test_partial_rows_resume_completed_queries_and_preserve_scope(tmp_path):

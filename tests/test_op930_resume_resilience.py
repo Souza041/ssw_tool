@@ -46,6 +46,25 @@ def test_checkpoint_round_trips_parser_datetimes_without_default_str(tmp_path):
         checkpoint.save("VIP523730-1", {**result, "unexpected": object()})
 
 
+def test_0217_checkpoint_format_remains_readable_without_touching_original(tmp_path):
+    from operations.incidentes.checkpoint import _checkpoint_value
+    from modules.local_agent.windows_credentials import protect_token
+
+    scope = ("agent", "rod", "alice", "CWB", "start", "end")
+    checkpoint = OP101Checkpoint(tmp_path, scope)
+    parsed = datetime(2026, 12, 17, 8, 16, 44)
+    legacy = {**record("POA241097-4"), "ocorrencias": [{"inclusao_dt": parsed}]}
+    encoded = json.dumps(_checkpoint_value(legacy), ensure_ascii=False)
+    if os.name == "nt":
+        encoded = protect_token(encoded)
+    path = checkpoint._path("POA241097-4")
+    path.write_text(encoded, encoding="utf-8")
+    before = (path.read_bytes(), path.stat().st_mtime_ns)
+    restored = OP101Checkpoint(tmp_path, scope).load("POA241097-4")
+    assert restored["ocorrencias"][0]["inclusao_dt"] == parsed
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
 def test_checkpoint_serialization_failure_does_not_interrupt_op101(tmp_path, monkeypatch):
     checkpoint = OP101Checkpoint(tmp_path, ("scope",))
     monkeypatch.setattr(checkpoint, "save", lambda *_: (_ for _ in ()).throw(TypeError("unsupported")))
