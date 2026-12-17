@@ -43,6 +43,8 @@ ALIASES_COLUNAS = {
     ],
 
     "codigo_ocorrencia": [
+        "OC_ATUAL_OP101",
+        "OC_ULTIMA_OP101",
         "COD_OCOR",
         "CODIGO_OCORRENCIA",
         "CODIGO_OCOR",

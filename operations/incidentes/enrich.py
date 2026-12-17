@@ -5,6 +5,7 @@ import requests
 
 from operations.incidentes.debit_validator import validar_debito
 from operations.incidentes.op101_history import OP101History
+from operations.op930.parser import OCORRENCIAS_INTERESSE
 from modules.local_agent.executor import failure_category, log_failure
 from ssw.browser_transport import SSWBrowserAuthenticationError, SSWBrowserTransportError
 
@@ -73,6 +74,10 @@ def enriquecer_base_com_op101(
     cache_hits = 0
     checkpoint_hits = 0
     base["STATUS_OP101"] = "PENDENTE"
+    base["OC_ATUAL_OP101"] = ""
+    base["DESCRICAO_OC_ATUAL_OP101"] = ""
+    base["INCIDENTE_ATIVO"] = "NAO"
+    base["STATUS_OPERACIONAL"] = "INDETERMINADO"
     base.attrs["op101_interrompida"] = False
 
     retry_ctrcs = set()
@@ -306,6 +311,18 @@ def enriquecer_base_com_op101(
                 indice,
                 "OC_ULTIMA_OP101",
             ] = codigo_ultima
+            base.at[indice, "OC_ATUAL_OP101"] = codigo_ultima
+            base.at[indice, "DESCRICAO_OC_ATUAL_OP101"] = (
+                str(ultima.get("descricao", "")).strip() if ultima else ""
+            )
+            base.at[indice, "INCIDENTE_ATIVO"] = (
+                "SIM" if codigo_ultima in OCORRENCIAS_INTERESSE else "NAO"
+            )
+            base.at[indice, "STATUS_OPERACIONAL"] = (
+                "ATIVO" if codigo_ultima in OCORRENCIAS_INTERESSE else
+                "FORA_ESCOPO" if codigo_ultima else
+                "INDETERMINADO" if len(ocorrencias) >= 5 else "SEM_HISTORICO"
+            )
 
             ocorrencia_confere = (
                 "SIM"
@@ -392,6 +409,10 @@ def enriquecer_base_com_op101(
                 indice,
                 "OC_ULTIMA_OP101",
             ] = ""
+            base.at[indice, "OC_ATUAL_OP101"] = ""
+            base.at[indice, "DESCRICAO_OC_ATUAL_OP101"] = ""
+            base.at[indice, "INCIDENTE_ATIVO"] = "NAO"
+            base.at[indice, "STATUS_OPERACIONAL"] = "INDETERMINADO"
 
             base.at[
                 indice,

@@ -99,8 +99,12 @@ def test_op930_volume_unavailable_when_missing_or_incompatible():
         assert kpis.indice_incidencia_op930 is None
     service = IncidentesService(Repository(incident, [row("A"), row("B")]))
     filtered = service.dashboard(DashboardFilters(unidades=["CWB"]))
-    assert filtered.kpis.total_ctrcs_volume_op930 is None
-    assert filtered.kpis.indice_incidencia_op930 is None
+    assert filtered.kpis.total_ctrcs_volume_op930 == 2
+    assert filtered.kpis.indice_incidencia_op930 == 50.0
+    without_unit = pd.DataFrame([row("A"), row("B")]).drop(columns=["UNID_OCOR"])
+    assert IncidentesService(Repository(incident, without_unit)).dashboard(
+        DashboardFilters(unidades=["CWB"])
+    ).kpis.indice_incidencia_op930 is None
     missing_date = pd.DataFrame([row("A")]).drop(columns=["EMISSAO_CTRC"])
     assert service._indicadores_volume_op930(
         missing_date, pd.DataFrame([row("A")]), DashboardFilters(data_inicial=date(2026, 12, 10))

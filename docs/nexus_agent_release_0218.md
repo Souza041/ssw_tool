@@ -2,8 +2,8 @@
 
 Base: `a04fb261429964f381157e5446394f65c3e8eb05` (produção 0.2.17).
 Artefato de homologação: `C:\Users\Dhionatas T.I\Desktop\ssw_tool_multiuser\build\homologacao-0.2.18\NexusAgentSetup-0.2.18.exe`.
-Tamanho: 375.818.766 bytes. SHA256:
-`42cf7357f5ed726059d441b77ab3111e72aadfcdaaacee0021cac836403b19de`.
+Tamanho: 375.821.944 bytes. SHA256:
+`bbe19cad95369abdd7dbbab24b5bdff88b4720f79a151f00c9db5cddf525865c`.
 Assinatura Authenticode: `NotSigned`. O pacote contém QtNetwork, QtWidgets,
 QtGui, Chromium headless, driver Playwright e componentes TLS. Não foi
 publicado no catálogo nem instalado sobre o agente operacional.
@@ -51,3 +51,36 @@ subsequente. O diagnóstico da VPS desse job ainda é necessário para atribuir
 eventual parcela causal à contenção SQLite e medir latências de GCE e dashboard
 em produção. Benchmarks locais não substituem homologação na VPS e no Windows
 operacional.
+
+## Revisão funcional da OP930
+
+Desde a implementação inicial `e9ac048`, `tratar_op930` filtra ocorrências
+monitoradas antes da OP101. Esse filtro identifica apenas candidatos. A visão
+anterior do dashboard continuava usando o código da linha original da OP930,
+mesmo após a OP101 identificar um evento posterior. Agora o parser escolhe a
+última ocorrência com código sobre o histórico completo, ordenado por horário
+do evento, inclusão e ordem estável do SSW. Instruções sem código continuam no
+histórico e não definem o estado operacional. As cinco colunas de histórico da
+auditoria permanecem; checkpoints novos guardam todo o histórico consultado.
+
+O dashboard exibe um CTRC uma vez quando a última ocorrência confirmada é
+monitorada. A auditoria conserva todas as linhas originais e as regras de
+débito continuam usando o código original do relatório. A carga conhecida é
+somada uma vez por CTRC com valor coerente; conflito ou XML pendente é indicado
+como cobertura parcial. Filtros de ocorrência, débito e tipo de operação
+restringem o numerador. Período pela emissão, grupo, cliente, unidade e produto
+restringem também o volume quando a dimensão existe; caso contrário o índice
+fica indisponível com explicação na interface. Não foram eliminados downloads
+XML de CTRCs fora da visão ativa, porque a auditoria e a análise financeira
+ainda precisam desses dados.
+
+Na auditoria local de 16/12, a leitura antiga por linha somava 1.801 registros,
+1.279 CTRCs e R$ 6.121.857,98 de valores conhecidos. A visão operacional nova
+identificou 217 CTRCs com última ocorrência monitorada e R$ 783.358,90 de
+valores conhecidos por CTRC, com cobertura parcial. É uma comparação local,
+sem publicação. A auditoria 0.2.17 e os 329 checkpoints antigos retêm somente
+as primeiras cinco linhas OP101. Isso basta para reclassificar um CTRC quando
+uma ocorrência efetiva aparece entre elas, mas não comprova a classificação
+dos casos com cinco instruções recentes sem código ou código mal interpretado.
+Esses casos exigem nova consulta OP101 para validação definitiva; não renovar
+artificialmente checkpoints expirados nem alterar bases publicadas neste preparo.

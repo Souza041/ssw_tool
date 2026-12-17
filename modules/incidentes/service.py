@@ -21,6 +21,7 @@ from modules.incidentes.filters import (
 from operations.incidentes.analytics import (
     gerar_tipos_operacao,
 )
+from operations.op930.parser import OCORRENCIAS_INTERESSE
 from modules.incidentes.repository import (
     IncidentesRepository,
 )
@@ -90,14 +91,10 @@ class IncidentesService:
                 "para o dashboard."
             )
 
-        auditoria_original = (
-            self.repository.auditoria()
-        )
-
-        auditoria = aplicar_filtros_dashboard(
-            auditoria_original,
-            filtros,
-        )
+        auditoria_original = self.repository.auditoria()
+        candidatos_ativos = self._candidatos_operacionais(auditoria_original)
+        auditoria_filtrada = aplicar_filtros_dashboard(candidatos_ativos, filtros)
+        auditoria = self._visao_operacional(auditoria_filtrada)
 
         volume_original = (
             self.repository.carregar_volume()
@@ -108,12 +105,14 @@ class IncidentesService:
             filtros,
         )
 
-        opcoes = gerar_todas_opcoes_filtro(
-            auditoria_original
+        opcoes = gerar_todas_opcoes_filtro(self._visao_operacional(candidatos_ativos))
+        debitos_oc11 = self._selecionar_debitos_oc11(auditoria_filtrada)
+        filtros_indice = filtros.model_copy(update={"data_inicial": None, "data_final": None})
+        base_indice = self._visao_operacional(
+            aplicar_filtros_dashboard(candidatos_ativos, filtros_indice)
         )
-        debitos_oc11 = self._selecionar_debitos_oc11(auditoria)
         volume_kpis = self._indicadores_volume_op930(
-            auditoria_original, volume_original, filtros
+            base_indice, volume_original, filtros
         )
 
         return DashboardResponse(
@@ -124,9 +123,7 @@ class IncidentesService:
                 source_updated_at=datetime.fromtimestamp(
                     snapshot.atualizado_em
                 ),
-                total_before_filters=len(
-                    auditoria_original
-                ),
+                total_before_filters=len(self._visao_operacional(candidatos_ativos)),
                 total_after_filters=len(
                     auditoria
                 ),
@@ -144,7 +141,7 @@ class IncidentesService:
                 )
             ),
             kpis=self._gerar_kpis(
-                auditoria, volume_kpis
+                auditoria, volume_kpis, financial_rows=auditoria_filtrada
             ),
             charts=self._gerar_graficos(
                 auditoria,
@@ -166,6 +163,46 @@ class IncidentesService:
             confirmed_debits_oc11_valor_carga=self._valor_cargas_oc11(debitos_oc11),
         )
 
+    @staticmethod
+    def _candidatos_operacionais(df: pd.DataFrame) -> pd.DataFrame:
+        base = normalizar_colunas(df)
+        if "STATUS_OP101" not in base or "OC_ULTIMA_OP101" not in base or "CTRC" not in base:
+            return base  # Snapshot legado sem confirmação OP101: preserva a visão anterior.
+        code = (base["OC_ULTIMA_OP101"].fillna("").astype(str).str.strip()
+                .str.replace(r"\.0$", "", regex=True).str.lstrip("0"))
+        code = code.replace("", "0")
+        base["OC_ATUAL_OP101"] = code
+        confirmed = base["STATUS_OP101"].astype(str).str.upper().eq("OK")
+        same_code = code.groupby(base["CTRC"].astype(str)).transform("nunique").eq(1)
+        active = confirmed & same_code & code.isin(OCORRENCIAS_INTERESSE)
+        return base.loc[active].copy()
+
+    @staticmethod
+    def _visao_operacional(df: pd.DataFrame) -> pd.DataFrame:
+        base = normalizar_colunas(df)
+        if "OC_ATUAL_OP101" not in base or "CTRC" not in base:
+            return base
+        original = base.get("_OC_NORMALIZADA", base.get("COD_OCOR", pd.Series("", index=base.index)))
+        matching = original.fillna("").astype(str).str.replace(r"\.0$", "", regex=True).str.lstrip("0").eq(
+            base["OC_ATUAL_OP101"]
+        )
+        base = base.assign(_CORRESPONDE_ATUAL=matching).sort_values(
+            "_CORRESPONDE_ATUAL", ascending=False, kind="stable"
+        ).drop_duplicates("CTRC", keep="first").drop(columns="_CORRESPONDE_ATUAL")
+        base["COD_OCOR"] = base["OC_ATUAL_OP101"]
+        base["AN_CODIGO_OCORRENCIA"] = base["OC_ATUAL_OP101"]
+        descricao = base.get("DESCRICAO_OC_ATUAL_OP101", pd.Series("", index=base.index)).fillna("").astype(str)
+        for ordem in range(1, 6):
+            codigo = f"OP101_OC_{ordem}_CODIGO"
+            texto = f"OP101_OC_{ordem}_DESCRICAO"
+            if codigo in base and texto in base:
+                code = (base[codigo].fillna("").astype(str).str.replace(r"\.0$", "", regex=True)
+                        .str.lstrip("0"))
+                fill = descricao.eq("") & code.eq(base["OC_ATUAL_OP101"])
+                descricao.loc[fill] = base.loc[fill, texto].fillna("").astype(str)
+        base["AN_DESCRICAO_OCORRENCIA"] = descricao
+        return base.reset_index(drop=True)
+
     # --------------------------------------------------
     # KPIs
     # --------------------------------------------------
@@ -174,6 +211,7 @@ class IncidentesService:
         self,
         df: pd.DataFrame,
         volume_kpis: tuple[Optional[int], Optional[float]] = (None, None),
+        *, financial_rows: Optional[pd.DataFrame] = None,
     ) -> DashboardKPIs:
         base = normalizar_colunas(df)
 
@@ -247,17 +285,31 @@ class IncidentesService:
             coluna_ctrc,
         )
 
+        financial_base = normalizar_colunas(financial_rows) if financial_rows is not None else base
+        financial_column = self._encontrar_coluna(financial_base, [
+            "VALOR_CARGA_CTE", "VALOR_CARGA", "VALOR_TOTAL_CARGA"
+        ])
         valores_carga = (
-            self._serie_numerica(base[coluna_valor], preserve_missing=True)
-            if coluna_valor is not None else pd.Series(dtype=float)
+            self._serie_numerica(financial_base[financial_column], preserve_missing=True)
+            if financial_column is not None else pd.Series(dtype=float)
         )
-        valor_total_carga = (
-            round(float(valores_carga.sum()), 2)
-            if valores_carga.notna().any() else None
-        )
-        valor_carga_parcial = bool(
-            valor_total_carga is not None and valores_carga.isna().any()
-        )
+        valor_carga_parcial = bool(valores_carga.isna().any())
+        if "OC_ATUAL_OP101" in financial_base and "CTRC" in financial_base:
+            ids_carga = serie_texto(financial_base, "CTRC")
+            valores_por_ctrc = pd.DataFrame({"CTRC": ids_carga, "VALOR": valores_carga})
+            valores_por_ctrc = valores_por_ctrc.loc[ids_carga.ne("")]
+            grupos_carga = valores_por_ctrc.groupby("CTRC")["VALOR"]
+            conflitos = grupos_carga.nunique(dropna=True).gt(1)
+            conhecidos = grupos_carga.first().loc[~conflitos]
+            valor_carga_parcial = bool(valor_carga_parcial or conflitos.any() or ids_carga.eq("").any())
+            valor_total_carga = (
+                round(float(conhecidos.sum()), 2) if conhecidos.notna().any() else None
+            )
+        else:
+            valor_total_carga = (
+                round(float(valores_carga.sum()), 2)
+                if valores_carga.notna().any() else None
+            )
         cobertura = base.get("COBERTURA_XML")
         xml_indisponivel = int(cobertura.astype(str).eq("INDISPONIVEL_COMPROVADO").sum()) if cobertura is not None else 0
         xml_pendente = int(cobertura.astype(str).isin({
@@ -400,10 +452,7 @@ class IncidentesService:
         self, incidentes: pd.DataFrame, volume: pd.DataFrame, filtros: DashboardFilters
     ) -> tuple[Optional[int], Optional[float]]:
         """Compara apenas o universo bruto OP930 com período e escopo equivalentes."""
-        if volume.empty or any((
-            filtros.unidades, filtros.codigos_ocorrencia, filtros.status_debito,
-            filtros.regras_debito, filtros.produtos, filtros.tipos_operacao,
-        )):
+        if volume.empty:
             return None, None
         base_incidentes = normalizar_colunas(incidentes)
         base_volume = normalizar_colunas(volume)
@@ -430,7 +479,12 @@ class IncidentesService:
             base_volume = aplicar_filtro_periodo(
                 base_volume, data_volume, filtros.data_inicial, filtros.data_final
             )
-        for nome, valores in (("grupo_cliente", filtros.grupos_clientes), ("cliente", filtros.clientes)):
+        for nome, valores in (
+            ("grupo_cliente", filtros.grupos_clientes),
+            ("cliente", filtros.clientes),
+            ("unidade", filtros.unidades),
+            ("produto", filtros.produtos),
+        ):
             if valores:
                 coluna_incidentes = encontrar_coluna_logica(base_incidentes, nome)
                 coluna_volume = encontrar_coluna_logica(base_volume, nome)
@@ -451,7 +505,7 @@ class IncidentesService:
 
     def _selecionar_debitos_oc11(self, df: pd.DataFrame) -> pd.DataFrame:
         base = normalizar_colunas(df)
-        ocorrencia = encontrar_coluna_logica(base, "codigo_ocorrencia")
+        ocorrencia = self._encontrar_coluna(base, ["COD_OCOR", "COD_OCORRENCIA", "CODIGO_OCORRENCIA"])
         status = encontrar_coluna_logica(base, "status_debito")
         regra = encontrar_coluna_logica(base, "regra_debito")
         if any(coluna is None for coluna in (ocorrencia, status, regra)):

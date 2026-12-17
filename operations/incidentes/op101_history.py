@@ -233,13 +233,11 @@ class OP101History:
     def separar_codigo_descricao(valor: str) -> tuple[str, str]:
         texto = str(valor or "").strip()
 
-        codigo = OP101History.normalizar_codigo_ocorrencia(texto)
+        # Uma instrução pode mencionar números sem ser uma ocorrência efetiva.
+        match = re.match(r"^0*(\d{1,3})(?=\s*(?:[-–:]|$))", texto)
+        codigo = (match.group(1).lstrip("0") or "0") if match else ""
 
-        descricao = re.sub(
-            r"^\s*0*\d{1,3}\s*[-–:]?\s*",
-            "",
-            texto,
-        ).strip()
+        descricao = re.sub(r"^0*\d{1,3}\s*[-–:]?\s*", "", texto).strip() if match else texto
 
         return codigo, descricao
 
@@ -370,6 +368,7 @@ class OP101History:
             key=lambda item: (
                 item.get("data_hora_dt") is not None,
                 item.get("data_hora_dt") or datetime.min,
+                item.get("inclusao_dt") or datetime.min,
             ),
             reverse=True,
         )
@@ -412,7 +411,9 @@ class OP101History:
         )
 
         try:
-            ocorrencias = self.extrair_historico(html_ocorrencias)[:limite]
+            # A decisão usa todo o histórico. O enriquecimento exporta apenas
+            # as cinco primeiras linhas para as colunas de auditoria existentes.
+            ocorrencias = self.extrair_historico(html_ocorrencias)
         except Exception as exc:
             exc.op101_phase = "parsing"
             raise

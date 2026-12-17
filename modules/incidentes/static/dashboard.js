@@ -979,6 +979,10 @@
                 ? 'Não disponível'
                 : formatPercentage(kpis.indice_incidencia_op930)
         );
+        setText(document.getElementById('kpiIncidenceDetail'),
+            kpis.indice_incidencia_op930 == null
+                ? 'Base de volume sem comparação válida para os filtros selecionados.'
+                : 'CTRCs com incidentes ÷ CTRCs do volume OP930. Período pela emissão do CTRC.');
 
         setText(
             elements.kpiCargoValue,
@@ -991,7 +995,7 @@
                 ? 'Nenhum valor aplicável disponível'
                 : kpis.valor_total_carga_parcial
                     ? 'Soma dos valores conhecidos · cobertura parcial'
-                    : 'Soma dos registros selecionados');
+                    : 'Soma dos valores conhecidos');
         const coverageNotice = document.getElementById('xmlCoverageNotice');
         if (coverageNotice) {
             const missing = Number(kpis.xml_indisponivel_comprovado || 0);
