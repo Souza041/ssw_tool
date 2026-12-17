@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import logging
 import platform
+import re
 import threading
 import time
 from uuid import UUID
@@ -237,6 +238,25 @@ class AgentClient:
                 raise error
             time.sleep(0.5 * (attempt + 1))
 
+    def download_resume(self, job_id: str, lease_token: str, source_id: str, kind: str):
+        endpoint = "/api/local-agent/v1/op930-resume"
+        try:
+            response = self.session.get(
+                f"{self.settings.server_url}{endpoint}/{job_id}/{source_id}/{kind}",
+                headers={**self.headers, "X-Nexus-Lease": lease_token},
+                timeout=max(60, self.settings.request_timeout_seconds),
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            content = response.content
+            digest = response.headers.get("X-Nexus-SHA256", "")
+        except requests.RequestException as exc:
+            raise AgentProtocolError("Arquivo de recuperação OP930 indisponível.",
+                                     endpoint=endpoint, category=failure_category(exc), job_id=job_id) from exc
+        if not 0 < len(content) <= GCE_MAX_REPORT_BYTES or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise AgentProtocolError("Arquivo de recuperação OP930 inválido.", endpoint=endpoint, job_id=job_id)
+        return content, digest
+
     def remote_auth_complete(
         self,
         *,
@@ -429,6 +449,8 @@ class LocalAgentExecutor:
             log_callback, gce_upload=upload if task == GCE_QUERY_TASK or task in MANUAL_SSW_ARTIFACT_TASKS else None,
         )
         context.job_id = job_id
+        context.download_resume = lambda source_id, kind: self.client.download_resume(
+            job_id, lease_token, source_id, kind)
         context.agent_scope = str(getattr(getattr(self.client, "settings", None), "agent_id", ""))
         if self.on_event:
             try:

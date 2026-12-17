@@ -1,7 +1,7 @@
 {
   "version": "0.2.19",
-  "sha256": "53264da32e876a928a89292c685290eed80275a90009d9e5c4bde172e95a8e4c",
-  "size": 375823182,
+  "sha256": "fc0eeaaee2b77eb40b89692b1a80510cde092d37dde18d52fc83aa46dcdafcc5",
+  "size": 375828591,
   "published_at": null,
   "changelog": "OP101 com recuperação limitada de falhas HTTP 503 isoladas; checkpoints preservados, retomada por auditoria e volume verificados, Excel de volume em fluxo, progresso e cronologia de logs corrigidos.",
   "policy": "optional",

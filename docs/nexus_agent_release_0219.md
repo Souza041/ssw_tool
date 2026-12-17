@@ -1,5 +1,10 @@
 # Preparação OP930 / Nexus Local Agent 0.2.19
 
+Instalador reconstruído: `dist/installer/0.2.19/NexusAgentSetup-0.2.19.exe`,
+375.828.591 bytes, SHA256
+`fc0eeaaee2b77eb40b89692b1a80510cde092d37dde18d52fc83aa46dcdafcc5`.
+Assinatura Authenticode: `NotSigned`. Não foi instalado ou publicado.
+
 ## Evidência e retomada de 17/12/2026
 
 No job iniciado às 14:03, o log local registra `HTTPError` 503 em `/bin/ssw0385`
@@ -24,10 +29,18 @@ Procedimento de recuperação, **sem repetir a extração OP930**:
 3. No agente atualizado e autenticado na **mesma** identidade SSW, unidade e período do job, chamar `executar_incidentes_op930` com `resume_audit`, `resume_volume`, `expected_records=1436` e `expected_volume=77804`, além dos checkpoints OP101/XML do mesmo escopo. A função valida contagens, CTRCs presentes e unicidade do volume; pula a extração e copia os dois arquivos verificados sem regravar o volume. Ela consulta apenas CTRCs sem checkpoint válido e prossegue ao XML somente após concluir a OP101. Não usar checkpoints de outro escopo.
 4. Antes de publicar, conferir o arquivo final contra os 1.436 registros de origem, o conjunto de CTRCs, os valores financeiros conhecidos e as pendências. Se a OP101 ou o XML interromperem por falha sistêmica, manter apenas o resultado parcial; se completar com falhas pontuais de XML, aplicar a regra de `CONCLUÍDO COM PENDÊNCIAS` existente.
 
-O passo 3 é uma entrada de código do fluxo, ainda sem botão de retomada na
-interface. Requer execução controlada no processo do agente com sessão SSW
-válida; esta preparação não executou consultas reais. Não há recuperação
-segura da base original apenas com os checkpoints disponíveis localmente.
+Para execuções produzidas com o backend atualizado, a página do job parcial
+mostra **Retomar processamento** se a extração terminou sem falhas e os dois
+artefatos continuam disponíveis. O botão enfileira uma única retomada na
+mesma sessão, agente, identidade, unidade e período. O agente baixa os arquivos
+via lease e verifica SHA256 antes da OP101. O resultado original fica no
+servidor por duas horas e está em memória temporária: reiniciar o backend ou
+deixar esse prazo expirar torna o botão indisponível. A execução de 14h foi
+produzida pela versão anterior, sem metadados persistidos de vínculo e período
+para o botão; a atualização do backend não consegue comprovar esses campos
+retroativamente. Para esse job, usar os arquivos previamente baixados e a
+entrada controlada do passo 3. Não há recuperação segura da base original
+apenas com os checkpoints disponíveis localmente.
 
 ## Compatibilidade
 

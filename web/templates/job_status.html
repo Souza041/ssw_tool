@@ -40,6 +40,9 @@
             <a id="download-link" href="#" download>Baixar arquivo</a>
         </div>
     </div>
+    <form id="resume-form" method="post" action="/jobs/{{ job_id }}/retomar" style="display:none; margin-top:18px;">
+        <button type="submit">Retomar processamento</button>
+    </form>
 
     <a class="back" href="/">← Voltar ao dashboard</a>
 </div>
@@ -108,6 +111,7 @@
         }
 
         if (data.type === "done") {
+            document.getElementById("resume-form").style.display = data.resume_available ? "block" : "none";
             if (data.outcome === "partial") {
                 document.getElementById("download-outcome").textContent = "Execução parcial recuperável; relatório não publicado.";
             } else if (data.outcome === "complete_with_absence") {

@@ -83,10 +83,16 @@ def _iso_date(value: object, label: str, *, optional: bool = True) -> str | None
 def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
     if task in MANUAL_SSW_TASKS:
         fields = _MANUAL_FIELDS[task].split()
-        _exact(payload, _IDENTITY_FIELDS | set(fields))
+        optional = {"resume_source_id"} if task == "ssw.manual.incidentes_op930" else set()
+        _exact(payload, _IDENTITY_FIELDS | set(fields) | optional)
         if not set(fields) <= payload.keys():
             raise ValueError("Preencha os parâmetros da automação.")
         params = {key: payload[key] for key in fields}
+        if "resume_source_id" in optional and "resume_source_id" in payload:
+            source_id = payload["resume_source_id"]
+            if not isinstance(source_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", source_id):
+                raise ValueError("Referência de recuperação inválida.")
+            params["resume_source_id"] = source_id
         for key, value in params.items():
             if key == "timeout":
                 if type(value) is not int or not 1 <= value <= 1800:
@@ -558,6 +564,8 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
     )
     client.session = transport
     params = {key: clean[key] for key in _MANUAL_FIELDS[task].split()}
+    if task == "ssw.manual.incidentes_op930" and "resume_source_id" in clean:
+        params["resume_source_id"] = clean["resume_source_id"]
     if "unidade_relatorio" in params:
         params["unidade"] = params.pop("unidade_relatorio")
     lease = transport.acquire_operation(task)
@@ -684,6 +692,7 @@ def _collect_manual_ssw(task, client, params, root, job):
             xml_checkpoint = None
         job.op930_partial = False
         job.op930_pending = 0
+        job.op930_recoverable = False
 
         def publicar(auditoria, volume):
             label = ("Auditoria parcial" if job.op930_partial else
@@ -695,8 +704,29 @@ def _collect_manual_ssw(task, client, params, root, job):
             ]
 
         timeout = params.pop("timeout")
+        resume_source_id = params.pop("resume_source_id", None)
+        resume_kwargs = {}
+        if resume_source_id is not None:
+            if not hasattr(job.context, "download_resume"):
+                raise RuntimeError("Recuperação OP930 indisponível neste agente.")
+            from hashlib import sha256
+            from io import BytesIO
+            import pandas as pd
+            audit_path = root / "retomada_auditoria.xlsx"
+            volume_path = root / "retomada_volume.xlsx"
+            for kind, target in (("audit", audit_path), ("volume", volume_path)):
+                content, digest = job.context.download_resume(resume_source_id, kind)
+                if not content or sha256(content).hexdigest() != digest:
+                    raise RuntimeError("Integridade dos arquivos de recuperação inválida.")
+                target.write_bytes(content)
+            resume_kwargs = {
+                "resume_audit": audit_path, "resume_volume": volume_path,
+                "expected_records": len(pd.read_excel(audit_path)),
+                "expected_volume": len(pd.read_excel(volume_path)),
+            }
         executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job,
-                                  publicar=publicar, checkpoint=checkpoint, xml_checkpoint=xml_checkpoint, **params)
+                                  publicar=publicar, checkpoint=checkpoint, xml_checkpoint=xml_checkpoint,
+                                  **resume_kwargs, **params)
         if not job.op930_partial and not job.op930_pending:
             def clear_checkpoints():
                 checkpoint.clear()
@@ -705,6 +735,7 @@ def _collect_manual_ssw(task, client, params, root, job):
 
             job.context.on_confirmed = clear_checkpoints
         return {"op930_partial": job.op930_partial,
+                "op930_recoverable": job.op930_recoverable,
                 "op930_pending": job.op930_pending,
                 "op930_xml_coverage": getattr(job, "op930_xml_coverage", {})}
 

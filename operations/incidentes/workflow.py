@@ -436,6 +436,8 @@ def executar_incidentes_op930(
         log("Enriquecimento OP101 finalizado.")
 
     if interrompida:
+        if job is not None:
+            job.op930_recoverable = not falhas_extracao
         arquivo_parcial = consolidado_dir / "incidentes_op930_parcial.xlsx"
         base_enriquecida.to_excel(arquivo_parcial, index=False)
         if publicar is not None:

@@ -421,6 +421,59 @@ async def upload_gce_report(
     return Response(status_code=204)
 
 
+@router.get("/api/local-agent/v1/op930-resume/{job_id}/{source_id}/{kind}")
+def op930_resume_file(
+    job_id: str = ApiPath(pattern=r"^[0-9a-f-]{36}$"),
+    source_id: str = ApiPath(pattern=r"^[0-9a-f-]{36}$"),
+    kind: str = ApiPath(pattern=r"^(audit|volume)$"),
+    x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
+    authorization: str = Header("", alias="Authorization"),
+    lease: str = Header(alias="X-Nexus-Lease", min_length=32, max_length=128),
+):
+    from pathlib import Path
+    from web.jobs import JOBS, _expire_manual_results
+
+    _, repository, agent_id, _ = _lease_agent_context(x_nexus_agent_id, authorization, job_id, lease)
+    _lease_error(lambda: repository.check_manual_artifact_lease(
+        job_id=job_id, agent_id=agent_id, lease_token=lease))
+    target = repository.get_job(job_id)
+    _expire_manual_results()
+    source = JOBS.get(source_id)
+    receiver = next((item for item in JOBS.values() if item.remote_id == job_id), None)
+    if (source is None or receiver is None or source is receiver
+            or source.module != "OP930" or receiver.module != "OP930"
+            or source.outcome != "partial" or source.private_results is None
+            or source.owner is None or source.owner != receiver.owner
+            or source.agent_id != agent_id or receiver.agent_id != agent_id
+            or target is None or target["task"] != "ssw.manual.incidentes_op930"
+            or target["payload"].get("resume_source_id") != source_id):
+        raise HTTPException(404, "Recuperação OP930 indisponível.")
+    original = repository.get_job(source.remote_id) if source.remote_id else None
+    if (original is None or original["status"] != "SUCCEEDED" or not original["result"]
+            or original["result"].get("op930_partial") is not True
+            or original["result"].get("op930_recoverable") is not True):
+        raise HTTPException(404, "Execução original indisponível.")
+    fields = ("dominio", "usuario", "unidade")
+    if (source.manual_identity is None or source.manual_params is None
+            or any(source.manual_identity.get(key) != target["payload"].get(key) for key in fields)
+            or any(source.manual_params.get(key) != target["payload"].get(key)
+                   for key in ("data_inicial", "data_final"))):
+        raise HTTPException(403, "Identidade ou período da recuperação divergente.")
+    index = 0 if kind == "audit" else 1
+    if (len(source.result_files) != 2 or
+            source.result_files[index].get("name") !=
+            ("incidentes_op930_parcial.xlsx" if index == 0 else "volume_ctrcs_op930.xlsx")):
+        raise HTTPException(404, "Arquivos originais incompletos.")
+    path = Path(source.private_results.name) / str(index)
+    if not path.is_file() or path.stat().st_size > GCE_MAX_REPORT_BYTES:
+        raise HTTPException(404, "Arquivo original expirado.")
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not secrets.compare_digest(digest, source.result_file_digests[index]):
+        raise HTTPException(409, "Integridade do arquivo original alterada.")
+    return FileResponse(path, headers={"Cache-Control": "private, no-store", "X-Nexus-SHA256": digest})
+
+
 @router.post("/api/local-agent/v1/heartbeat")
 def heartbeat(
     body: HeartbeatRequest,

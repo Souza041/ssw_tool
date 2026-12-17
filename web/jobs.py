@@ -37,6 +37,12 @@ class Job:
     private_results: TemporaryDirectory | None = field(default=None, repr=False)
     results_expire_at: float = 0
     triggered_user_id: int | None = None
+    remote_id: str | None = None
+    agent_id: str | None = None
+    manual_params: dict | None = None
+    manual_identity: dict | None = None
+    result_file_digests: list[str] = field(default_factory=list)
+    recoverable: bool = False
 
 
 JOBS: dict[str, Job] = {}
@@ -175,6 +181,11 @@ def start_manual_ssw(request, task, params, label):
     remote_id, agent_id, owner = enqueue_manual_ssw(request, task, params)
     job = criar_job(label)
     job.owner = owner
+    job.remote_id = remote_id
+    job.agent_id = agent_id
+    job.manual_params = dict(params)
+    from web.session_store import obter_client
+    job.manual_identity = obter_client(request).identity_payload()
     executar_job(job, await_manual_ssw, task, remote_id, agent_id)
     return RedirectResponse(f"/jobs/{job.id}", status_code=303)
 
@@ -283,6 +294,10 @@ def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
             {**row, "url": f"{base}/{job.id}/arquivos/{index}"}
             for index, row in enumerate(files)
         ]
+        job.result_file_digests = []
+        for index in range(len(files)):
+            with (root / str(index)).open("rb") as stream:
+                job.result_file_digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
         job.private_results = directory
         job.results_expire_at = time.monotonic() + 7200
     except BaseException:
@@ -328,6 +343,7 @@ def _finish_manual_result(job, task, result, root, files):
         job.xml_coverage = result.get("op930_xml_coverage") or {}
         if result.get("op930_partial") is True:
             job.outcome = "partial"
+            job.recoverable = result.get("op930_recoverable") is True
             job.publication_status = "not_published"
             job.error = "Relatório parcial. A auditoria está disponível para download e o dashboard não foi atualizado."
             return files
@@ -374,6 +390,17 @@ def _expire_manual_results():
         if job.private_results is not None and now >= job.results_expire_at:
             job.private_results.cleanup()
             job.private_results = None
+
+
+def manual_resume_available(job: Job) -> bool:
+    _expire_manual_results()
+    return bool(job.module == "OP930" and job.outcome == "partial" and job.recoverable
+                and job.private_results is not None and job.remote_id
+                and job.agent_id and job.owner and job.manual_params
+                and len(job.result_files) == 2
+                and len(job.result_file_digests) == 2
+                and [row.get("name") for row in job.result_files] ==
+                ["incidentes_op930_parcial.xlsx", "volume_ctrcs_op930.xlsx"])
 
 
 def manual_result_file(job, index):

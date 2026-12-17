@@ -42,6 +42,9 @@ class AgentHTTP:
     def put(self, url, *, data, timeout, allow_redirects, **options):
         return self.http.put(url, content=data, follow_redirects=allow_redirects, **options)
 
+    def get(self, url, *, timeout, allow_redirects, **options):
+        return self.http.get(url, follow_redirects=allow_redirects, **options)
+
 
 @pytest.fixture
 def nexus(tmp_path, monkeypatch, request):
@@ -600,3 +603,53 @@ def test_uncertain_financial_write_preserves_first_row_and_stops_without_retry(t
     with pytest.raises(ValueError, match="Concilie"):
         debits.processar_planilha_debitos(client=None, input_file=output, output_file=source, modo="op475")
     assert writes == ["1", "2"]
+
+
+def test_op930_resume_uses_original_files_and_rejects_other_user(nexus, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(nexus.repo.database_path.parent))
+    seen = []
+    audit = pd.DataFrame({"CTRC": ["AAA123456", "AAA123456", "BBB123456"],
+                          "VALOR_CARGA": [10.5, 10.5, 200.0]})
+    volume = audit.drop_duplicates("CTRC")
+
+    def workflow(_client, *, output_dir, publicar, job, **kwargs):
+        seen.append(kwargs)
+        source = kwargs.get("resume_audit")
+        if source is None:
+            job.op930_partial = True
+            job.op930_recoverable = True
+            audit_path = output_dir / "incidentes_op930_parcial.xlsx"
+            volume_path = output_dir / "volume_ctrcs_op930.xlsx"
+            audit.to_excel(audit_path, index=False)
+            volume.to_excel(volume_path, index=False)
+        else:
+            assert kwargs["expected_records"] == 3 and kwargs["expected_volume"] == 2
+            assert pd.read_excel(source)["VALOR_CARGA"].tolist() == [10.5, 10.5, 200.0]
+            assert pd.read_excel(kwargs["resume_volume"])["VALOR_CARGA"].tolist() == [10.5, 200.0]
+            audit_path = output_dir / "incidentes_op930_auditoria.xlsx"
+            volume_path = output_dir / "volume_ctrcs_op930.xlsx"
+            audit.to_excel(audit_path, index=False)
+            volume.to_excel(volume_path, index=False)
+        publicar(audit_path, volume_path)
+        return audit_path
+
+    monkeypatch.setattr(incidents, "executar_incidentes_op930", workflow)
+    monkeypatch.setattr(incidents, "publicar_incidentes", lambda **_: None)
+    response = nexus.http.post("/incidentes-op930", data={**REPORT_INPUT, "timeout": 300}, follow_redirects=False)
+    assert response.status_code == 303
+    source_id = response.headers["location"].split("/")[-1]
+    nexus.finish_job()
+    source = jobs.JOBS[source_id]
+    assert jobs.manual_resume_available(source)
+    assert source.outcome == "partial"
+    nexus.http.get("/synthetic-login/bob")
+    assert nexus.http.post(f"/jobs/{source_id}/retomar", follow_redirects=False).status_code in {404, 409}
+    nexus.http.get("/synthetic-login/alice")
+    response = nexus.http.post(f"/jobs/{source_id}/retomar", follow_redirects=False)
+    assert response.status_code == 303
+    resumed_id = response.headers["location"].split("/")[-1]
+    assert jobs.JOBS[resumed_id].manual_params["resume_source_id"] == source_id
+    assert nexus.http.post(f"/jobs/{source_id}/retomar", follow_redirects=False).status_code == 409
+    nexus.finish_job()
+    assert jobs.JOBS[resumed_id].publication_status == "published"
+    assert len(seen) == 2

@@ -734,6 +734,13 @@ class LocalAgentRepository:
                 if row is None or task not in self._effective_tasks(row, paired_ceiling):
                     raise RuntimeError("O agente não tem permissão para esta tarefa.")
             self._recover_expired(db, timestamp)
+            resume_source = payload.get("resume_source_id") if task == "ssw.manual.incidentes_op930" else None
+            if resume_source and db.execute("""
+                SELECT 1 FROM local_agent_jobs
+                WHERE task=? AND status IN ('QUEUED','LEASED')
+                  AND json_extract(payload_json, '$.resume_source_id')=? LIMIT 1
+            """, (task, resume_source)).fetchone():
+                raise RuntimeError("Já existe uma retomada pendente ou ativa desta execução OP930.")
             # Only the reads from this OP380 import can wait together. Claim still checks
             # the same session key before leasing any member of the batch.
             op380_prefix = idempotency_key.rsplit(":", 2)[0] + ":" if task == OP380_TASK and idempotency_key else ""

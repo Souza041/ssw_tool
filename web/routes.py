@@ -34,6 +34,7 @@ from operations.op001.batch_transporte import aviso_resultado_transporte, proces
 from web.jobs import (
     JOBS, _expire_manual_results, add_log, criar_job, executar_job, set_progress,
     manual_result_file, manual_workbook, start_manual_ssw,
+    manual_resume_available,
 )
 from modules.local_agent.config import MANUAL_SSW_ROUTES
 from web.automation_metrics import snapshot
@@ -771,6 +772,8 @@ def job_stream(request: Request, job_id: str):
                     payload["publication_status"] = job.publication_status
                 if job.xml_coverage:
                     payload["xml_coverage"] = job.xml_coverage
+                if manual_resume_available(job):
+                    payload["resume_available"] = True
                 if (job.owner or job.module == "OP930") and job.error:
                     payload["warning"] = job.error
 
@@ -808,6 +811,20 @@ def job_download(request: Request, job_id: str, index: int):
     if job is None or job.owner is None:
         raise HTTPException(404, "Execução não encontrada.")
     return manual_result_file(job, index)
+
+
+@router.post("/jobs/{job_id}/retomar")
+def resume_op930(request: Request, job_id: str):
+    job = _visible_web_job(request, job_id)
+    client = obter_client(request)
+    if (job is None or not manual_resume_available(job)
+            or not isinstance(client, RemoteAuthenticatedClient)
+            or client.agent_id != job.agent_id
+            or request.session.get("ssw_session_id") != job.owner):
+        raise HTTPException(409, "Execução OP930 não está disponível para retomada segura.")
+    params = job.manual_params
+    return start_manual_ssw(request, MANUAL_SSW_ROUTES["/incidentes-op930"],
+                            {**params, "resume_source_id": job_id}, "OP930")
 
 
 def executar_op001_nfd_job(
