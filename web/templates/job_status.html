@@ -43,6 +43,9 @@
     <form id="resume-form" method="post" action="/jobs/{{ job_id }}/retomar" style="display:none; margin-top:18px;">
         <button type="submit">Retomar processamento</button>
     </form>
+    <form id="reconnect-form" method="post" action="/jobs/{{ job_id }}/reconectar" style="display:none; margin-top:18px;">
+        <button type="submit">Reconectar ao processamento</button>
+    </form>
 
     <a class="back" href="/">← Voltar ao dashboard</a>
 </div>
@@ -58,21 +61,24 @@
     const progressText = document.getElementById("progress-text");
     const progressBar = document.getElementById("progress-bar");
     const startedAt = Date.now();
+    let backendStartedAt = null, backendOffset = 0, terminalAt = null;
     const stageText = document.getElementById("stage-text");
     const metricsText = document.getElementById("metrics-text");
     const timeText = document.getElementById("time-text");
     const counters = {records: 0, queries: 0, cache: 0, checkpoints: 0};
     let stage = "preparação", stageStart = startedAt, stageProgress = 0, stageTotal = 0;
-    setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+    function updateClock() {
+        const now = terminalAt ?? Date.now() + backendOffset;
+        const elapsed = Math.max(0, Math.floor((now - (backendStartedAt ?? startedAt)) / 1000));
         let estimate = "";
         const stageElapsed = (Date.now() - stageStart) / 1000;
-        if (stageElapsed >= 30 && stageProgress >= 20 && stageTotal > stageProgress) {
+        if (terminalAt === null && stageElapsed >= 30 && stageProgress >= 20 && stageTotal > stageProgress) {
             const remaining = Math.round(stageElapsed * (stageTotal - stageProgress) / stageProgress);
             estimate = ` · Estimativa da etapa: ${Math.ceil(remaining / 60)} min`;
         }
         timeText.textContent = `Tempo decorrido: ${Math.floor(elapsed / 60)}m ${elapsed % 60}s${estimate}`;
-    }, 1000);
+    }
+    setInterval(updateClock, 1000);
 
     evtSource.onmessage = function(event) {
         const data = JSON.parse(event.data);
@@ -101,6 +107,8 @@
         }
 
         if (data.type === "progress") {
+            if (data.started_at) backendStartedAt = Date.parse(data.started_at);
+            if (data.server_now) backendOffset = Date.parse(data.server_now) - Date.now();
             const progress = data.progress || 0;
             const total = data.total || 0;
 
@@ -111,6 +119,9 @@
         }
 
         if (data.type === "done") {
+            if (data.started_at) backendStartedAt = Date.parse(data.started_at);
+            terminalAt = data.finished_at ? Date.parse(data.finished_at) : Date.now() + backendOffset;
+            updateClock();
             document.getElementById("resume-form").style.display = data.resume_available ? "block" : "none";
             if (data.outcome === "partial") {
                 document.getElementById("download-outcome").textContent = "Execução parcial recuperável; relatório não publicado.";
@@ -162,7 +173,15 @@
         }
 
         if (data.type === "error") {
+            if (data.started_at) backendStartedAt = Date.parse(data.started_at);
+            terminalAt = data.finished_at ? Date.parse(data.finished_at) : Date.now() + backendOffset;
+            updateClock();
             logbox.textContent += "\n" + (data.outcome === "cancelled" ? "CANCELADO: " : "ERRO: ") + data.message + "\n";
+            evtSource.close();
+        }
+        if (data.type === "detached") {
+            document.getElementById("reconnect-form").style.display = "block";
+            logbox.textContent += "\n" + data.message + "\n";
             evtSource.close();
         }
 

@@ -431,19 +431,20 @@ def op930_resume_file(
     lease: str = Header(alias="X-Nexus-Lease", min_length=32, max_length=128),
 ):
     from pathlib import Path
-    from web.jobs import JOBS, _expire_manual_results
+    from web.jobs import JOBS, _expire_manual_results, load_durable_op930
 
     _, repository, agent_id, _ = _lease_agent_context(x_nexus_agent_id, authorization, job_id, lease)
     _lease_error(lambda: repository.check_manual_artifact_lease(
         job_id=job_id, agent_id=agent_id, lease_token=lease))
     target = repository.get_job(job_id)
     _expire_manual_results()
-    source = JOBS.get(source_id)
+    source = JOBS.get(source_id) or load_durable_op930(source_id)
     receiver = next((item for item in JOBS.values() if item.remote_id == job_id), None)
     if (source is None or receiver is None or source is receiver
             or source.module != "OP930" or receiver.module != "OP930"
-            or source.outcome != "partial" or source.private_results is None
-            or source.owner is None or source.owner != receiver.owner
+            or source.outcome != "partial" or
+            (source.private_results is None and source.result_dir is None)
+            or (source.result_dir is None and (source.owner is None or source.owner != receiver.owner))
             or source.agent_id != agent_id or receiver.agent_id != agent_id
             or target is None or target["task"] != "ssw.manual.incidentes_op930"
             or target["payload"].get("resume_source_id") != source_id):
@@ -464,7 +465,7 @@ def op930_resume_file(
             source.result_files[index].get("name") !=
             ("incidentes_op930_parcial.xlsx" if index == 0 else "volume_ctrcs_op930.xlsx")):
         raise HTTPException(404, "Arquivos originais incompletos.")
-    path = Path(source.private_results.name) / str(index)
+    path = (source.result_dir or Path(source.private_results.name)) / str(index)
     if not path.is_file() or path.stat().st_size > GCE_MAX_REPORT_BYTES:
         raise HTTPException(404, "Arquivo original expirado.")
     with path.open("rb") as stream:

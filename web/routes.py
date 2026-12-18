@@ -33,8 +33,9 @@ from operations.op001.batch_transporte import aviso_resultado_transporte, proces
 
 from web.jobs import (
     JOBS, _expire_manual_results, add_log, criar_job, executar_job, set_progress,
-    manual_result_file, manual_workbook, start_manual_ssw,
+    manual_result_file, manual_workbook, start_manual_ssw, await_manual_ssw,
     manual_resume_available,
+    MonitoringDetached,
 )
 from modules.local_agent.config import MANUAL_SSW_ROUTES
 from web.automation_metrics import snapshot
@@ -629,6 +630,8 @@ async def op001_run(
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from None
+        job.remote_id, job.agent_id, job.manual_task = remote_job_id, client.agent_id, "ssw.op001.nfd"
+        job.manual_identity = client.identity_payload()
         executar_job(job, executar_job_remoto_op001, remote_job_id, "OP001 - Coletas NFD")
         return RedirectResponse(url=f"/jobs/{job.id}", status_code=303)
 
@@ -708,6 +711,8 @@ async def op001_transporte_run(
             raise HTTPException(status_code=503, detail=str(exc)) from None
         job = criar_job("OP001 Transporte")
         job.owner = owner
+        job.remote_id, job.agent_id, job.manual_task = remote_job_id, client.agent_id, "ssw.op001.transporte"
+        job.manual_identity = client.identity_payload()
         executar_job(job, executar_job_remoto_op001, remote_job_id, "OP001 - Coletas Transporte")
         return RedirectResponse(url=f"/jobs/{job.id}", status_code=303)
 
@@ -757,7 +762,7 @@ def job_stream(request: Request, job_id: str):
                 mensagem = job.logs.get()
                 yield f"data: {json.dumps({'type': 'log', 'message': mensagem})}\n\n"
 
-                yield f"data: {json.dumps({'type': 'progress', 'progress': job.progress, 'total': job.total})}\n\n"
+                yield f"data: {json.dumps({'type': 'progress', 'progress': job.progress, 'total': job.total, 'started_at': job.started_at, 'server_now': datetime.now().astimezone().isoformat()})}\n\n"
 
             if job.status == "done":
                 payload = {
@@ -765,6 +770,8 @@ def job_stream(request: Request, job_id: str):
                     "files": job.result_files,
                     "progress": job.progress,
                     "total": job.total,
+                    "finished_at": job.finished_at or datetime.now().astimezone().isoformat(),
+                    "started_at": job.started_at,
                 }
                 if job.outcome:
                     payload["outcome"] = job.outcome
@@ -781,7 +788,10 @@ def job_stream(request: Request, job_id: str):
                 return
 
             if job.status == "error":
-                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.', 'outcome': job.outcome or 'failed', 'publication_status': job.publication_status})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'message': job.error or 'Erro desconhecido.', 'outcome': job.outcome or 'failed', 'publication_status': job.publication_status, 'started_at': job.started_at, 'finished_at': job.finished_at or datetime.now().astimezone().isoformat()})}\n\n"
+                return
+            if job.status == "detached":
+                yield f"data: {json.dumps({'type': 'detached', 'remote_id': job.remote_id, 'message': job.error})}\n\n"
                 return
 
             time.sleep(1)
@@ -798,9 +808,33 @@ def job_stream(request: Request, job_id: str):
 
 
 def _visible_web_job(request: Request, job_id: str):
-    job = JOBS.get(job_id)
+    from web.jobs import load_durable_op930
+
+    job = JOBS.get(job_id) or load_durable_op930(job_id)
+    if job is not None and job.result_dir is not None:
+        client = obter_client(request)
+        if (not isinstance(client, RemoteAuthenticatedClient)
+                or client.agent_id != job.agent_id
+                or any(client.identity_payload().get(key) != job.manual_identity.get(key)
+                       for key in ("dominio", "usuario", "unidade"))):
+            raise HTTPException(404, "Execução não encontrada.")
+        job.owner = request.session.get("ssw_session_id")
+        return job
     if job is not None and job.owner is not None:
         if not obter_client(request) or request.session.get("ssw_session_id") != job.owner:
+            client = obter_client(request)
+            if (not isinstance(client, RemoteAuthenticatedClient)
+                    or client.agent_id != job.agent_id or not job.manual_identity
+                    or any(client.identity_payload().get(key) != job.manual_identity.get(key)
+                           for key in ("dominio", "usuario", "unidade"))):
+                raise HTTPException(404, "Execução não encontrada.")
+            job.owner = request.session.get("ssw_session_id")
+    elif job is not None and job.remote_id is not None and job.manual_identity:
+        client = obter_client(request)
+        if (not isinstance(client, RemoteAuthenticatedClient)
+                or client.agent_id != job.agent_id
+                or any(client.identity_payload().get(key) != job.manual_identity.get(key)
+                       for key in ("dominio", "usuario", "unidade"))):
             raise HTTPException(404, "Execução não encontrada.")
     return job
 
@@ -811,6 +845,57 @@ def job_download(request: Request, job_id: str, index: int):
     if job is None or job.owner is None:
         raise HTTPException(404, "Execução não encontrada.")
     return manual_result_file(job, index)
+
+
+@router.post("/jobs/{job_id}/reconectar")
+def reconnect_web_job(request: Request, job_id: str):
+    job = _visible_web_job(request, job_id)
+    client = obter_client(request)
+    if (job is None or job.status != "detached" or not job.remote_id or not job.agent_id
+            or not isinstance(client, RemoteAuthenticatedClient) or client.agent_id != job.agent_id):
+        raise HTTPException(409, "Acompanhamento não está desconectado.")
+    job.status = "running"
+    job.error = None
+    if job.manual_task in {"ssw.op001.nfd", "ssw.op001.transporte"}:
+        executar_job(job, executar_job_remoto_op001, job.remote_id, job.module)
+    else:
+        executar_job(job, await_manual_ssw, job.manual_task, job.remote_id, job.agent_id)
+    return RedirectResponse(f"/jobs/{job.id}", status_code=303)
+
+
+@router.get("/jobs/remotos/{remote_id}")
+def reconnect_remote_job(request: Request, remote_id: str):
+    from modules.local_agent.config import load_server_settings
+    from modules.local_agent.repository import LocalAgentRepository
+
+    client = obter_client(request)
+    if not isinstance(client, RemoteAuthenticatedClient):
+        raise HTTPException(403, "Sessão remota necessária.")
+    for existing in JOBS.values():
+        if existing.remote_id == remote_id and existing.status == "running":
+            _visible_web_job(request, existing.id)
+            return RedirectResponse(f"/jobs/{existing.id}", status_code=303)
+    settings = load_server_settings()
+    remote = LocalAgentRepository(settings.database_path).get_job(remote_id)
+    if (remote is None or remote["target_agent_id"] != client.agent_id
+            or remote["status"] not in {"QUEUED", "LEASED"}
+            or any(remote["payload"].get(key) != client.identity_payload().get(key)
+                   for key in ("dominio", "usuario", "unidade"))):
+        raise HTTPException(404, "Execução remota não encontrada para esta identidade.")
+    task = remote["task"]
+    if task not in set(MANUAL_SSW_ROUTES.values()) | {"ssw.op001.nfd", "ssw.op001.transporte"}:
+        raise HTTPException(404, "Execução remota não acompanhável.")
+    module = ("OP930" if task == MANUAL_SSW_ROUTES["/incidentes-op930"] else
+              "OP001 Transporte" if task == "ssw.op001.transporte" else
+              "OP001 NFD" if task == "ssw.op001.nfd" else task)
+    job = criar_job(module)
+    job.owner = request.session.get("ssw_session_id")
+    job.remote_id, job.agent_id, job.manual_task = remote_id, client.agent_id, task
+    if task in {"ssw.op001.nfd", "ssw.op001.transporte"}:
+        executar_job(job, executar_job_remoto_op001, remote_id, module)
+    else:
+        executar_job(job, await_manual_ssw, task, remote_id, client.agent_id)
+    return RedirectResponse(f"/jobs/{job.id}", status_code=303)
 
 
 @router.post("/jobs/{job_id}/retomar")
@@ -893,6 +978,8 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
                     received_at=entry.get("created_at"))
         seen_logs = len(logs)
         set_progress(job, int(remote.get("progress_current") or 0), int(remote.get("progress_total") or 0))
+        job.started_at = remote.get("started_at") or remote.get("created_at")
+        job.finished_at = remote.get("finished_at")
         status = remote.get("status")
         if status == "SUCCEEDED":
             result = remote.get("result") or {}
@@ -935,7 +1022,7 @@ def executar_job_remoto_op001(job, remote_job_id: str, periodo: str) -> list[dic
                 and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now()):
             raise RuntimeError("O agente perdeu a conexão. Confira o resultado no SSW antes de repetir.")
         time.sleep(1)
-    raise RuntimeError("Tempo limite da operação remota excedido; verifique o agente antes de repetir.")
+    raise MonitoringDetached("Acompanhamento encerrado após duas horas. Reconecte ao mesmo job; a operação remota não foi cancelada.")
 
 def executar_op001_transporte_job(
     job,

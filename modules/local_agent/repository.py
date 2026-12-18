@@ -1033,8 +1033,17 @@ class LocalAgentRepository:
             if updated.rowcount != 1:
                 raise LookupError("Lease inexistente ou expirado.")
             row = db.execute(
-                "SELECT cancellation_requested FROM local_agent_jobs WHERE id=?", (job_id,)
+                "SELECT task, started_at, cancellation_requested FROM local_agent_jobs WHERE id=?", (job_id,)
             ).fetchone()
+            if row["task"] == "ssw.manual.incidentes_op930" and row["started_at"]:
+                try:
+                    configured_ceiling = int(os.getenv("NEXUS_OP930_MAX_SECONDS", "43200"))
+                except ValueError:
+                    configured_ceiling = 43200
+                ceiling = max(3600, min(configured_ceiling, 86400))
+                if current - datetime.fromisoformat(row["started_at"]) >= timedelta(seconds=ceiling):
+                    db.execute("UPDATE local_agent_jobs SET cancellation_requested=1 WHERE id=?", (job_id,))
+                    row = {"cancellation_requested": 1}
             db.execute(
                 "UPDATE local_agent_agents SET last_seen_at=? WHERE agent_id=?",
                 (now_text, agent_id),
@@ -1241,10 +1250,20 @@ class LocalAgentRepository:
             """, (job_id, agent_id, agent_id, task, utc_text(utc_now()))).fetchall()
             if {row["kind"] for row in rows} != expected:
                 raise LookupError("Relatórios GCE indisponíveis ou já consumidos.")
-            db.execute("DELETE FROM local_agent_gce_reports WHERE job_id=?", (job_id,))
+            if task != "ssw.manual.incidentes_op930":
+                db.execute("DELETE FROM local_agent_gce_reports WHERE job_id=?", (job_id,))
         if task in MANUAL_SSW_ARTIFACT_TASKS:
             return {MANUAL_ARTIFACT_KIND: (rows[0]["digest"], rows[0]["content"])}
         return {row["kind"]: (row["digest"], row["content"]) for row in rows}
+
+    def acknowledge_op930_report(self, *, job_id: str, agent_id: str, digest: str) -> None:
+        """Remove o BLOB somente depois da cópia durável verificada."""
+        with self._transaction(immediate=True) as db:
+            db.execute("""
+                DELETE FROM local_agent_gce_reports WHERE job_id=? AND kind='op455' AND digest=?
+                  AND EXISTS (SELECT 1 FROM local_agent_jobs WHERE id=? AND target_agent_id=?
+                              AND task='ssw.manual.incidentes_op930' AND status='SUCCEEDED')
+            """, (job_id, digest, job_id, agent_id))
 
     def request_cancel(self, job_id: str, *, now: datetime | None = None) -> str:
         timestamp = utc_text(now or utc_now())

@@ -38,11 +38,20 @@ class Job:
     results_expire_at: float = 0
     triggered_user_id: int | None = None
     remote_id: str | None = None
+    manual_task: str | None = None
     agent_id: str | None = None
     manual_params: dict | None = None
     manual_identity: dict | None = None
     result_file_digests: list[str] = field(default_factory=list)
     recoverable: bool = False
+    started_at: str | None = None
+    finished_at: str | None = None
+    result_dir: Path | None = None
+    result_expires_at: float = 0
+
+
+class MonitoringDetached(RuntimeError):
+    """O acompanhamento terminou; a tarefa remota continua sob seu lease."""
 
 
 JOBS: dict[str, Job] = {}
@@ -127,6 +136,10 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
             else:
                 add_log(job, "Processamento finalizado com sucesso.")
 
+        except MonitoringDetached as exc:
+            job.status = "detached"
+            job.error = str(exc)
+            add_log(job, str(exc))
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)
@@ -137,10 +150,11 @@ def executar_job(job: Job, func: Callable, *args, **kwargs) -> None:
         finally:
             for lease in reversed(leases):
                 lease.release()
-            try:
-                automation_metrics.finished(job.id, job.status)
-            except Exception:
-                logger.exception("Falha ao registrar termino de job em metricas")
+            if job.status != "detached":
+                try:
+                    automation_metrics.finished(job.id, job.status)
+                except Exception:
+                    logger.exception("Falha ao registrar termino de job em metricas")
 
     thread = threading.Thread(target=runner, daemon=True)
     try:
@@ -182,6 +196,7 @@ def start_manual_ssw(request, task, params, label):
     job = criar_job(label)
     job.owner = owner
     job.remote_id = remote_id
+    job.manual_task = task
     job.agent_id = agent_id
     job.manual_params = dict(params)
     from web.session_store import obter_client
@@ -206,51 +221,43 @@ async def manual_workbook(upload):
 
 def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
     from datetime import datetime
-    import sqlite3
     from modules.local_agent.config import MANUAL_SSW_QUEUE_SECONDS, load_server_settings
     from modules.local_agent.repository import LocalAgentRepository, utc_now
 
     settings = load_server_settings()
     repo = LocalAgentRepository(settings.database_path)
-    deadline = time.monotonic() + 7200
+    deadline = time.monotonic() + 7200 if task != "ssw.manual.incidentes_op930" else None
     queue_deadline = time.monotonic() + MANUAL_SSW_QUEUE_SECONDS
-    finished = False
     seen = 0
-    try:
-        while time.monotonic() < deadline:
-            remote = repo.get_job(remote_id, include_log_ids=True)
-            if not remote or remote["target_agent_id"] != agent_id or remote["task"] != task:
-                raise RuntimeError("Execução remota indisponível.")
-            for entry in remote["logs"]:
-                if entry["id"] > seen:
-                    add_log(job, entry["message"], event_at=entry.get("event_at"),
-                            received_at=entry.get("created_at"))
-                    seen = entry["id"]
-            set_progress(job, remote["progress_current"], remote["progress_total"])
-            status = remote["status"]
-            if status == "SUCCEEDED":
-                finished = True
-                return _receive_manual_result(job, repo, remote, agent_id, lg=lg)
-            if status in {"FAILED", "CANCELLED"}:
-                finished = True
-                if status == "CANCELLED":
-                    job.outcome = "cancelled"
-                    raise RuntimeError("Execução cancelada no agente.")
-                if (remote["error_message"] or "").startswith("SSWBrowserAuthenticationError:"):
-                    raise RuntimeError("Sessão SSW expirada. Entre novamente no Nexus.")
-                raise RuntimeError("A execução falhou ou foi cancelada no agente. Verifique o resultado antes de repetir.")
-            if status == "LEASED" and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now():
-                raise RuntimeError("O agente perdeu a conexão. O resultado pode ser incerto. Verifique o SSW antes de repetir.")
-            if status == "QUEUED" and time.monotonic() >= queue_deadline:
-                raise RuntimeError("O agente não iniciou a tarefa. Confira a conexão e as permissões.")
-            time.sleep(1)
-        raise RuntimeError("Prazo da execução excedido. Verifique o resultado antes de repetir.")
-    finally:
-        if not finished:
-            try:
-                repo.request_cancel(remote_id)
-            except (LookupError, sqlite3.Error):
-                logger.warning("Cancelamento de automação manual indisponível.")
+    while deadline is None or time.monotonic() < deadline:
+        remote = repo.get_job(remote_id, include_log_ids=True)
+        if not remote or remote["target_agent_id"] != agent_id or remote["task"] != task:
+            raise RuntimeError("Execução remota indisponível.")
+        for entry in remote["logs"]:
+            if entry["id"] > seen:
+                add_log(job, entry["message"], event_at=entry.get("event_at"),
+                        received_at=entry.get("created_at"))
+                seen = entry["id"]
+        set_progress(job, remote["progress_current"], remote["progress_total"])
+        job.started_at = remote.get("started_at") or remote.get("created_at")
+        job.finished_at = remote.get("finished_at")
+        status = remote["status"]
+        if status == "SUCCEEDED":
+            return _receive_manual_result(job, repo, remote, agent_id, lg=lg)
+        if status in {"FAILED", "CANCELLED"}:
+            if status == "CANCELLED":
+                job.outcome = "cancelled"
+                raise RuntimeError("Execução cancelada no agente.")
+            if (remote["error_message"] or "").startswith("SSWBrowserAuthenticationError:"):
+                raise RuntimeError("Sessão SSW expirada. Entre novamente no Nexus.")
+            raise RuntimeError("A execução falhou ou foi cancelada no agente. Verifique o resultado antes de repetir.")
+        if status == "LEASED" and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now():
+            raise RuntimeError("O agente perdeu a conexão. O resultado pode ser incerto. Verifique o SSW antes de repetir.")
+        if status == "QUEUED" and time.monotonic() >= queue_deadline:
+            repo.request_cancel(remote_id)
+            raise RuntimeError("O agente não iniciou a tarefa. Confira a conexão e as permissões.")
+        time.sleep(1)
+    raise MonitoringDetached("Acompanhamento encerrado. A tarefa continua no agente; reconecte ao mesmo job.")
 
 
 def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
@@ -300,6 +307,17 @@ def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
                 job.result_file_digests.append(hashlib.file_digest(stream, "sha256").hexdigest())
         job.private_results = directory
         job.results_expire_at = time.monotonic() + 7200
+        if task == "ssw.manual.incidentes_op930" and job.outcome == "partial":
+            from web.op930_artifacts import save
+
+            job.result_dir, metadata = save(job, root)
+            job.result_expires_at = metadata["expires_at"]
+            job.result_file_digests = metadata["digests"]
+            directory.cleanup()
+            job.private_results = None
+            repo.acknowledge_op930_report(job_id=remote["id"], agent_id=agent_id, digest=digest)
+        elif task == "ssw.manual.incidentes_op930":
+            repo.acknowledge_op930_report(job_id=remote["id"], agent_id=agent_id, digest=digest)
     except BaseException:
         directory.cleanup()
         raise
@@ -395,7 +413,9 @@ def _expire_manual_results():
 def manual_resume_available(job: Job) -> bool:
     _expire_manual_results()
     return bool(job.module == "OP930" and job.outcome == "partial" and job.recoverable
-                and job.private_results is not None and job.remote_id
+                and (job.private_results is not None or
+                     (job.result_dir is not None and time.time() < job.result_expires_at))
+                and job.remote_id
                 and job.agent_id and job.owner and job.manual_params
                 and len(job.result_files) == 2
                 and len(job.result_file_digests) == 2
@@ -408,9 +428,43 @@ def manual_result_file(job, index):
     from fastapi.responses import FileResponse
 
     _expire_manual_results()
-    if job.private_results is None or not 0 <= index < len(job.result_files):
+    if not 0 <= index < len(job.result_files):
         raise HTTPException(404, "Arquivo não encontrado ou expirado.")
-    path = Path(job.private_results.name) / str(index)
+    if job.result_dir is not None:
+        from web.op930_artifacts import load
+
+        loaded = load(job.id)
+        if loaded is None:
+            raise HTTPException(404, "Arquivo não encontrado ou expirado.")
+        path = loaded[0] / str(index)
+    elif job.private_results is not None:
+        path = Path(job.private_results.name) / str(index)
+    else:
+        raise HTTPException(404, "Arquivo não encontrado ou expirado.")
     if not path.is_file():
         raise HTTPException(404, "Arquivo não encontrado.")
     return FileResponse(path, filename=job.result_files[index]["name"], headers={"Cache-Control": "private, no-store"})
+
+
+def load_durable_op930(job_id: str) -> Job | None:
+    from web.op930_artifacts import load
+
+    loaded = load(job_id)
+    if loaded is None:
+        return None
+    path, data = loaded
+    job = Job(id=job_id, module="OP930", status="done", outcome="partial",
+              publication_status="not_published", recoverable=data.get("recoverable") is True,
+              remote_id=data["remote_id"], agent_id=data["agent_id"],
+              manual_identity=data["identity"], manual_params=data["params"],
+              result_file_digests=data["digests"], result_dir=path,
+              result_expires_at=data["expires_at"],
+              started_at=data.get("started_at"), finished_at=data.get("finished_at"),
+              progress=data.get("progress", 0), total=data.get("total", 0))
+    job.result_files = [
+        {"name": name, "periodo": "Auditoria parcial" if index == 0 else "Volume OP930",
+         "url": f"/jobs/{job_id}/arquivos/{index}"}
+        for index, name in enumerate(data["files"])
+    ]
+    JOBS[job_id] = job
+    return job

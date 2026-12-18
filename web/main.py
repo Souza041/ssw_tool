@@ -133,6 +133,12 @@ def startup_event():
     if QA_MODE:
         logger.info("QA ativo: schedulers operacionais não iniciados.")
         return
+    try:
+        from web.op930_artifacts import cleanup_expired
+
+        cleanup_expired()
+    except (OSError, RuntimeError, ValueError):
+        logger.exception("Limpeza de artefatos OP930 indisponível no início do backend.")
     #print(
     #    "[STARTUP] Iniciando scheduler de metricas",
     #    flush=True,

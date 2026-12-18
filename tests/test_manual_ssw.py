@@ -371,7 +371,7 @@ def test_manual_route_offline_expired_revoked_no_capability_and_gate(nexus, monk
         task=task, grant=False, ceiling=nexus.ceiling,
     )
     assert "allowlist" in http.post("/op103", data=REPORT_INPUT).json()["detail"]
-    with nexus.repo._connect() as db:
+    with nexus.repo._transaction(immediate=True) as db:
         db.execute("UPDATE local_agent_agents SET last_seen_at=?", ((utc_now() - timedelta(hours=1)).isoformat(),))
         db.commit()
     assert "offline" in http.post("/op103", data=REPORT_INPUT).json()["detail"]
@@ -642,6 +642,11 @@ def test_op930_resume_uses_original_files_and_rejects_other_user(nexus, monkeypa
     source = jobs.JOBS[source_id]
     assert jobs.manual_resume_available(source)
     assert source.outcome == "partial"
+    assert source.result_dir is not None and source.private_results is None
+    jobs.JOBS.clear()  # simula reinício do processo web
+    assert nexus.http.get(f"/jobs/{source_id}").status_code == 200
+    source = jobs.JOBS[source_id]
+    assert jobs.manual_resume_available(source)
     nexus.http.get("/synthetic-login/bob")
     assert nexus.http.post(f"/jobs/{source_id}/retomar", follow_redirects=False).status_code in {404, 409}
     nexus.http.get("/synthetic-login/alice")
@@ -653,3 +658,48 @@ def test_op930_resume_uses_original_files_and_rejects_other_user(nexus, monkeypa
     nexus.finish_job()
     assert jobs.JOBS[resumed_id].publication_status == "published"
     assert len(seen) == 2
+
+
+def test_op930_heartbeat_twelve_hour_ceiling_and_manual_cancel(nexus):
+    from datetime import datetime, timezone
+    from modules.local_agent.repository import utc_text
+
+    response = nexus.http.post("/incidentes-op930", data={**REPORT_INPUT, "timeout": 300}, follow_redirects=False)
+    assert response.status_code == 303
+    web_id = response.headers["location"].split("/")[-1]
+    remote_id = jobs.JOBS[web_id].remote_id
+    now = utc_now()
+    agent_id = nexus.alice.settings.agent_id
+    lease_token = "l" * 48
+    with nexus.repo._transaction(immediate=True) as db:
+        db.execute("""UPDATE local_agent_jobs SET status='LEASED', agent_id=?, lease_token=?,
+                     lease_expires_at=?, started_at=? WHERE id=?""",
+                   (agent_id, lease_token, utc_text(now + timedelta(seconds=120)),
+                    utc_text(now - timedelta(hours=11)), remote_id))
+    assert nexus.repo.get_job(remote_id)["status"] == "LEASED"
+    state = nexus.repo.heartbeat(job_id=remote_id, agent_id=agent_id,
+                                 lease_token=lease_token, lease_seconds=120, now=now)
+    assert not state["cancellation_requested"]
+    with nexus.repo._transaction(immediate=True) as db:
+        db.execute("UPDATE local_agent_jobs SET started_at=? WHERE id=?",
+                   (utc_text(now - timedelta(hours=13)), remote_id))
+    state = nexus.repo.heartbeat(job_id=remote_id, agent_id=agent_id,
+                                 lease_token=lease_token, lease_seconds=120, now=now)
+    assert state["cancellation_requested"]
+    assert nexus.repo.request_cancel(remote_id) == "CANCELLATION_REQUESTED"
+
+
+def test_op930_monitor_reconnects_to_existing_remote_job(nexus):
+    response = nexus.http.post("/incidentes-op930", data={**REPORT_INPUT, "timeout": 300}, follow_redirects=False)
+    assert response.status_code == 303
+    original_web_id = response.headers["location"].split("/")[-1]
+    remote_id = jobs.JOBS[original_web_id].remote_id
+    jobs.JOBS.clear()  # monitor web reiniciado; fila remota preservada
+    response = nexus.http.get(f"/jobs/remotos/{remote_id}", follow_redirects=False)
+    assert response.status_code == 303
+    new_web_id = response.headers["location"].split("/")[-1]
+    assert new_web_id != original_web_id
+    assert jobs.JOBS[new_web_id].remote_id == remote_id
+    assert nexus.repo.get_job(remote_id)["status"] == "QUEUED"
+    nexus.http.get("/synthetic-login/bob")
+    assert nexus.http.get(f"/jobs/remotos/{remote_id}", follow_redirects=False).status_code == 404
