@@ -208,6 +208,8 @@ def authorize(request: Request, run: str, csrf: str = Form(...), unit: str = For
         runs.authorize(run, unit, owner, preview)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
+    if request.headers.get("accept") == "application/json":
+        return JSONResponse({"unit": unit, "status": "AUTORIZADA"}, headers=PRIVATE)
     return RedirectResponse(f"/op380/{run}", status_code=303)
 
 

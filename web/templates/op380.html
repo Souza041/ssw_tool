@@ -78,7 +78,15 @@
       <table class="budget-table" id="budget-table"></table>
     </div>
     <div class="budget-pagination"><button id="budget-prev" type="button">Anterior</button><span id="budget-page"></span><button id="budget-next" type="button">Próxima</button></div>
-    <div id="budget-approval"></div>
+  </section>
+  <section class="card budget-card budget-confirmation" id="budget-approval" aria-labelledby="budget-confirm-title">
+    <div class="budget-heading budget-confirm-heading">
+      <div><h2 id="budget-confirm-title">Confirmação de prévias</h2>
+        <p>Confira os acréscimos e o estado de cada unidade antes de confirmar.</p></div>
+      <button id="budget-confirm-all" type="button" hidden>Confirmar todas as prévias</button>
+    </div>
+    <div id="budget-approval-grid" class="budget-approval-grid"></div>
+    <p id="budget-approval-status" role="status" aria-live="polite"></p>
   </section>
   <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize}|tojson }}</script>
   {% endif %}

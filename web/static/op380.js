@@ -106,6 +106,7 @@
   let order = null;
   let timer;
   let polling = false;
+  let bulkBusy = false;
   let revision;
   const integer = new Intl.NumberFormat('pt-BR');
   const cents = value => value === null || value === undefined ? null : BigInt(value.replace('.', ''));
@@ -177,22 +178,34 @@
     });
   }
   function approval(units) {
-    const host = byId('budget-approval');
+    const host = byId('budget-approval-grid');
+    const allButton = byId('budget-confirm-all');
     const fragment = document.createDocumentFragment();
+    const pending = units.filter(unit => unit.state === 'SIMULADA' && unit.changes.length && unit.preview);
+    allButton.hidden = !data.canAuthorize || pending.length === 0;
+    allButton.disabled = bulkBusy;
     for (const unit of units) {
-      if (unit.state !== 'SIMULADA' || !unit.changes.length || !data.canAuthorize) continue;
-      const form = make('form');
-      form.method = 'post';
-      form.action = data.url + '/autorizar';
-      for (const [name, value] of Object.entries({csrf:data.csrf, unit:unit.unit, preview:unit.preview})) {
-        const input = make('input');
-        input.type = 'hidden'; input.name = name; input.value = value;
-        form.append(input);
+      const card = make('article', undefined, 'budget-confirm-card');
+      const heading = make('div', undefined, 'budget-confirm-card-head');
+      heading.append(make('strong', unit.unit), make('span', label(unit.phase || unit.state), 'budget-confirm-status'));
+      card.append(heading, make('p', integer.format(unit.changes.length) +
+        (unit.changes.length === 1 ? ' acréscimo' : ' acréscimos'), 'budget-confirm-count'));
+      if (data.canAuthorize && unit.state === 'SIMULADA' && unit.changes.length && unit.preview) {
+        const form = make('form');
+        form.method = 'post';
+        form.action = data.url + '/autorizar';
+        for (const [name, value] of Object.entries({csrf:data.csrf, unit:unit.unit, preview:unit.preview})) {
+          const input = make('input');
+          input.type = 'hidden'; input.name = name; input.value = value;
+          form.append(input);
+        }
+        const button = make('button', 'Confirmar ' + unit.unit);
+        button.type = 'submit';
+        button.disabled = bulkBusy;
+        form.append(button);
+        card.append(form);
       }
-      const button = make('button', 'Confirmar prévia de ' + unit.unit + ' para auditoria');
-      button.type = 'submit';
-      form.append(button);
-      fragment.append(form);
+      fragment.append(card);
     }
     host.replaceChildren(fragment);
   }
@@ -262,6 +275,7 @@
     columns.forEach((column, index) => {
       const cell = make('th');
       cell.scope = 'col';
+      if ((matrix && index >= 2) || (changes && index >= 3)) cell.classList.add('budget-number');
       const button = make('button', column + (order?.column === index ? (order.direction > 0 ? ' ↑' : ' ↓') : ''));
       if (order?.column === index) cell.setAttribute('aria-sort', order.direction > 0 ? 'ascending' : 'descending');
       button.type = 'button';
@@ -306,7 +320,7 @@
       data.units.filter(unit => unit.rows.length).length + ' de ' + data.units.length + ' unidades com consulta concluída.';
     retry.hidden = !data.units.some(unit => eligible.has(unit.state) && !unit.running);
     retry.querySelector('button').disabled = Boolean(active);
-    listUnits(); indicators(scope()); detail(scope()); approval(scope());
+    listUnits(); indicators(scope()); detail(scope()); approval(data.units);
   }
   function showError(message) { error.hidden = !message; error.textContent = message; }
   async function poll(force = false) {
@@ -343,6 +357,37 @@
       showError(err.message);
     } finally {
       retry.querySelector('button').disabled = data.units.some(unit => unit.running);
+    }
+  });
+  byId('budget-confirm-all').addEventListener('click', async () => {
+    if (bulkBusy || !data.canAuthorize) return;
+    const pending = data.units.filter(unit => unit.state === 'SIMULADA' && unit.changes.length && unit.preview)
+      .map(unit => ({unit:unit.unit, preview:unit.preview}));
+    if (!pending.length) return;
+    bulkBusy = true;
+    approval(data.units);
+    const status = byId('budget-approval-status');
+    let completed = 0;
+    try {
+      for (const item of pending) {
+        status.textContent = `Confirmando ${item.unit} · ${completed + 1} de ${pending.length}`;
+        const body = new FormData();
+        body.set('csrf', data.csrf);
+        body.set('unit', item.unit);
+        body.set('preview', item.preview);
+        await reply(await fetch(data.url + '/autorizar', {
+          method:'POST', body, headers:{Accept:'application/json'},
+        }));
+        completed++;
+      }
+      status.textContent = `${completed} ${completed === 1 ? 'prévia confirmada' : 'prévias confirmadas'}.`;
+      showError('');
+    } catch (err) {
+      showError(`${completed} de ${pending.length} prévias confirmadas. ${err.message}`);
+      status.textContent = 'Confira as unidades restantes antes de tentar novamente.';
+    } finally {
+      bulkBusy = false;
+      await poll(true);
     }
   });
   root.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
