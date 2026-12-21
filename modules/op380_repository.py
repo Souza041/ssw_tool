@@ -3,8 +3,9 @@
 import json
 from uuid import uuid4
 
+from modules.local_agent.config import OP380_WRITE
 from modules.local_agent.repository import utc_now, utc_text
-from operations.op380 import checked_grid, digest, expected_after_save, same_grid, simulation
+from operations.op380 import FORM_PAGE_SIZE, checked_grid, digest, expected_after_save, same_grid, simulation
 
 
 SCHEMA = """
@@ -190,6 +191,98 @@ class BudgetRuns:
                              AND state='SIMULADA' AND preview=?""", (run, unit, preview)).rowcount != 1:
                 raise ValueError("Prévia inválida, expirada ou já autorizada.")
             self.audit(db, run, unit, owner, "AUTORIZADA")
+
+    def queue_write(self, run, unit, owner, agent, preview, enqueue):
+        record = self.get(run, owner)
+        step = next((item for item in record["units"] if item["unit"] == unit), None)
+        if step is None or step["preview"] != preview or step["agent"] != agent:
+            raise ValueError("Prévia, unidade ou agente divergente.")
+        snapshot = step["snapshot"] or {}
+        if (not snapshot.get("changes") or snapshot.get("errors") or not step["budget"]
+                or step["state"] not in {"AUTORIZADA", "AGUARDANDO_GRAVACAO"}):
+            raise ValueError("Confirme uma prévia íntegra antes de autorizar a gravação.")
+        positions = {row[0]: index for index, row in enumerate(snapshot["before"]["rows"])}
+        if len({positions[change["event"]] // FORM_PAGE_SIZE for change in snapshot["changes"]}) != 1:
+            raise ValueError("Acréscimos em páginas distintas exigem conferência antes da gravação.")
+        key = record["company"], record["year"], unit, step["budget"]
+        identity = self.unit_identity(step["body"]["records"])
+        with self.repo._transaction(immediate=True) as db:
+            current = db.execute("SELECT state,job FROM op380_units WHERE run=? AND unit=?", (run, unit)).fetchone()
+            if current["state"] == "AGUARDANDO_GRAVACAO":
+                if current["job"]:
+                    return current["job"]
+            elif current["state"] == "AUTORIZADA":
+                if db.execute("SELECT 1 FROM op380_confirmed WHERE (company,year,unit,budget,identity)=(?,?,?,?,?)",
+                              (*key, identity)).fetchone():
+                    raise ValueError("Esta importação já foi confirmada no orçamento.")
+                others = db.execute("""SELECT u.body FROM op380_units u JOIN op380_imports i ON i.id=u.run
+                                       WHERE i.company=? AND i.year=? AND u.unit=? AND u.run<>?
+                                         AND u.state='CONFIRMADA'""", (record["company"], record["year"], unit, run))
+                targets = {(code, month) for code, fields in step["body"]["records"].items()
+                           for month, value in enumerate(fields[1:]) if value != "0.00"}
+                for other in others:
+                    if any((code, month) in targets for code, fields in json.loads(other["body"])["records"].items()
+                           for month, value in enumerate(fields[1:]) if value != "0.00"):
+                        raise ValueError("Acréscimo sobreposto a uma importação já confirmada.")
+                if db.execute("INSERT OR IGNORE INTO op380_reservations VALUES (?,?,?,?,?,?)",
+                              (*key, run, identity)).rowcount != 1:
+                    raise ValueError("Há uma gravação em andamento ou pendente de conferência neste orçamento.")
+                db.execute("UPDATE op380_units SET state='AGUARDANDO_GRAVACAO',job=NULL WHERE run=? AND unit=?",
+                           (run, unit))
+                self.audit(db, run, unit, owner, "GRAVACAO_AUTORIZADA")
+            else:
+                raise ValueError("A autorização financeira já foi utilizada.")
+        payload = {"unidade_relatorio": unit, "ano": str(record["year"]), "run": run, "preview": preview,
+                   "before": snapshot["before"], "expected": snapshot["expected"]}
+        job_key = f"op380-write:{run}:{unit}"
+        try:
+            job = enqueue(payload, job_key)
+        except (RuntimeError, ValueError):
+            with self.repo._connect() as db:
+                existing = db.execute("""SELECT id FROM local_agent_jobs WHERE idempotency_key=?
+                                         AND target_agent_id=? AND task=?""",
+                                      (job_key, agent, OP380_WRITE)).fetchone()
+            if existing is None:
+                raise
+            job = existing["id"]
+        with self.repo._transaction(immediate=True) as db:
+            if db.execute("""UPDATE op380_units SET job=? WHERE run=? AND unit=?
+                             AND state='AGUARDANDO_GRAVACAO' AND job IS NULL""", (job, run, unit)).rowcount:
+                self.audit(db, run, unit, owner, "AGUARDANDO_GRAVACAO")
+        return job
+
+    def sync_writes(self, record, lookup):
+        for step in record["units"]:
+            if step["state"] != "AGUARDANDO_GRAVACAO" or not step["job"]:
+                continue
+            job = lookup(step)
+            if not job or job["status"] in {"QUEUED", "LEASED"}:
+                continue
+            result = job.get("result") if job["status"] == "SUCCEEDED" else None
+            state = result.get("op380_write_state") if isinstance(result, dict) else None
+            observed = result.get("op380_grid") if isinstance(result, dict) else None
+            if state == "CONFIRMADA":
+                try:
+                    observed = checked_grid(observed)
+                    if not same_grid(observed, expected_after_save(step["snapshot"]["before"],
+                                                             step["snapshot"]["expected"])):
+                        state = "DIVERGENTE"
+                except (TypeError, ValueError, KeyError):
+                    state = "CONFERIR"
+            if state not in {"CONFIRMADA", "SIMULACAO_EXPIRADA", "NAO_CONFIRMADA", "DIVERGENTE", "CONFERIR"}:
+                state = "CONFERIR"
+            key = record["company"], record["year"], step["unit"], step["budget"]
+            with self.repo._transaction(immediate=True) as db:
+                if db.execute("""UPDATE op380_units SET state=?,confirmed=? WHERE run=? AND unit=?
+                                 AND state='AGUARDANDO_GRAVACAO' AND job=?""",
+                              (state, dump(observed) if observed else None, record["id"], step["unit"],
+                               step["job"])).rowcount:
+                    if state == "CONFIRMADA":
+                        db.execute("INSERT INTO op380_confirmed VALUES (?,?,?,?,?)",
+                                   (*key, self.unit_identity(step["body"]["records"])))
+                    if state in {"CONFIRMADA", "SIMULACAO_EXPIRADA"}:
+                        db.execute("DELETE FROM op380_reservations WHERE (company,year,unit,budget)=(?,?,?,?)", key)
+                    self.audit(db, record["id"], step["unit"], record["owner"], state)
 
     def apply_offline(self, run, unit, owner, read, write):
         """Teste integral com transporte simulado. Sem registro como handler Windows."""

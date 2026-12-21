@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
+from modules.local_agent.config import OP380_AUTHORIZE, OP380_TASK, OP380_WRITE
 
 
 def enrolled(repo, user="alice", machine="pc"):
@@ -45,6 +46,31 @@ def test_multiple_approved_computers_share_grants_and_revocation(tmp_path):
     assert repo.revoke_agent(first["agent_id"])
     assert repo.authenticate_dynamic_agent(agent_id=first["agent_id"], token=first_token) is None
     assert repo.authenticate_dynamic_agent(agent_id=second["agent_id"], token=second_token) == ceiling
+
+
+def test_financial_write_is_never_auto_granted_by_operational_profile(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.sqlite3")
+    device, token, _ = enrolled(repo)
+    ceiling = frozenset({"system.ping", OP380_TASK, OP380_AUTHORIZE, OP380_WRITE})
+    # Um escopo reservado em credenciais legadas não é uma concessão auditada.
+    with repo._transaction(immediate=True) as db:
+        stale = json.dumps(["system.ping", OP380_WRITE])
+        db.execute("UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id=?",
+                   (stale, device["agent_id"]))
+        db.execute("UPDATE local_agent_identity_permissions SET tasks_json=? WHERE identity_key=?",
+                   (stale, "rod/alice"))
+    repo.sync_operational_profile(device["agent_id"], ceiling)
+    grants = repo.authenticate_dynamic_agent(agent_id=device["agent_id"], token=token)
+    assert {OP380_TASK, OP380_AUTHORIZE} <= grants
+    assert OP380_WRITE not in grants
+    assert repo.change_identity_permission(identity_key="rod/alice", actor="admin",
+                                           task=OP380_WRITE, grant=True, ceiling=ceiling)
+    repo.sync_operational_profile(device["agent_id"], ceiling)
+    assert OP380_WRITE in repo.authenticate_dynamic_agent(agent_id=device["agent_id"], token=token)
+    assert repo.change_identity_permission(identity_key="rod/alice", actor="admin",
+                                           task=OP380_WRITE, grant=False, ceiling=ceiling)
+    repo.sync_operational_profile(device["agent_id"], ceiling)
+    assert OP380_WRITE not in repo.authenticate_dynamic_agent(agent_id=device["agent_id"], token=token)
 
 
 def test_pairing_code_adds_device_without_expanding_existing_policy(tmp_path):

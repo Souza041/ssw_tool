@@ -24,7 +24,7 @@ MAX_UPLOAD = 12 * 1024 * 1024
 CENT = Decimal("0.01")
 SSW_MONEY = re.compile(r"-?(?:[0-9]{0,12}|[0-9]{1,3}(?:\.[0-9]{3}){1,3}),[0-9]{2}\Z")
 NUMBER_ID = re.compile(r"[0-9]{1,15}\Z")
-WRITE_BLOCK = "Gravação indisponível. Materialização nativa e identidade da linha aguardam homologação."
+WRITE_BLOCK = "A gravação exige permissão financeira e autorização separada da confirmação da prévia."
 FORM_PAGE_SIZE = 100
 
 
@@ -379,3 +379,59 @@ def verify_financial_payload(grid, payload, page):
     expected = [("", _group_money(amount(value))) for row in visible for value in row[2:14] if value]
     if fields[13:-4] != expected:
         raise ValueError("Campos renderizados divergentes no formulário OP380.")
+
+
+def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda: None):
+    """Reconsulta e envia uma única vez; resultado incerto nunca repete o POST."""
+    checked_grid(before)
+    checked_grid(expected)
+    current, totals = consult(client, unit, year, include_totals=True, without_replica=True)
+    if not same_grid(current, before) or any(
+        not total or amount(total) != sum(amount(row[index]) for row in current["rows"])
+        for index, total in enumerate(totals, 2)
+    ):
+        return {"op380_write_state": "SIMULACAO_EXPIRADA", "op380_grid": current,
+                "op380_post_attempted": False}
+    proposed = {**expected, "rows": [
+        [*row[:2], *(_group_money(amount(value)) if value else "" for value in row[2:14]), row[14]]
+        for row in expected["rows"]
+    ]}
+    changed = [(position, index) for position, (old, new) in enumerate(zip(before["rows"], proposed["rows"], strict=True))
+               for index in range(2, 14) if amount(old[index]) != amount(new[index])]
+    if (not changed or any(amount(proposed["rows"][p][i]) < amount(before["rows"][p][i]) for p, i in changed)
+            or [(row[0], row[14]) for row in before["rows"]] !=
+               [(row[0], row[14]) for row in proposed["rows"]]):
+        raise ValueError("A prévia financeira não contém apenas acréscimos válidos.")
+    if len({position // FORM_PAGE_SIZE for position, _ in changed}) != 1:
+        raise ValueError("Acréscimos em páginas distintas exigem conferência antes da gravação.")
+    page = changed[0][0] // FORM_PAGE_SIZE
+    months = {MONTHS[index - 2] for _, index in changed}
+    payload = encode_captured_form(captured_form(proposed, dummy(), initial_totals=totals,
+                                                recalculated=months, page=page))
+    verify_financial_payload(proposed, payload, page)
+    check_cancel()
+    proof = {"op380_payload_sha256": sha256(payload).hexdigest(), "op380_post_attempted": True}
+    try:
+        response = client.session.post(f"{client.base_url}/bin/ssw1155", data=payload,
+                                       timeout=client.timeout, allow_redirects=False)
+        proof["op380_http_status"] = response.status_code
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError("Resposta financeira sem confirmação HTTP.")
+    except Exception:
+        # O envio pode ter sido aplicado no SSW. A próxima operação é somente leitura.
+        pass
+    try:
+        observed, observed_totals = consult(client, unit, year, include_totals=True, without_replica=True)
+        if any(not total or amount(total) != sum(amount(row[index]) for row in observed["rows"])
+               for index, total in enumerate(observed_totals, 2)):
+            return {**proof, "op380_write_state": "CONFERIR"}
+        materialized = expected_after_save(before, proposed)
+        if same_grid(observed, materialized):
+            state = "CONFIRMADA"
+        elif same_grid(observed, before):
+            state = "NAO_CONFIRMADA"
+        else:
+            state = "DIVERGENTE"
+        return {**proof, "op380_write_state": state, "op380_grid": observed}
+    except Exception:
+        return {**proof, "op380_write_state": "CONFERIR"}

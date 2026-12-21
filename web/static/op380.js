@@ -98,7 +98,9 @@
   const labels = {
     IMPORTADA: 'Importada', IMPEDIDA: 'Impedida', AGUARDANDO_AGENTE: 'Aguardando agente', EM_CONSULTA: 'Em consulta',
     ERRO_CONSULTA: 'Falha na consulta', SIMULADA: 'Simulada', DIVERGENCIAS: 'Com divergências', AUTORIZADA: 'Prévia confirmada',
-    SIMULACAO_EXPIRADA: 'Prévia expirada',
+    SIMULACAO_EXPIRADA: 'Prévia expirada', AGUARDANDO_GRAVACAO: 'Gravação autorizada',
+    EM_GRAVACAO: 'Gravando', CONFIRMADA: 'Gravação conferida', NAO_CONFIRMADA: 'Gravação não confirmada',
+    DIVERGENTE: 'Conferência divergente', CONFERIR: 'Conferência necessária',
   };
   let selected = '';
   let view = 'changes';
@@ -203,6 +205,25 @@
         button.type = 'submit';
         button.disabled = bulkBusy;
         form.append(button);
+        card.append(form);
+      }
+      if (data.canWrite && (unit.state === 'AUTORIZADA' || unit.write_retry) && unit.changes.length && unit.preview) {
+        const form = make('form');
+        form.method = 'post';
+        form.action = data.url + '/gravar';
+        for (const [name, value] of Object.entries({csrf:data.csrf, unit:unit.unit, preview:unit.preview})) {
+          const input = make('input');
+          input.type = 'hidden'; input.name = name; input.value = value;
+          form.append(input);
+        }
+        const instruction = make('label', 'Para gravar no SSW, digite GRAVAR ' + unit.unit);
+        const confirmation = make('input');
+        confirmation.name = 'confirmacao'; confirmation.required = true;
+        confirmation.autocomplete = 'off'; confirmation.pattern = 'GRAVAR ' + unit.unit;
+        instruction.append(confirmation);
+        const button = make('button', 'Autorizar gravação · ' + unit.unit);
+        button.type = 'submit';
+        form.append(instruction, button);
         card.append(form);
       }
       fragment.append(card);

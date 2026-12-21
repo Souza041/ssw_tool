@@ -103,7 +103,13 @@ $book = Join-Path $env:USERPROFILE 'Downloads/ROD - Orçamento 2027 - Unidades v
 
 O comando lê as seis abas originais, verifica a soma de cada mês e valida o corpo de todas as páginas. CWB usa a grade histórica capturada. MTZ, JOI, GRU, POA e FRT usam grades sintéticas, pois não há capturas locais dessas unidades.
 
-## Release Candidate · Budget Center e agente 0.2.12
+## Atualização 0.2.20 · gravação financeira
+
+A homologação controlada CWB/2030 descrita abaixo encerrou a tentativa do evento 5089. O evento 5091 foi alterado manualmente pelo operador e foi excluído da comparação automatizada somente mediante declaração documentada; não representa lançamento do Nexus. A gravação no Nexus agora exige `ssw.manual.op380.write` nas allowlists da VPS e do agente, concessão explícita no Access Center, confirmação anterior da prévia e uma segunda autorização digitada por unidade. Não há concessão automática do escopo financeiro. O agente 0.2.19 segue apto às outras tarefas, mas não anuncia a capacidade de gravação.
+
+A escrita reconsulta grade e totais, rejeita alterações detectadas, usa um POST sem retry e confere o resultado por orçamento, filial, exercício, evento/SEQ, células e totais. Uma resposta incerta mantém a reserva até conferência. Acréscimos em páginas distintas da mesma unidade são bloqueados preventivamente: a homologação real comprovou o formulário de uma página, e não há prova de materialização segura para múltiplas páginas. As tabelas SQLite existentes são reutilizadas; nenhuma migration de schema é necessária. Consulte `docs/release-0.2.20-financeiro.md` para a atualização operacional.
+
+## Histórico · Budget Center e agente 0.2.12
 
 ### Fechamento da tentativa financeira CWB/2030
 

@@ -19,7 +19,7 @@ from modules.local_agent.executor import ExecutionContext, HandlerRegistry
 
 from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, MANUAL_ARTIFACT_KIND,
-    MANUAL_SSW_TASKS, MANUAL_WORKBOOK_MAX_BYTES,
+    MANUAL_SSW_TASKS, MANUAL_WORKBOOK_MAX_BYTES, OP380_WRITE,
 )
 
 TASK_DOCUMENTOS = GCE_PIPELINE_TASK
@@ -83,6 +83,31 @@ def _iso_date(value: object, label: str, *, optional: bool = True) -> str | None
 
 
 def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if task == OP380_WRITE:
+        from operations.op380 import UNITS, checked_grid, same_grid
+
+        _exact(payload, _IDENTITY_FIELDS | {"unidade_relatorio", "ano", "run", "preview", "before", "expected"})
+        clean = _identity(payload)
+        unit, year = payload.get("unidade_relatorio"), payload.get("ano")
+        if unit not in UNITS or not isinstance(year, str) or not re.fullmatch(r"20[0-9]{2}", year):
+            raise ValueError("Unidade ou exercício OP380 inválido.")
+        if not isinstance(payload.get("run"), str) or not re.fullmatch(r"[0-9a-f]{32}", payload["run"]):
+            raise ValueError("Execução OP380 inválida.")
+        if not isinstance(payload.get("preview"), str) or not re.fullmatch(r"[0-9a-f]{64}", payload["preview"]):
+            raise ValueError("Prévia financeira inválida.")
+        before, expected = checked_grid(payload.get("before")), checked_grid(payload.get("expected"))
+        if (before["year"] != f"{int(year) % 100:02d}" or before["budget"] != expected["budget"]
+                or before["branch"] != expected["branch"] or before["year"] != expected["year"]
+                or [(r[0], r[14]) for r in before["rows"]] != [(r[0], r[14]) for r in expected["rows"]]
+                or same_grid(before, expected)):
+            raise ValueError("Grade financeira sem acréscimo válido ou com identidade divergente.")
+        from operations.op380 import amount
+        if any(old[1] != new[1] or any(amount(new[i]) < amount(old[i])
+               or (amount(new[i]) == amount(old[i]) and new[i] != old[i]) for i in range(2, 14))
+               for old, new in zip(before["rows"], expected["rows"], strict=True)):
+            raise ValueError("A prévia altera valores ou campos fora dos acréscimos autorizados.")
+        return {**clean, **{key: payload[key] for key in
+                          ("unidade_relatorio", "ano", "run", "preview", "before", "expected")}}
     if task in MANUAL_SSW_TASKS:
         fields = _MANUAL_FIELDS[task].split()
         optional = {"resume_source_id"} if task == "ssw.manual.incidentes_op930" else set()
@@ -573,13 +598,22 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
         auth_mode="browser", session_binding=clean["session_binding"],
     )
     client.session = transport
-    params = {key: clean[key] for key in _MANUAL_FIELDS[task].split()}
+    params = {key: clean[key] for key in _MANUAL_FIELDS.get(task, "").split()}
     if task == "ssw.manual.incidentes_op930" and "resume_source_id" in clean:
         params["resume_source_id"] = clean["resume_source_id"]
     if "unidade_relatorio" in params:
         params["unidade"] = params.pop("unidade_relatorio")
     lease = transport.acquire_operation(task)
     try:
+        if task == OP380_WRITE:
+            from operations.op380 import write_unit_once
+
+            context.raise_if_cancelled()
+            context.set_progress(0, 1)
+            result = write_unit_once(client, clean["unidade_relatorio"], int(clean["ano"]),
+                                     clean["before"], clean["expected"], check_cancel=context.raise_if_cancelled)
+            context.set_progress(1, 1)
+            return result
         if task == "ssw.manual.op380":
             from operations.op380 import BudgetUnitMismatch, consult
 

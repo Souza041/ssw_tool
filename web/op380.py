@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from modules.local_agent.config import OP380_AUTHORIZE, OP380_QUEUE_SECONDS, load_server_settings
+from modules.local_agent.config import OP380_AUTHORIZE, OP380_QUEUE_SECONDS, OP380_WRITE, load_server_settings
 from modules.local_agent.delegation import enqueue_ssw_task, individual_permission_ceiling
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
 from modules.op380_repository import BudgetRuns
@@ -36,8 +36,9 @@ def access(request, scope=TASK):
     if not state or TASK not in state["permissions"]:
         raise HTTPException(403, "OP380 indisponível para este perfil ou dispositivo.")
     if scope not in state["permissions"]:
-        raise HTTPException(403, "Confirmação de prévia indisponível para este perfil.")
+        raise HTTPException(403, "Permissão OP380 indisponível para este perfil.")
     request.state.op380_can_authorize = OP380_AUTHORIZE in state["permissions"]
+    request.state.op380_can_write = OP380_WRITE in state["permissions"]
     return client, f"{client.dominio.casefold()}/{client.usuario.casefold()}", BudgetRuns(repo)
 
 
@@ -67,6 +68,13 @@ def sync(record, runs):
             return None
         return job
     runs.sync(record, lookup)
+    record = owned(runs, record["id"], record["owner"])
+    def write_lookup(unit):
+        job = runs.repo.get_job(unit["job"], log_limit=0)
+        if not job or job["target_agent_id"] != unit["agent"] or job["task"] != OP380_WRITE:
+            return None
+        return job
+    runs.sync_writes(record, write_lookup)
     return owned(runs, record["id"], record["owner"])
 
 
@@ -106,9 +114,12 @@ def dashboard(record):
                              "before": money(original), "after": money(projected),
                              "addition": [changes.get((original[0], m), "0.00") for m in MONTHS]})
         result.append({"unit": unit["unit"], "state": unit["state"],
-                       "phase": "EM_CONSULTA" if unit["job_status"] == "LEASED" else None,
+                       "phase": ("EM_GRAVACAO" if unit["state"] == "AGUARDANDO_GRAVACAO" else "EM_CONSULTA")
+                       if unit["job_status"] == "LEASED" else None,
                        "running": bool(unit["job"]) and
-                       unit["state"] == "AGUARDANDO_AGENTE", "budget": before["budget"] if before else None,
+                       unit["state"] in {"AGUARDANDO_AGENTE", "AGUARDANDO_GRAVACAO"},
+                       "write_retry": unit["state"] == "AGUARDANDO_GRAVACAO" and not unit["job"],
+                       "budget": before["budget"] if before else None,
                        "branch": before["branch"] if before else None, "rows": rows,
                        "errors": unit["body"]["errors"] + snapshot.get("errors", []),
                        "warnings": snapshot.get("warnings", []), "exclusive": snapshot.get("exclusive", []),
@@ -183,6 +194,7 @@ def view(request: Request, run: str):
         "run": record, "overlaps": runs.overlaps(record), "write_block": WRITE_BLOCK, "months": MONTHS,
         "dashboard": dashboard(record), "audit": runs.history(run),
         "can_authorize": getattr(request.state, "op380_can_authorize", False),
+        "can_write": getattr(request.state, "op380_can_write", False),
         "dispatch": dispatch.get("units", []) if dispatch.get("run") == run else [],
     }, headers=PRIVATE)
 
@@ -194,7 +206,8 @@ def status(request: Request, run: str, details: bool = False):
     if details:
         return JSONResponse({"units": dashboard(record), "audit": runs.history(run)}, headers=PRIVATE)
     return JSONResponse([{"unit": unit["unit"], "state": unit["state"],
-                          "phase": "EM_CONSULTA" if unit["job_status"] == "LEASED" else None,
+                          "phase": ("EM_GRAVACAO" if unit["state"] == "AGUARDANDO_GRAVACAO" else "EM_CONSULTA")
+                          if unit["job_status"] == "LEASED" else None,
                           "revision": [unit["generation"], unit["job_status"], unit["state"]]}
                          for unit in record["units"]], headers=PRIVATE)
 
@@ -210,6 +223,25 @@ def authorize(request: Request, run: str, csrf: str = Form(...), unit: str = For
         raise HTTPException(409, str(exc)) from None
     if request.headers.get("accept") == "application/json":
         return JSONResponse({"unit": unit, "status": "AUTORIZADA"}, headers=PRIVATE)
+    return RedirectResponse(f"/op380/{run}", status_code=303)
+
+
+@router.post("/{run}/gravar")
+def authorize_write(request: Request, run: str, csrf: str = Form(...), unit: str = Form(...),
+                    preview: str = Form(...), confirmacao: str = Form(...)):
+    validate_csrf(request, csrf)
+    client, owner, runs = access(request, OP380_WRITE)
+    if confirmacao != f"GRAVAR {unit}":
+        raise HTTPException(422, "Digite GRAVAR e a sigla da unidade para autorizar a gravação.")
+    owned(runs, run, owner)
+    try:
+        runs.queue_write(run, unit, owner, client.agent_id, preview,
+                         lambda payload, key: enqueue_ssw_task(
+                             OP380_WRITE, {**client.identity_payload(), **payload},
+                             idempotency_key=key, concurrency_key=f"ssw.session:{client.session_binding}",
+                             target_agent_id=client.agent_id, priority=40))
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from None
     return RedirectResponse(f"/op380/{run}", status_code=303)
 
 

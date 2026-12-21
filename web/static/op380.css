@@ -63,7 +63,9 @@
 .budget-confirm-card strong { font-size:1rem; letter-spacing:.02em; }
 .budget-confirm-status { color:var(--nexus-muted, var(--muted)); font-size:.78rem; font-weight:600; }
 .budget-confirm-count { margin:0; color:var(--nexus-text, var(--text)); font-size:.875rem; font-variant-numeric:tabular-nums; }
-.budget-confirm-card form { margin:0; }
+.budget-confirm-card form { display:grid; gap:.65rem; margin:0; }
+.budget-confirm-card form label { display:grid; gap:.35rem; color:var(--nexus-text, var(--text)); font-size:.82rem; }
+.budget-confirm-card form input[name=confirmacao] { min-width:0; width:100%; box-sizing:border-box; }
 .budget #budget-approval-status { margin:0; min-height:1.2em; }
 .budget-list { list-style:none; padding:0; margin:0; }
 .budget-list li { padding:.55rem 0; border-bottom:1px solid var(--border); }

@@ -88,7 +88,7 @@
     <div id="budget-approval-grid" class="budget-approval-grid"></div>
     <p id="budget-approval-status" role="status" aria-live="polite"></p>
   </section>
-  <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize}|tojson }}</script>
+  <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize, "canWrite": can_write}|tojson }}</script>
   {% endif %}
 </div>
 <script src="/static/op380.js" defer></script>

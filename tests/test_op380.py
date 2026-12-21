@@ -4,7 +4,7 @@ from io import BytesIO
 import os
 from types import SimpleNamespace
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 import pytest
@@ -22,7 +22,7 @@ from operations.op380 import (
 from web import op380
 
 
-def test_operational_profile_allows_op380_preview_but_never_financial_write(monkeypatch):
+def test_financial_permission_requires_explicit_delegation(monkeypatch):
     monkeypatch.setenv("NEXUS_SSW_DELEGATION_ENABLED", "true")
     monkeypatch.setenv("NEXUS_SSW_DELEGATED_TASKS", OP380_TASK)
     settings = SimpleNamespace(pairing_enabled=True,
@@ -31,6 +31,8 @@ def test_operational_profile_allows_op380_preview_but_never_financial_write(monk
     ceiling = individual_permission_ceiling(settings)
     assert {OP380_TASK, OP380_AUTHORIZE} <= ceiling
     assert OP380_WRITE not in ceiling
+    monkeypatch.setenv("NEXUS_SSW_DELEGATED_TASKS", f"{OP380_TASK},{OP380_WRITE}")
+    assert OP380_WRITE in individual_permission_ceiling(settings)
 
 
 def workbook(invalid=None):
@@ -507,11 +509,157 @@ def test_agent_contract_and_web_csrf(tmp_path, monkeypatch):
     with TestClient(app) as client:
         page = client.get(f"/op380/{run}")
         assert page.status_code == 200
-        assert "11.01" in page.text and "Gravação indisponível" in page.text
+        assert "11.01" in page.text and "autorização separada" in page.text
         assert client.post(f"/op380/{run}/autorizar", data={"csrf": "falso", "unit": "CWB",
                                                           "preview": "x"}).status_code == 403
         assert client.get(f"/op380/{run}/auditoria.csv").status_code == 200
-        assert client.post(f"/op380/{run}/gravar", data={}).status_code == 404
+        assert client.post(f"/op380/{run}/gravar", data={}).status_code == 422
+
+
+def test_financial_write_is_distinct_and_persistent(tmp_path):
+    repo, run = prepared(tmp_path)
+    runs = BudgetRuns(repo)
+    step = runs.get(run, "rod/operador")["units"][0]
+    jobs = []
+    def enqueue(payload, key):
+        jobs.append((payload, key))
+        return "write-job"
+    with pytest.raises(ValueError, match="agente"):
+        runs.queue_write(run, "CWB", "rod/operador", "other", step["preview"], enqueue)
+    assert runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"], enqueue) == "write-job"
+    assert len(jobs) == 1 and jobs[0][0]["expected"] == step["snapshot"]["expected"]
+    restarted = BudgetRuns(LocalAgentRepository(repo.database_path))
+    assert restarted.get(run, "rod/operador")["units"][0]["state"] == "AGUARDANDO_GRAVACAO"
+    assert restarted.queue_write(run, "CWB", "rod/operador", "agent", step["preview"], enqueue) == "write-job"
+    assert len(jobs) == 1
+    actual = expected_after_save(step["snapshot"]["before"], step["snapshot"]["expected"])
+    runs.sync_writes(runs.get(run, "rod/operador"),
+                     lambda _: {"status": "SUCCEEDED", "result": {"op380_write_state": "CONFIRMADA", "op380_grid": actual}})
+    assert runs.get(run, "rod/operador")["units"][0]["state"] == "CONFIRMADA"
+    with pytest.raises(ValueError, match="prévia íntegra"):
+        runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"], enqueue)
+
+
+def test_financial_route_requires_separate_phrase_and_csrf(tmp_path, monkeypatch):
+    repo, run = prepared(tmp_path)
+    runs = BudgetRuns(repo)
+    step = runs.get(run, "rod/operador")["units"][0]
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="example")
+    app.include_router(op380.router)
+    @app.get("/fixture-session")
+    def fixture_session(request: Request):
+        request.session["op380_csrf"] = "safe"
+        return {"ok": True}
+    fake = SimpleNamespace(agent_id="agent", session_binding="z" * 32,
+                           identity_payload=lambda: dict(dominio="ROD", usuario="operador",
+                                                         unidade="CWB", session_binding="z" * 32))
+    monkeypatch.setattr(op380, "access", lambda request, scope=TASK: (fake, "rod/operador", runs))
+    monkeypatch.setattr(op380, "enqueue_ssw_task", lambda *args, **kwargs: "job-write")
+    with TestClient(app) as client:
+        client.get("/fixture-session")
+        fields = dict(csrf="safe", unit="CWB", preview=step["preview"])
+        assert client.post(f"/op380/{run}/gravar", data={**fields, "confirmacao": "GRAVAR CWB",
+                                                       "csrf": "bad"}).status_code == 403
+        assert client.post(f"/op380/{run}/gravar", data={**fields,
+                                                       "confirmacao": "CONFIRMAR CWB"}).status_code == 422
+        assert runs.get(run, "rod/operador")["units"][0]["state"] == "AUTORIZADA"
+        assert client.post(f"/op380/{run}/gravar", data={**fields,
+                                                       "confirmacao": "GRAVAR CWB"},
+                           follow_redirects=False).status_code == 303
+        assert runs.get(run, "rod/operador")["units"][0]["state"] == "AGUARDANDO_GRAVACAO"
+
+
+def test_confirmed_financial_cells_cannot_be_imported_twice(tmp_path):
+    repo, first = prepared(tmp_path)
+    runs = BudgetRuns(repo)
+    step = runs.get(first, "rod/operador")["units"][0]
+    runs.queue_write(first, "CWB", "rod/operador", "agent", step["preview"],
+                     lambda payload, key: "write-job")
+    observed = expected_after_save(step["snapshot"]["before"], step["snapshot"]["expected"])
+    runs.sync_writes(runs.get(first, "rod/operador"),
+                     lambda _: {"status": "SUCCEEDED", "result": {"op380_write_state": "CONFIRMADA",
+                                                               "op380_grid": observed}})
+    file_hash, units = import_workbook(workbook(2.00), 2027)
+    second = runs.create("rod/outro", "ROD", 2027, file_hash, {"CWB": units["CWB"]})
+    runs.queue(second, "CWB", "rod/outro", "agent", lambda year, key: "read-job")
+    runs.sync(runs.get(second, "rod/outro"),
+              lambda _: {"status": "SUCCEEDED", "result": {"op380_grid": grid()}})
+    other = runs.get(second, "rod/outro")["units"][0]
+    runs.authorize(second, "CWB", "rod/outro", other["preview"])
+    with pytest.raises(ValueError, match="sobreposto"):
+        runs.queue_write(second, "CWB", "rod/outro", "agent", other["preview"],
+                         lambda payload, key: pytest.fail("Duplicate enqueued"))
+
+
+def test_financial_write_reconsults_and_sends_at_most_once(monkeypatch):
+    from unittest.mock import Mock
+    from operations import op380 as protocol
+    before = grid()
+    snapshot = simulation({"5701": ["Evento", "1.01", *(["0.00"] * 11)]}, before)
+    expected = snapshot["expected"]
+    totals = [str(sum(protocol.amount(row[i]) for row in before["rows"])).replace(".", ",") for i in range(2, 14)]
+    response = Mock(status_code=200)
+    client = Mock(base_url="https://example.invalid", timeout=20)
+    client.session.post.return_value = response
+    reads = iter([(before, totals), (expected_after_save(before, expected),
+                                     ["11,01", *totals[1:]])])
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: next(reads))
+    result = protocol.write_unit_once(client, "CWB", 2027, before, expected)
+    assert result["op380_write_state"] == "CONFIRMADA"
+    assert result["op380_post_attempted"] is True and result["op380_http_status"] == 200
+    assert len(result["op380_payload_sha256"]) == 64
+    assert client.session.post.call_count == 1
+    client.session.post.reset_mock()
+    changed = deepcopy(before)
+    changed["rows"][0][2] = "20,00"
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: (changed, totals))
+    expired = protocol.write_unit_once(client, "CWB", 2027, before, expected)
+    assert expired["op380_write_state"] == "SIMULACAO_EXPIRADA" and not expired["op380_post_attempted"]
+    client.session.post.assert_not_called()
+
+    client.session.post.side_effect = TimeoutError("resposta perdida")
+    reads = iter([(before, totals), (expected_after_save(before, expected), ["11,01", *totals[1:]])])
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: next(reads))
+    assert protocol.write_unit_once(client, "CWB", 2027, before, expected)["op380_write_state"] == "CONFIRMADA"
+    assert client.session.post.call_count == 1
+
+
+def test_financial_payload_rejects_arbitrary_form_and_reductions():
+    identity = dict(dominio="ROD", usuario="operador", unidade="CWB", session_binding="z" * 32)
+    before = grid()
+    expected = simulation({"5701": ["Evento", "1.01", *(["0.00"] * 11)]}, before)["expected"]
+    payload = {**identity, "unidade_relatorio": "CWB", "ano": "2027", "run": "a" * 32,
+               "preview": "b" * 64, "before": before, "expected": expected}
+    assert validate_ssw_payload(OP380_WRITE, payload)["run"] == "a" * 32
+    with pytest.raises(ValueError):
+        validate_ssw_payload(OP380_WRITE, {**payload, "act": "SRENV"})
+    reduced = deepcopy(expected)
+    reduced["rows"][0][2] = "9,00"
+    with pytest.raises(ValueError):
+        validate_ssw_payload(OP380_WRITE, {**payload, "expected": reduced})
+    altered = deepcopy(expected)
+    altered["rows"][1][2] = "0,00"
+    with pytest.raises(ValueError):
+        validate_ssw_payload(OP380_WRITE, {**payload, "expected": altered})
+
+
+def test_multiple_additions_on_same_page_use_one_validated_post(monkeypatch):
+    from unittest.mock import Mock
+    from operations import op380 as protocol
+    before = grid()
+    expected = simulation({"5701": ["Evento", "1.01", "2.00", *(["0.00"] * 10)]}, before)["expected"]
+    totals = [str(sum(protocol.amount(row[i]) for row in before["rows"])).replace(".", ",")
+              for i in range(2, 14)]
+    after = expected_after_save(before, expected)
+    final_totals = [str(sum(protocol.amount(row[i]) for row in after["rows"])).replace(".", ",")
+                    for i in range(2, 14)]
+    readings = iter([(before, totals), (after, final_totals)])
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: next(readings))
+    client = Mock(base_url="https://example.invalid", timeout=20)
+    client.session.post.return_value.status_code = 200
+    assert protocol.write_unit_once(client, "CWB", 2027, before, expected)["op380_write_state"] == "CONFIRMADA"
+    assert client.session.post.call_count == 1
 
 
 def test_dashboard_includes_unchanged_ssw_budget_and_preserves_blank_cells(tmp_path):
@@ -538,6 +686,23 @@ def test_op380_batch_shares_one_lease_without_admitting_another_run(tmp_path):
     with pytest.raises(RuntimeError, match="operação pendente"):
         repo.enqueue(task="ssw.manual.op103", payload={}, **options)
     claim = dict(agent_id="agent", capabilities={TASK}, lease_seconds=60)
+    leased = repo.claim(**claim)
+    assert leased["id"] == first
+    assert repo.claim(**claim) is None
+    repo.complete(agent_id="agent", job_id=first, lease_token=leased["lease_token"], succeeded=True)
+    assert repo.claim(**claim)["id"] == second
+
+
+def test_financial_units_queue_sequentially_and_exclude_other_operations(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.db")
+    options = {"target_agent_id": "agent", "max_attempts": 1, "concurrency_key": "ssw.session:session"}
+    first = repo.enqueue(task=OP380_WRITE, payload={}, idempotency_key="op380-write:run:CWB", **options)
+    second = repo.enqueue(task=OP380_WRITE, payload={}, idempotency_key="op380-write:run:GRU", **options)
+    with pytest.raises(RuntimeError, match="operação pendente"):
+        repo.enqueue(task=OP380_WRITE, payload={}, idempotency_key="op380-write:other:CWB", **options)
+    with pytest.raises(RuntimeError, match="operação pendente"):
+        repo.enqueue(task=TASK, payload={}, idempotency_key="op380:run:MTZ:1", **options)
+    claim = dict(agent_id="agent", capabilities={OP380_WRITE}, lease_seconds=60)
     leased = repo.claim(**claim)
     assert leased["id"] == first
     assert repo.claim(**claim) is None

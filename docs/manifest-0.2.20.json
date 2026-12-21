@@ -1,9 +1,9 @@
 {
   "version": "0.2.20",
-  "sha256": "ff934884576ca6198ef0e5901f9059418b4bd481534b2bfb6f64310d9bb15ac0",
-  "size": 375857590,
+  "sha256": "823731ea1dbe9d4ecbe1741081958f4860e5ce67dbcd555ec2e25bc97c98ec9e",
+  "size": 375860461,
   "published_at": null,
-  "changelog": "OP930 com workspace persistente, reconciliação autenticada de lease, heartbeat independente e outbox idempotente; checkpoints e escopo preservados.",
+  "changelog": "OP930 resiliente com workspace e outbox persistentes; Budget Center OP380 com prévias por unidade, autorização financeira separada, gravação única e conferência pós-envio.",
   "policy": "optional",
   "minimum_version": "0.2.7",
   "platform": "Windows 10/11 x64",

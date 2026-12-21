@@ -27,7 +27,7 @@ from modules.local_agent.contracts import (
 from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, GCE_REPORTS,
     MANUAL_ARTIFACT_KIND, MANUAL_SSW_ARTIFACT_TASKS, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
-    OP380_QUEUE_SECONDS, OP380_TASK,
+    OP380_QUEUE_SECONDS, OP380_WRITE_QUEUE_SECONDS, OP380_TASK, OP380_WRITE,
 )
 
 
@@ -750,13 +750,14 @@ class LocalAgentRepository:
                 raise RuntimeError("Já existe uma retomada pendente ou ativa desta execução OP930.")
             # Only the reads from this OP380 import can wait together. Claim still checks
             # the same session key before leasing any member of the batch.
-            op380_prefix = idempotency_key.rsplit(":", 2)[0] + ":" if task == OP380_TASK and idempotency_key else ""
+            op380_prefix = idempotency_key.rsplit(":", 1)[0] + ":" if task == OP380_WRITE and idempotency_key else (
+                idempotency_key.rsplit(":", 2)[0] + ":" if task == OP380_TASK and idempotency_key else "")
             if task in MANUAL_SSW_TASKS and concurrency_key and db.execute("""
                 SELECT 1 FROM local_agent_jobs WHERE concurrency_key=? AND status IN ('QUEUED','LEASED')
                   AND NOT (? AND task=? AND target_agent_id=?
                            AND COALESCE(substr(idempotency_key, 1, length(?)), '')=?)
                 LIMIT 1
-            """, (concurrency_key, bool(op380_prefix), OP380_TASK, target_agent_id, op380_prefix, op380_prefix)).fetchone():
+            """, (concurrency_key, bool(op380_prefix), task, target_agent_id, op380_prefix, op380_prefix)).fetchone():
                 raise RuntimeError("Já existe uma operação pendente ou em andamento nesta sessão SSW.")
             if idempotency_key:
                 existing = db.execute(
@@ -817,13 +818,14 @@ class LocalAgentRepository:
         """, (now_text, now_text, GCE_QUERY_TASK, queue_cutoff))
         manual_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=MANUAL_SSW_QUEUE_SECONDS))
         op380_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=OP380_QUEUE_SECONDS))
+        op380_write_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=OP380_WRITE_QUEUE_SECONDS))
         db.execute("""
             UPDATE local_agent_jobs
             SET status='CANCELLED', payload_json='{}', cancellation_requested=1, finished_at=?, updated_at=?,
                 error_message='Automação manual expirou na fila.'
             WHERE task GLOB 'ssw.manual.*' AND status='QUEUED'
-              AND created_at < CASE WHEN task=? THEN ? ELSE ? END
-        """, (now_text, now_text, OP380_TASK, op380_cutoff, manual_cutoff))
+              AND created_at < CASE WHEN task=? THEN ? WHEN task=? THEN ? ELSE ? END
+        """, (now_text, now_text, OP380_TASK, op380_cutoff, OP380_WRITE, op380_write_cutoff, manual_cutoff))
         db.execute("""
             UPDATE local_agent_agents SET current_job_id=NULL
             WHERE current_job_id IN (
@@ -1778,8 +1780,11 @@ class LocalAgentRepository:
             for row in audit:
                 latest.setdefault(row["task"], row["action"])
             denied = {task for task, action in latest.items() if action == "remove"}
-            allowed = ceiling - denied
-            updated = (current - denied) | allowed
+            # Escrita financeira exige concessão explícita no Access Center.
+            allowed = ceiling - denied - {OP380_WRITE}
+            updated = (current - denied - {OP380_WRITE}) | allowed
+            if latest.get(OP380_WRITE) == "grant" and OP380_WRITE in ceiling:
+                updated |= {OP380_WRITE}
             return identity, current, updated
 
         # A maioria das chamadas do agente não altera permissões. Evita tomar
