@@ -33,6 +33,9 @@ OP380_WRITE = f"{OP380_TASK}.write"
 OP380_SCOPES = frozenset({OP380_AUTHORIZE, OP380_WRITE})
 OP380_QUEUE_SECONDS = 15 * 60
 OP380_WRITE_QUEUE_SECONDS = 2 * 60 * 60
+# Teto próprio da gravação OP380, independente do limite global da fila: 2,5x o maior payload
+# medido com a planilha original das seis unidades em grade cheia (57.667 bytes).
+OP380_WRITE_MAX_PAYLOAD_BYTES = 512 * 1024
 MANUAL_SSW_ARTIFACT_TASKS = MANUAL_SSW_TASKS - {OP380_TASK, OP380_WRITE}
 MANUAL_ARTIFACT_KIND = "resultado"
 MANUAL_WORKBOOK_MAX_BYTES = 1024 * 1024
@@ -40,7 +43,7 @@ MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
 }) | MANUAL_SSW_TASKS
-INDIVIDUAL_AGENT_VERSION = "0.2.20"
+INDIVIDUAL_AGENT_VERSION = "0.2.21"
 TASK_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,99}$")
 TRUE_VALUES = {"1", "true", "yes", "sim", "on"}
 

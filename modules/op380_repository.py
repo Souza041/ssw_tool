@@ -3,8 +3,8 @@
 import json
 from uuid import uuid4
 
-from modules.local_agent.config import OP380_WRITE
-from modules.local_agent.repository import utc_now, utc_text
+from modules.local_agent.config import OP380_WRITE, OP380_WRITE_MAX_PAYLOAD_BYTES
+from modules.local_agent.repository import agent_version_at_least, utc_now, utc_text
 from operations.op380 import FORM_PAGE_SIZE, checked_grid, digest, expected_after_save, same_grid, simulation
 
 
@@ -34,6 +34,15 @@ CREATE TABLE IF NOT EXISTS op380_confirmed (
     identity TEXT NOT NULL, PRIMARY KEY (company, year, unit, budget, identity)
 );
 """
+
+
+# Identidade SSW (domínio, usuário, unidade, vínculo de sessão) acrescentada pela rota e
+# metadados do resultado (estado, SHA256, páginas, HTTP). Margens folgadas sobre o medido.
+OP380_IDENTITY_MARGIN = 1024
+OP380_RESULT_MARGIN = 2048
+
+
+MULTIPAGE_AGENT_VERSION = (0, 2, 21)
 
 
 def dump(value):
@@ -192,7 +201,8 @@ class BudgetRuns:
                 raise ValueError("Prévia inválida, expirada ou já autorizada.")
             self.audit(db, run, unit, owner, "AUTORIZADA")
 
-    def queue_write(self, run, unit, owner, agent, preview, enqueue):
+    def queue_write(self, run, unit, owner, agent, preview, enqueue, *, max_payload_bytes=None, max_result_bytes=None,
+                    agent_version=None):
         record = self.get(run, owner)
         step = next((item for item in record["units"] if item["unit"] == unit), None)
         if step is None or step["preview"] != preview or step["agent"] != agent:
@@ -201,11 +211,27 @@ class BudgetRuns:
         if (not snapshot.get("changes") or snapshot.get("errors") or not step["budget"]
                 or step["state"] not in {"AUTORIZADA", "AGUARDANDO_GRAVACAO"}):
             raise ValueError("Confirme uma prévia íntegra antes de autorizar a gravação.")
+        # Acréscimos em várias páginas seguem em um único POST com a grade completa (operations.op380.prepare_write).
+        # Agentes anteriores a 0.2.21 recusam esse formato; a recusa ocorre aqui, antes de qualquer reserva.
         positions = {row[0]: index for index, row in enumerate(snapshot["before"]["rows"])}
-        if len({positions[change["event"]] // FORM_PAGE_SIZE for change in snapshot["changes"]}) != 1:
-            raise ValueError("Acréscimos em páginas distintas exigem conferência antes da gravação.")
+        pages = {positions[change["event"]] // FORM_PAGE_SIZE for change in snapshot["changes"]
+                 if change["event"] in positions}
+        if len(pages) > 1 and agent_version is not None and not agent_version_at_least(agent_version, MULTIPAGE_AGENT_VERSION):
+            raise ValueError("Acréscimos em mais de uma página exigem o agente 0.2.21 ou superior.")
         key = record["company"], record["year"], unit, step["budget"]
         identity = self.unit_identity(step["body"]["records"])
+        payload = {"unidade_relatorio": unit, "ano": str(record["year"]), "run": run, "preview": preview,
+                   "before": snapshot["before"], "expected": snapshot["expected"]}
+        # Confere os limites antes de reservar: um job recusado por tamanho não pode prender a reserva,
+        # e um resultado acima do limite só seria detectado depois do POST financeiro.
+        needed_payload = len(dump(payload).encode()) + OP380_IDENTITY_MARGIN
+        needed_result = len(dump(snapshot["expected"]).encode()) + OP380_RESULT_MARGIN
+        if needed_payload > OP380_WRITE_MAX_PAYLOAD_BYTES:
+            raise ValueError("A grade excede o limite próprio da gravação OP380.")
+        if (max_payload_bytes is not None and needed_payload > max_payload_bytes) or (
+                max_result_bytes is not None and needed_result > max_result_bytes):
+            raise ValueError("NEXUS_LOCAL_AGENT_MAX_PAYLOAD_BYTES ou NEXUS_LOCAL_AGENT_MAX_RESULT_BYTES "
+                             "é insuficiente para esta grade. Nada foi reservado nem enviado.")
         with self.repo._transaction(immediate=True) as db:
             current = db.execute("SELECT state,job FROM op380_units WHERE run=? AND unit=?", (run, unit)).fetchone()
             if current["state"] == "AGUARDANDO_GRAVACAO":
@@ -232,8 +258,6 @@ class BudgetRuns:
                 self.audit(db, run, unit, owner, "GRAVACAO_AUTORIZADA")
             else:
                 raise ValueError("A autorização financeira já foi utilizada.")
-        payload = {"unidade_relatorio": unit, "ano": str(record["year"]), "run": run, "preview": preview,
-                   "before": snapshot["before"], "expected": snapshot["expected"]}
         job_key = f"op380-write:{run}:{unit}"
         try:
             job = enqueue(payload, job_key)

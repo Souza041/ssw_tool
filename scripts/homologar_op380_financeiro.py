@@ -322,37 +322,131 @@ def run_financial(mode):
         client.close()
 
 
-def validate_workbook(workbook, capture):
+def _ssw_text(value):
+    """Representação devolvida pelo XML do SSW: sem separador de milhar."""
+    return format(value, ".2f").replace(".", ",")
+
+
+def _simulated_server(before, payload):
+    """Modelo do SSW para a validação offline: persiste o act e materializa linhas antes vazias."""
+    from urllib.parse import parse_qsl
+
+    action = parse_qsl(payload.decode("ascii"), keep_blank_values=True, strict_parsing=True)[0][1]
+    sent = {cells[0]: cells[1:] for cells in (line.split("@") for line in action.split("|")[1:])}
+    rows = []
+    for row in before["rows"]:
+        months = [_ssw_text(amount(value)) if value else "" for value in sent[row[14]]]
+        if not any(row[2:14]) and any(months):
+            months = [value or "0,00" for value in months]
+        rows.append([row[0], row[1], *months, row[14]])
+    grid = {**before, "rows": rows}
+    return grid, [_ssw_text(sum(amount(r[i]) for r in rows)) for i in range(2, 14)]
+
+
+def _json_bytes(value):
+    from modules.local_agent.contracts import checked_json_object
+
+    return len(checked_json_object(value, maximum_bytes=1 << 30, label="Medição").encode("utf-8"))
+
+
+def measure_unit(code, data, before, totals):
+    """Executa prévia, POST único e reconsulta sobre o SSW simulado; devolve as medições."""
+    from unittest.mock import Mock
+    import operations.op380 as protocol
+
+    preview = simulation(data["records"], before)
+    if preview["errors"]:
+        raise ControlledStop(f"{code}: {len(preview['errors'])} divergência(s) bloqueante(s) na simulação.")
+    expected = preview["expected"]
+    for i, month in enumerate(MONTHS, 2):
+        planned = sum(Decimal(row[i - 1]) for row in data["records"].values())
+        observed = sum(amount(row[i]) for row in expected["rows"]) - sum(amount(row[i]) for row in before["rows"])
+        if observed != planned:
+            raise ControlledStop(f"{code}: acréscimo de {month} divergente da planilha.")
+    identity = {"dominio": "ROD", "usuario": "u" * 32, "unidade": code, "session_binding": "b" * 128}
+    write_payload = {**identity, "unidade_relatorio": code, "ano": str(WORKBOOK_YEAR), "run": "0" * 32,
+                     "preview": "0" * 64, "before": before, "expected": expected}
+    from modules.local_agent.ssw_tasks import validate_ssw_payload
+    from modules.local_agent.config import OP380_WRITE
+    validate_ssw_payload(OP380_WRITE, write_payload)
+    posts = []
+    state = {"grid": (before, totals)}
+
+    def consult(*_args, **_kwargs):
+        return deepcopy(state["grid"])
+
+    def post(_url, *, data, **_kwargs):
+        posts.append(data)
+        state["grid"] = _simulated_server(before, data)
+        return Mock(status_code=200)
+
+    client = Mock(base_url=ORIGIN, timeout=60)
+    client.session.post.side_effect = post
+    original = protocol.consult
+    protocol.consult = consult
+    try:
+        result = protocol.write_unit_once(client, code, WORKBOOK_YEAR, before, expected)
+    finally:
+        protocol.consult = original
+    if result["op380_write_state"] != "CONFIRMADA" or len(posts) != 1:
+        raise ControlledStop(f"{code}: o ciclo offline de gravação não confirmou a grade ({result['op380_write_state']}).")
+    if not same_grid(result["op380_grid"], expected_after_save(before, expected)):
+        raise ControlledStop(f"{code}: grade reconsultada diverge da prévia materializada.")
+    return {
+        "unit": code, "events": len(before["rows"]), "changes": len(preview["changes"]),
+        "warnings": len(preview["warnings"]), "pages": result["op380_pages"],
+        "read_payload": _json_bytes({**identity, "unidade_relatorio": code, "ano": str(WORKBOOK_YEAR)}),
+        "read_result": _json_bytes({"op380_grid": before}),
+        "write_payload": _json_bytes(write_payload),
+        "write_result": _json_bytes(result),
+        "post_body": len(posts[0]),
+        "sha256": result["op380_payload_sha256"],
+    }
+
+
+def validate_workbook(workbook, capture, *, report=None):
     from scripts.validar_op380_offline import parse_historical, read_capture
 
     with workbook.open("rb") as stream:
         _, units = import_workbook(stream.read(MAX_UPLOAD + 1), WORKBOOK_YEAR)
     if set(units) != set(UNITS):
         raise ControlledStop("A planilha precisa conter exatamente as seis unidades operacionais.")
-    historical, _ = parse_historical(read_capture(capture)[32])
+    historical, historical_totals = parse_historical(read_capture(capture)[32])
+    measures = []
     for index, code in enumerate(UNITS, 1):
         data = units[code]
         if data["errors"]:
             raise ControlledStop(f"{code}: a planilha contém {len(data['errors'])} erro(s) de importação.")
-        grid = historical if code == UNIT else {
-            "year": "27", "budget": str(index), "branch": str(index),
-            "rows": [[event, values[0], *(["1.234.567,89"] if row == 0 else [""]), *([""] * 11), str(10000 + row)]
-                     for row, (event, values) in enumerate(data["records"].items())],
-        }
-        preview = simulation(data["records"], grid)
-        if preview["errors"]:
-            raise ControlledStop(f"{code}: {len(preview['errors'])} divergência(s) bloqueante(s) na simulação.")
-        after = preview["expected"]
-        for i, month in enumerate(MONTHS, 2):
-            planned = sum(Decimal(row[i - 1]) for row in data["records"].values())
-            observed = sum(amount(row[i]) for row in after["rows"]) - sum(amount(row[i]) for row in grid["rows"])
-            if observed != planned:
-                raise ControlledStop(f"{code}: acréscimo de {month} divergente da planilha.")
-        for page in range((len(after["rows"]) + FORM_PAGE_SIZE - 1) // FORM_PAGE_SIZE):
-            payload = encode_captured_form(captured_form(after, "1", recalculated=MONTHS, page=page))
-            verify_financial_payload(after, payload, page)
-        print(f"{code}: {len(data['records'])} eventos do XLSX, {len(preview['changes'])} acréscimos, "
-              f"{len(preview['warnings'])} avisos · grade {'histórica' if code == UNIT else 'sintética'}.")
+        events = list(data["records"].items())
+        if code == UNIT:
+            scenarios = [("histórica", historical, historical_totals)]
+        else:
+            sparse = {"year": "27", "budget": str(index), "branch": str(index),
+                      "rows": [[event, values[0], *(["1.234.567,89"] if row == 0 else [""]), *([""] * 11),
+                                str(10000 + row)] for row, (event, values) in enumerate(events)]}
+            scenarios = [("sintética", sparse, None)]
+        # Grade cheia para dimensionamento: todos os meses preenchidos com valores de 12 dígitos.
+        full = {"year": "27", "budget": "9" * 6, "branch": "9" * 3, "rows": [
+            [event, values[0], *(["999999999,99"] * 12), str(100000 + row)] for row, (event, values) in enumerate(events)]}
+        scenarios.append(("cheia", full, None))
+        for label, before, totals in scenarios:
+            totals = totals or [_ssw_text(sum(amount(r[i]) for r in before["rows"])) for i in range(2, 14)]
+            for page in range((len(before["rows"]) + FORM_PAGE_SIZE - 1) // FORM_PAGE_SIZE):
+                after = simulation(data["records"], before)["expected"]
+                payload = encode_captured_form(captured_form(after, "1", recalculated=MONTHS, page=page))
+                verify_financial_payload(after, payload, page)
+            measure = {**measure_unit(code, data, before, totals), "grid": label}
+            measures.append(measure)
+            print(f"{code}: grade {label}, {measure['events']} eventos, {measure['changes']} acréscimos, "
+                  f"{measure['warnings']} avisos, páginas {measure['pages']} · POST único {measure['post_body']} B · "
+                  f"payload {measure['write_payload']} B · resultado {measure['write_result']} B · CONFIRMADA offline")
+    largest = {key: max(m[key] for m in measures) for key in ("read_payload", "read_result", "write_payload",
+                                                               "write_result", "post_body")}
+    print("Maiores medições (bytes): " + ", ".join(f"{key}={value}" for key, value in largest.items()))
+    if report:
+        report.write_text(json.dumps({"workbook_sha256": sha256(workbook.read_bytes()).hexdigest(),
+                                      "measures": measures, "largest": largest}, indent=2), encoding="utf-8")
+    return measures
 
 
 def main():
@@ -366,12 +460,13 @@ def main():
     mode.add_argument("--reconciliar-intervencao-manual", type=Path)
     mode.add_argument("--verificar", action="store_true", help="Reconcilia 2027 e consulta 2030, somente leitura.")
     parser.add_argument("--captura", type=Path)
+    parser.add_argument("--relatorio", type=Path, help="JSON opcional com as medições, sem valores da planilha.")
     args = parser.parse_args()
     if bool(args.planilha) != bool(args.captura):
         parser.error("--captura deve ser usada exclusivamente com --planilha.")
     try:
         if args.planilha:
-            validate_workbook(args.planilha, args.captura)
+            validate_workbook(args.planilha, args.captura, report=args.relatorio)
         elif args.reconciliar_intervencao_manual:
             reconcile_manual_intervention(args.reconciliar_intervencao_manual)
         else:

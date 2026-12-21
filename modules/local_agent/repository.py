@@ -90,6 +90,15 @@ def _acquire_sqlite(stage, operation):
             time.sleep(min(0.05, remaining))
 
 
+OP930_DURABLE_MIN_VERSION = (0, 2, 20)
+
+
+def agent_version_at_least(version: object, minimum: tuple[int, ...]) -> bool:
+    """Compara versões X.Y.Z numericamente; formatos desconhecidos não atendem ao mínimo."""
+    match = re.fullmatch(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})", str(version or "").strip())
+    return bool(match) and tuple(int(part) for part in match.groups()) >= minimum
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -808,6 +817,13 @@ class LocalAgentRepository:
         return job_id
 
     def _recover_expired(self, db: sqlite3.Connection, now_text: str) -> None:
+        # Agentes com a OP930 durável (0.2.20 em diante) reconciliam o próprio lease;
+        # a comparação é numérica para valer também nas versões futuras.
+        durable = json.dumps([
+            row["agent_id"] for row in db.execute(
+                "SELECT agent_id, agent_version FROM local_agent_agents WHERE agent_version IS NOT NULL")
+            if agent_version_at_least(row["agent_version"], OP930_DURABLE_MIN_VERSION)
+        ])
         db.execute("DELETE FROM local_agent_gce_reports WHERE expires_at < ?", (now_text,))
         queue_cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(minutes=65))
         db.execute("""
@@ -831,12 +847,10 @@ class LocalAgentRepository:
             WHERE current_job_id IN (
                 SELECT id FROM local_agent_jobs
                 WHERE status='LEASED' AND lease_expires_at < ?
-                  AND (task != 'ssw.manual.incidentes_op930' OR NOT EXISTS (
-                      SELECT 1 FROM local_agent_agents a
-                      WHERE a.agent_id=local_agent_jobs.agent_id AND a.agent_version='0.2.20'
-                  ))
+                  AND (task != 'ssw.manual.incidentes_op930'
+                       OR agent_id IS NULL OR agent_id NOT IN (SELECT value FROM json_each(?)))
             )
-        """, (now_text,))
+        """, (now_text, durable))
         db.execute("""
             UPDATE local_agent_jobs
             SET status = CASE
@@ -856,11 +870,9 @@ class LocalAgentRepository:
                 agent_id = NULL, lease_token = NULL, lease_expires_at = NULL,
                 updated_at = ?
             WHERE status = 'LEASED' AND lease_expires_at < ?
-              AND (task != 'ssw.manual.incidentes_op930' OR NOT EXISTS (
-                  SELECT 1 FROM local_agent_agents a
-                  WHERE a.agent_id=local_agent_jobs.agent_id AND a.agent_version='0.2.20'
-              ))
-        """, (now_text, now_text, now_text))
+              AND (task != 'ssw.manual.incidentes_op930'
+                   OR agent_id IS NULL OR agent_id NOT IN (SELECT value FROM json_each(?)))
+        """, (now_text, now_text, now_text, durable))
 
         # OP930 mantém o vínculo exclusivo enquanto a comunicação é incerta.
         # Só o mesmo agente pode reconciliar o lease; o teto operacional encerra
@@ -1715,13 +1727,34 @@ class LocalAgentRepository:
                 LEFT JOIN local_agent_agents a ON a.agent_id=c.agent_id
                 ORDER BY c.created_at DESC LIMIT 200
             """).fetchall()
-        return [dict(r) for r in requests], [dict(r) for r in agents]
+            granted = self._financial_write_identities(db)
+        effective = []
+        for row in agents:
+            item = dict(row)
+            if item["identity_key"] not in granted:
+                item["tasks_json"] = json.dumps(sorted(set(json.loads(item["tasks_json"])) - {OP380_WRITE}))
+            effective.append(item)
+        return [dict(r) for r in requests], effective
+
+    @staticmethod
+    def _financial_write_identities(db: sqlite3.Connection) -> frozenset[str]:
+        """Identidades cuja última decisão auditada para a gravação financeira é uma concessão."""
+        rows = db.execute("""
+            SELECT pa.identity_key FROM local_agent_permission_audit pa
+            WHERE pa.task=? AND pa.action='grant' AND pa.id=(
+                SELECT MAX(last.id) FROM local_agent_permission_audit last
+                WHERE last.identity_key=pa.identity_key AND last.task=pa.task)
+        """, (OP380_WRITE,)).fetchall()
+        return frozenset(row["identity_key"] for row in rows)
 
     @staticmethod
     def _active_binding(db: sqlite3.Connection, agent_id: str) -> sqlite3.Row | None:
         return db.execute("""
             SELECT COALESCE(p.tasks_json,c.tasks_json) AS tasks_json,
-                   c.token_hash, COALESCE(m.identity_key,b.identity_key) AS identity_key
+                   c.token_hash, COALESCE(m.identity_key,b.identity_key) AS identity_key,
+                   (SELECT pa.action FROM local_agent_permission_audit pa
+                     WHERE pa.identity_key=COALESCE(m.identity_key,b.identity_key) AND pa.task=?
+                     ORDER BY pa.id DESC LIMIT 1) AS op380_write_action
             FROM local_agent_credentials c
             LEFT JOIN local_agent_identity_agents m
                 ON m.agent_id=c.agent_id AND m.revoked_at IS NULL
@@ -1736,11 +1769,16 @@ class LocalAgentRepository:
               AND (m.agent_id IS NOT NULL OR b.agent_id IS NOT NULL)
               AND COALESCE(m.identity_key,b.identity_key) LIKE 'rod/%'
               AND (a.identity_key IS NULL OR a.disabled_at IS NULL)
-        """, (agent_id, utc_text(utc_now()))).fetchone()
+        """, (OP380_WRITE, agent_id, utc_text(utc_now()))).fetchone()
 
     @staticmethod
     def _effective_tasks(row, ceiling: frozenset[str]) -> frozenset[str]:
-        return individual_task_grants(frozenset(json.loads(row["tasks_json"]))) & ceiling
+        tasks = individual_task_grants(frozenset(json.loads(row["tasks_json"]))) & ceiling
+        # A gravação financeira só vale com a última decisão auditada do Access Center igual a
+        # "grant". Registro, pareamento ou perfil herdado nunca a concedem implicitamente.
+        if "op380_write_action" not in row.keys() or row["op380_write_action"] != "grant":
+            tasks -= {OP380_WRITE}
+        return tasks
 
     def permission_state(self, agent_id: str, ceiling: frozenset[str]) -> dict[str, Any] | None:
         with self._connect() as db, db:
@@ -1832,7 +1870,10 @@ class LocalAgentRepository:
             if binding is None or binding["identity_key"] != identity_key:
                 raise LookupError("O agente não pertence à identidade indicada.")
             stored = frozenset(json.loads(binding["tasks_json"]))
-            if (task in individual_task_grants(stored)) == grant:
+            present = task in individual_task_grants(stored)
+            if task == OP380_WRITE and present:
+                present = binding["op380_write_action"] == "grant"
+            if present == grant:
                 return False
             updated = set(stored)
             if grant:
@@ -1884,7 +1925,15 @@ class LocalAgentRepository:
             if row is None:
                 raise LookupError("Identidade Nexus desconhecida.")
             tasks = set(json.loads(row["tasks_json"]))
-            if (task in tasks) == grant:
+            present = task in tasks
+            if task == OP380_WRITE and present:
+                # Escopo herdado sem decisão auditada não conta como concedido.
+                latest = db.execute("""
+                    SELECT action FROM local_agent_permission_audit WHERE identity_key=? AND task=?
+                    ORDER BY id DESC LIMIT 1
+                """, (identity_key, task)).fetchone()
+                present = bool(latest) and latest["action"] == "grant"
+            if present == grant:
                 return False
             if grant:
                 tasks.add(task)
@@ -1931,7 +1980,15 @@ class LocalAgentRepository:
                 LEFT JOIN local_agent_nexus_accounts a ON a.identity_key=p.identity_key
                 GROUP BY p.identity_key ORDER BY p.identity_key
             """).fetchall()
-        return [{**dict(row), "permissions": json.loads(row["tasks_json"])} for row in rows]
+            granted = self._financial_write_identities(db)
+        result = []
+        for row in rows:
+            permissions = json.loads(row["tasks_json"])
+            if row["identity_key"] not in granted:
+                # Escopo herdado sem concessão auditada não é exibido como permissão efetiva.
+                permissions = [task for task in permissions if task != OP380_WRITE]
+            result.append({**dict(row), "tasks_json": json.dumps(permissions), "permissions": permissions})
+        return result
 
     def access_audit(self) -> list[dict[str, Any]]:
         with self._connect() as db:
@@ -2085,7 +2142,8 @@ class LocalAgentRepository:
         supplied = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
         if not secrets.compare_digest(supplied, str(row["token_hash"])):
             return None
-        return frozenset(json.loads(row["tasks_json"]))
+        tasks = frozenset(json.loads(row["tasks_json"]))
+        return tasks if row["op380_write_action"] == "grant" else tasks - {OP380_WRITE}
 
     def agent_access_active(self, agent_id: str) -> bool:
         with self._connect() as db:
@@ -2153,6 +2211,8 @@ class LocalAgentRepository:
         if not all(isinstance(task, str) for task in tasks):
             return None
 
+        if row["op380_write_action"] != "grant":
+            return frozenset(tasks) - {OP380_WRITE}
         return frozenset(tasks)
 
     def bound_agent(self, *, dominio: str, usuario: str) -> str | None:

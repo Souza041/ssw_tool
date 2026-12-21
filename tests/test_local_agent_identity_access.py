@@ -167,3 +167,52 @@ def test_private_production_config_loads_synthetic_pairing(tmp_path, monkeypatch
     settings = load_server_settings()
     assert settings.database_path == db
     assert settings.pairing_enabled and settings.remote_auth_enabled
+
+
+def test_unaudited_financial_scope_is_ineffective_even_before_profile_sync(tmp_path):
+    """Credenciais com o escopo financeiro sem grant auditado não gravam, mesmo sem sincronização."""
+    repo = LocalAgentRepository(tmp_path / "agent.sqlite3")
+    device, token, _ = enrolled(repo)
+    ceiling = frozenset({"system.ping", OP380_TASK, OP380_AUTHORIZE, OP380_WRITE})
+    stale = json.dumps(sorted(ceiling))
+    with repo._transaction(immediate=True) as db:
+        db.execute("UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id=?", (stale, device["agent_id"]))
+        db.execute("UPDATE local_agent_identity_permissions SET tasks_json=? WHERE identity_key=?",
+                   (stale, "rod/alice"))
+    state = repo.permission_state(device["agent_id"], ceiling)
+    assert {OP380_TASK, OP380_AUTHORIZE} <= state["permissions"]
+    assert OP380_WRITE not in state["permissions"]
+    assert OP380_WRITE not in repo.authenticate_dynamic_agent(agent_id=device["agent_id"], token=token)
+    with pytest.raises(RuntimeError, match="permissão"):
+        repo.enqueue(task=OP380_WRITE, payload={}, max_attempts=1, target_agent_id=device["agent_id"],
+                     paired_ceiling=ceiling)
+    assert repo.change_identity_permission(identity_key="rod/alice", actor="admin",
+                                           task=OP380_WRITE, grant=True, ceiling=ceiling)
+    assert OP380_WRITE in repo.permission_state(device["agent_id"], ceiling)["permissions"]
+    assert repo.change_identity_permission(identity_key="rod/alice", actor="admin",
+                                           task=OP380_WRITE, grant=False, ceiling=ceiling)
+    assert OP380_WRITE not in repo.permission_state(device["agent_id"], ceiling)["permissions"]
+
+
+def test_access_center_lists_only_effective_financial_permission(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.sqlite3")
+    device, _, _ = enrolled(repo)
+    ceiling = frozenset({"system.ping", OP380_TASK, OP380_WRITE})
+    stale = json.dumps(sorted(ceiling))
+    with repo._transaction(immediate=True) as db:
+        db.execute("UPDATE local_agent_credentials SET tasks_json=? WHERE agent_id=?", (stale, device["agent_id"]))
+        db.execute("UPDATE local_agent_identity_permissions SET tasks_json=? WHERE identity_key=?",
+                   (stale, "rod/alice"))
+
+    def shown():
+        user = next(u for u in repo.identity_access_overview() if u["identity_key"] == "rod/alice")
+        agent = next(a for a in repo.enrollment_overview()[1] if a["agent_id"] == device["agent_id"])
+        return OP380_WRITE in user["permissions"], OP380_WRITE in json.loads(agent["tasks_json"])
+
+    assert shown() == (False, False)
+    repo.change_identity_permission(identity_key="rod/alice", actor="admin", task=OP380_WRITE,
+                                    grant=True, ceiling=ceiling)
+    assert shown() == (True, True)
+    repo.change_identity_permission(identity_key="rod/alice", actor="admin", task=OP380_WRITE,
+                                    grant=False, ceiling=ceiling)
+    assert shown() == (False, False)

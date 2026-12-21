@@ -103,6 +103,10 @@ $book = Join-Path $env:USERPROFILE 'Downloads/ROD - Orçamento 2027 - Unidades v
 
 O comando lê as seis abas originais, verifica a soma de cada mês e valida o corpo de todas as páginas. CWB usa a grade histórica capturada. MTZ, JOI, GRU, POA e FRT usam grades sintéticas, pois não há capturas locais dessas unidades.
 
+## Atualização 0.2.21 · lançamento integral
+
+O bloqueio de acréscimos em páginas distintas foi removido. O `sendXML` original percorre todos os registros do XML `srxml` ao montar `act`; `fillTable2(page)` só recria os inputs da página visível (`rpp=100`). Assim, um operador que edita a primeira e a segunda página e aciona Gravar envia um único POST com a grade inteira. O Nexus reproduz esse fluxo: um POST por unidade, células inalteradas com o texto devolvido pelo SSW, campos anônimos da última página editada e totais recalculados com Decimal. O Nexus não divide o envio, mas não presume atomicidade no servidor: a reconsulta integral decide o estado, aplicação parcial fica `DIVERGENTE`, a reserva por orçamento permanece e não há reenvio automático. A idempotência por importação continua impedindo uma nova soma da mesma planilha. A validação offline da planilha original executa o ciclo completo nas seis unidades (todas ocupam as duas páginas). O teste mínimo no SSW real está em `docs/release-0.2.21-op380-integral.md`.
+
 ## Atualização 0.2.20 · gravação financeira
 
 A homologação controlada CWB/2030 descrita abaixo encerrou a tentativa do evento 5089. O evento 5091 foi alterado manualmente pelo operador e foi excluído da comparação automatizada somente mediante declaração documentada; não representa lançamento do Nexus. A gravação no Nexus agora exige `ssw.manual.op380.write` nas allowlists da VPS e do agente, concessão explícita no Access Center, confirmação anterior da prévia e uma segunda autorização digitada por unidade. Não há concessão automática do escopo financeiro. O agente 0.2.19 segue apto às outras tarefas, mas não anuncia a capacidade de gravação.

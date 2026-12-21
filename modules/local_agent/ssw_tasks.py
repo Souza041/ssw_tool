@@ -19,7 +19,7 @@ from modules.local_agent.executor import ExecutionContext, HandlerRegistry
 
 from modules.local_agent.config import (
     GCE_MAX_REPORT_BYTES, GCE_PIPELINE_TASK, GCE_QUERY_TASK, MANUAL_ARTIFACT_KIND,
-    MANUAL_SSW_TASKS, MANUAL_WORKBOOK_MAX_BYTES, OP380_WRITE,
+    MANUAL_SSW_TASKS, MANUAL_WORKBOOK_MAX_BYTES, OP380_WRITE, OP380_WRITE_MAX_PAYLOAD_BYTES,
 )
 
 TASK_DOCUMENTOS = GCE_PIPELINE_TASK
@@ -96,6 +96,8 @@ def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload.get("preview"), str) or not re.fullmatch(r"[0-9a-f]{64}", payload["preview"]):
             raise ValueError("Prévia financeira inválida.")
         before, expected = checked_grid(payload.get("before")), checked_grid(payload.get("expected"))
+        if len(json.dumps([before, expected], ensure_ascii=False, separators=(",", ":")).encode()) > OP380_WRITE_MAX_PAYLOAD_BYTES:
+            raise ValueError("Grade financeira OP380 acima do limite próprio da gravação.")
         if (before["year"] != f"{int(year) % 100:02d}" or before["budget"] != expected["budget"]
                 or before["branch"] != expected["branch"] or before["year"] != expected["year"]
                 or [(r[0], r[14]) for r in before["rows"]] != [(r[0], r[14]) for r in expected["rows"]]

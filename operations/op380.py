@@ -116,7 +116,10 @@ def import_workbook(raw, year):
                     if not match:
                         continue
                     unit, declared = match.groups()
-                    if unit not in UNITS or int(declared) != year or unit in units:
+                    if int(declared) != year:
+                        # Somente a aba do exercício selecionado alimenta a unidade.
+                        continue
+                    if unit not in UNITS or unit in units:
                         raise ValueError("Aba operacional com unidade, exercício ou nome duplicado inválido.")
                     if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 256:
                         raise ValueError("Dimensão da aba operacional excede o limite.")
@@ -273,6 +276,12 @@ def simulation(records, grid):
                             "expected": str(after) if after is not None else None})
     exclusive.extend({"source": "SSW", "event": row[0], "description": row[1], "months": row[2:14]}
                      for row in grid["rows"] if row[0] not in records)
+    edited = {change["event"] for change in details if change["before"] is not None}
+    for row in grid["rows"]:
+        if row[0] in edited and any(row[2:14]) and not all(row[2:14]):
+            # A materialização observada no SSW cobre eventos antes vazios. Aqui a conferência
+            # pós-gravação continua estrita e bloqueia qualquer zero não previsto.
+            warnings.append(f"Evento {row[0]} tem meses vazios e preenchidos; confira a reconsulta após gravar.")
     return {"before": grid, "expected": expected, "changes": details, "errors": sorted(set(errors)),
             "warnings": warnings, "exclusive": exclusive}
 
@@ -381,6 +390,60 @@ def verify_financial_payload(grid, payload, page):
         raise ValueError("Campos renderizados divergentes no formulário OP380.")
 
 
+def prepare_write(before, expected, totals, nonce):
+    """Monta o único POST de gravação da unidade, inclusive com acréscimos em várias páginas.
+
+    O ``sendXML`` original serializa em ``act`` o XML inteiro da grade, independentemente da
+    página exibida (``rpp=100`` só limita os inputs recriados por ``fillTable2``). Por isso
+    acréscimos distribuídos em páginas distintas seguem em um único envio, como faria o
+    operador que edita as páginas e aciona Gravar uma vez. O Nexus não presume que o SSW aplique o
+    corpo de forma atômica: a reconsulta integral classifica aplicação parcial como DIVERGENTE e a
+    reserva impede qualquer reenvio automático.
+    Células inalteradas seguem exatamente como o SSW as devolveu; somente as editadas são
+    formatadas como o ``CurrencyEditControl``. Os campos anônimos refletem a última página
+    editada e os totais dos meses alterados são recalculados sobre a grade completa.
+    """
+    checked_grid(before)
+    checked_grid(expected)
+    if (before["budget"], before["year"], before["branch"]) != (expected["budget"], expected["year"], expected["branch"]):
+        raise ValueError("Identidade orçamentária divergente na prévia financeira.")
+    if [(row[0], row[14]) for row in before["rows"]] != [(row[0], row[14]) for row in expected["rows"]]:
+        raise ValueError("A prévia financeira não preserva eventos e SEQ da grade.")
+    rows, changed = [], []
+    for position, (old, new) in enumerate(zip(before["rows"], expected["rows"], strict=True)):
+        if old[1] != new[1]:
+            raise ValueError("A prévia financeira altera a descrição de um evento.")
+        row = old.copy()
+        for index in range(2, 14):
+            previous, target = amount(old[index]), amount(new[index])
+            if target < previous:
+                raise ValueError("A prévia financeira não contém apenas acréscimos válidos.")
+            if target != previous:
+                row[index] = _group_money(target)
+                changed.append((position, index))
+        rows.append(row)
+    if not changed:
+        raise ValueError("A prévia financeira não contém apenas acréscimos válidos.")
+    proposed = {**before, "rows": rows}
+    pages = sorted({position // FORM_PAGE_SIZE for position, _ in changed})
+    page = pages[-1]
+    months = {MONTHS[index - 2] for _, index in changed}
+    payload = encode_captured_form(captured_form(proposed, nonce, initial_totals=totals,
+                                                recalculated=months, page=page))
+    verify_financial_payload(proposed, payload, page)
+    # Conferência independente: cada célula do act decodificado é a anterior mais o acréscimo autorizado.
+    sent = parse_qsl(payload.decode("ascii"), keep_blank_values=True, strict_parsing=True)[0][1].split("|")[1:]
+    for old, new, line in zip(before["rows"], expected["rows"], sent, strict=True):
+        cells = line.split("@")
+        if cells[0] != old[14] or any(
+            (cells[i - 1] != old[i]) if amount(old[i]) == amount(new[i]) else amount(cells[i - 1]) != amount(new[i])
+            for i in range(2, 14)
+        ):
+            raise ValueError("Grade serializada diverge da prévia autorizada.")
+    return proposed, payload, {"op380_pages": [p + 1 for p in pages], "op380_rendered_page": page + 1,
+                               "op380_changed_cells": len(changed)}
+
+
 def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda: None):
     """Reconsulta e envia uma única vez; resultado incerto nunca repete o POST."""
     checked_grid(before)
@@ -392,25 +455,10 @@ def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda
     ):
         return {"op380_write_state": "SIMULACAO_EXPIRADA", "op380_grid": current,
                 "op380_post_attempted": False}
-    proposed = {**expected, "rows": [
-        [*row[:2], *(_group_money(amount(value)) if value else "" for value in row[2:14]), row[14]]
-        for row in expected["rows"]
-    ]}
-    changed = [(position, index) for position, (old, new) in enumerate(zip(before["rows"], proposed["rows"], strict=True))
-               for index in range(2, 14) if amount(old[index]) != amount(new[index])]
-    if (not changed or any(amount(proposed["rows"][p][i]) < amount(before["rows"][p][i]) for p, i in changed)
-            or [(row[0], row[14]) for row in before["rows"]] !=
-               [(row[0], row[14]) for row in proposed["rows"]]):
-        raise ValueError("A prévia financeira não contém apenas acréscimos válidos.")
-    if len({position // FORM_PAGE_SIZE for position, _ in changed}) != 1:
-        raise ValueError("Acréscimos em páginas distintas exigem conferência antes da gravação.")
-    page = changed[0][0] // FORM_PAGE_SIZE
-    months = {MONTHS[index - 2] for _, index in changed}
-    payload = encode_captured_form(captured_form(proposed, dummy(), initial_totals=totals,
-                                                recalculated=months, page=page))
-    verify_financial_payload(proposed, payload, page)
+    # Usa a representação textual recém-consultada: o SSW recebe de volta exatamente o que devolveu.
+    proposed, payload, layout = prepare_write(current, expected, totals, dummy())
     check_cancel()
-    proof = {"op380_payload_sha256": sha256(payload).hexdigest(), "op380_post_attempted": True}
+    proof = {"op380_payload_sha256": sha256(payload).hexdigest(), "op380_post_attempted": True, **layout}
     try:
         response = client.session.post(f"{client.base_url}/bin/ssw1155", data=payload,
                                        timeout=client.timeout, allow_redirects=False)

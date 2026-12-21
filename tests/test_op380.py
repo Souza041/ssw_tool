@@ -754,3 +754,175 @@ def test_agent_dispatch_uses_bound_transport_and_only_read(monkeypatch):
     acquire.assert_called_once_with(domain="ROD", user="operador", session_binding="y" * 32)
     assert read.call_args.args[0].session is transport
     transport.acquire_operation.return_value.release.assert_called_once()
+
+
+def long_grid(count=150):
+    rows = [[str(7000 + i), f"Evento {i}", ",00" if i % 3 == 0 else "", *([""] * 11), str(7000 + i)]
+            for i in range(count)]
+    rows[1][2:14] = ["1234,56", *([",00"] * 11)]
+    return {"budget": "44", "branch": "2", "year": "27", "rows": rows}
+
+
+def totals_of(data):
+    return [format(sum(Decimal(protocol_amount(row[i])) for row in data["rows"]), ".2f").replace(".", ",")
+            for i in range(2, 14)]
+
+
+def protocol_amount(value):
+    from operations.op380 import amount
+    return amount(value)
+
+
+def test_multi_page_additions_are_one_post_with_full_grid_and_last_page_inputs(monkeypatch):
+    from unittest.mock import Mock
+    from urllib.parse import parse_qsl
+    from operations import op380 as protocol
+    before = long_grid()
+    records = {"7001": ["Evento 1", "1000.00", *(["0.00"] * 11)],
+               "7120": ["Evento 120", "0.00", "2.50", *(["0.00"] * 10)],
+               "7149": ["Evento 149", *(["0.01"] * 12)]}
+    preview = simulation(records, before)
+    assert not preview["errors"]
+    expected = preview["expected"]
+    after = expected_after_save(before, expected)
+    readings = iter([(before, totals_of(before)), (after, totals_of(after))])
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: next(readings))
+    client = Mock(base_url="https://example.invalid", timeout=20)
+    client.session.post.return_value.status_code = 200
+    result = protocol.write_unit_once(client, "CWB", 2027, before, expected)
+    assert result["op380_write_state"] == "CONFIRMADA"
+    assert result["op380_pages"] == [1, 2] and result["op380_rendered_page"] == 2
+    assert client.session.post.call_count == 1
+    body = client.session.post.call_args.kwargs["data"]
+    fields = parse_qsl(body.decode("ascii"), keep_blank_values=True)
+    sent = {line.split("@")[0]: line.split("@")[1:] for line in fields[0][1].split("|")[1:]}
+    assert len(sent) == 150
+    assert sent["7001"][0] == "2.234,56" and sent["7001"][1:] == [",00"] * 11  # inalteradas: texto do SSW
+    assert sent["7120"][:2] == [",00", "2,50"] and sent["7149"] == ["0,01"] * 12
+    assert sent["7000"][0] == ",00" and sent["7002"] == [""] * 12
+    totals = dict(fields[1:13])
+    assert totals["tot_jan"] == "2234,57" and totals["tot_fev"] == "2,51"
+    assert totals["tot_mar"] == "0,01"
+    anonymous = [value for name, value in fields[13:-4]]
+    # Página 2 (linhas 100-149): só células preenchidas, na ordem renderizada.
+    assert anonymous == ["0,00"] * 6 + ["0,00", "2,50"] + ["0,00"] * 9 + ["0,01"] * 12
+    # O mesmo pacote sem a última página falha a conferência independente do act.
+    with pytest.raises(ValueError):
+        protocol.verify_financial_payload(after, body, 0)
+
+
+def test_multi_page_divergence_is_never_masked(monkeypatch):
+    from unittest.mock import Mock
+    from operations import op380 as protocol
+    before = long_grid()
+    expected = simulation({"7001": ["Evento 1", "1.00", *(["0.00"] * 11)],
+                           "7120": ["Evento 120", "1.00", *(["0.00"] * 11)]}, before)["expected"]
+    partial = expected_after_save(before, expected)
+    partial["rows"][120] = before["rows"][120].copy()  # SSW gravou só a primeira página
+    readings = iter([(before, totals_of(before)), (partial, totals_of(partial))])
+    monkeypatch.setattr(protocol, "consult", lambda *args, **kwargs: next(readings))
+    client = Mock(base_url="https://example.invalid", timeout=20)
+    client.session.post.return_value.status_code = 200
+    assert protocol.write_unit_once(client, "CWB", 2027, before, expected)["op380_write_state"] == "DIVERGENTE"
+    assert client.session.post.call_count == 1
+
+
+def test_prepare_write_rejects_reductions_identity_and_description_drift():
+    from operations.op380 import prepare_write
+    before = long_grid()
+    expected = simulation({"7001": ["Evento 1", "1.00", *(["0.00"] * 11)]}, before)["expected"]
+    totals = totals_of(before)
+    for mutate in (lambda g: g["rows"][1].__setitem__(2, "1,00"),
+                   lambda g: g["rows"][5].__setitem__(1, "Outro"),
+                   lambda g: g.__setitem__("budget", "45")):
+        changed = deepcopy(expected)
+        mutate(changed)
+        with pytest.raises(ValueError):
+            prepare_write(before, changed, totals, "1")
+    with pytest.raises(ValueError):
+        prepare_write(before, deepcopy(before), totals, "1")
+
+
+def multi_page_run(tmp_path):
+    repo = LocalAgentRepository(tmp_path / "agent.db")
+    runs = BudgetRuns(repo)
+    records = {"7001": ["Evento 1", "1.00", *(["0.00"] * 11)], "7120": ["Evento 120", "1.00", *(["0.00"] * 11)]}
+    run = runs.create("rod/operador", "ROD", 2027, "f" * 64, {"CWB": {"records": records, "errors": []}})
+    runs.queue(run, "CWB", "rod/operador", "agent", lambda year, key: "job")
+    runs.sync(runs.get(run, "rod/operador"),
+              lambda unit: {"status": "SUCCEEDED", "result": {"op380_grid": long_grid()}})
+    step = runs.get(run, "rod/operador")["units"][0]
+    runs.authorize(run, "CWB", "rod/operador", step["preview"])
+    return repo, runs, run, step
+
+
+def test_multi_page_preview_queues_single_write_job(tmp_path):
+    repo, runs, run, step = multi_page_run(tmp_path)
+    jobs = []
+    assert runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"],
+                            lambda payload, key: jobs.append((payload, key)) or "write-job",
+                            max_payload_bytes=65536, max_result_bytes=65536) == "write-job"
+    assert len(jobs) == 1 and jobs[0][1] == f"op380-write:{run}:CWB"
+    assert runs.get(run, "rod/operador")["units"][0]["state"] == "AGUARDANDO_GRAVACAO"
+
+
+def test_undersized_queue_limits_fail_before_reservation(tmp_path):
+    repo, runs, run, step = multi_page_run(tmp_path)
+    for limits in ({"max_payload_bytes": 4096}, {"max_result_bytes": 4096}):
+        with pytest.raises(ValueError, match="insuficiente"):
+            runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"],
+                             lambda payload, key: pytest.fail("Enfileirado acima do limite"), **limits)
+    with repo._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM op380_reservations").fetchone()[0] == 0
+    assert runs.get(run, "rod/operador")["units"][0]["state"] == "AUTORIZADA"
+    assert runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"], lambda payload, key: "job",
+                            max_payload_bytes=65536, max_result_bytes=65536) == "job"
+
+
+def test_write_payload_has_own_size_ceiling():
+    from modules.local_agent.config import OP380_WRITE_MAX_PAYLOAD_BYTES
+    identity = dict(dominio="ROD", usuario="operador", unidade="CWB", session_binding="z" * 32)
+    rows = [[str(10000 + i), "D" * 240, *(["999999999,99"] * 12), str(10000 + i)] for i in range(2000)]
+    before = {"budget": "44", "branch": "2", "year": "27", "rows": rows}
+    expected = deepcopy(before)
+    expected["rows"][0][2] = "1000000000,00"
+    payload = {**identity, "unidade_relatorio": "CWB", "ano": "2027", "run": "a" * 32,
+               "preview": "b" * 64, "before": before, "expected": expected}
+    assert OP380_WRITE_MAX_PAYLOAD_BYTES == 512 * 1024
+    with pytest.raises(ValueError, match="limite próprio"):
+        validate_ssw_payload(OP380_WRITE, payload)
+
+
+def test_only_selected_year_tab_feeds_each_unit():
+    book = Workbook()
+    book.remove(book.active)
+    for year, value in ((2026, 99), (2027, 1.5), (2028, 77)):
+        sheet = book.create_sheet(f"CWB Orç {year}")
+        sheet.append([None] * 9 + ["CWB"])
+        sheet.append(["EVENTO", "DESCRIÇÃO DO EVENTO", *[f"{m}/{year % 100} PREV." for m in MONTHS]])
+        sheet.append([5701, "Evento", value, *([0] * 11)])
+    out = BytesIO()
+    book.save(out)
+    _, units = import_workbook(out.getvalue(), 2027)
+    assert list(units) == ["CWB"] and units["CWB"]["records"]["5701"][1] == "1.50"
+    with pytest.raises(ValueError, match="Nenhuma aba"):
+        import_workbook(out.getvalue(), 2029)
+
+
+def test_partially_filled_edited_event_is_flagged():
+    before = grid()
+    before["rows"][0][3] = ""
+    before["rows"][0][4] = "5,00"
+    result = simulation({"5701": ["Evento", "1.00", *(["0.00"] * 11)]}, before)
+    assert any("meses vazios e preenchidos" in warning for warning in result["warnings"])
+
+
+def test_multi_page_write_requires_agent_0221_before_reservation(tmp_path):
+    repo, runs, run, step = multi_page_run(tmp_path)
+    with pytest.raises(ValueError, match="0.2.21"):
+        runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"],
+                         lambda payload, key: pytest.fail("Enfileirado para agente antigo"), agent_version="0.2.20")
+    with repo._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM op380_reservations").fetchone()[0] == 0
+    assert runs.queue_write(run, "CWB", "rod/operador", "agent", step["preview"], lambda payload, key: "job",
+                            agent_version="0.2.21") == "job"

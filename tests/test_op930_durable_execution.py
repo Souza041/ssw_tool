@@ -339,3 +339,15 @@ def test_http_407_blocks_op930_without_reconciliation(tmp_path):
     lease._heartbeat_loop()
     assert context.cancelled() and not lease.authorized.is_set()
     assert workspace.get("status") == "bloqueado"
+
+
+@pytest.mark.parametrize("version,durable", [
+    ("0.2.19", False), ("0.2.20", True), ("0.2.21", True), ("0.2.100", True), ("0.3.0", True),
+    ("1.0.0", True), ("0.10.0", True), ("0.1.99", False), ("0.2.21-rc1", False), ("", False),
+])
+def test_op930_durable_lease_covers_future_versions(tmp_path, version, durable):
+    repo, job_id, _ = _leased_job(tmp_path, version=version)
+    later = START + timedelta(seconds=600)
+    repo.poll(agent_id=AGENT, capabilities={TASK}, lease_seconds=120, agent_version=version,
+              now=later, idle_refresh_seconds=0)
+    assert (repo.get_job(job_id)["status"] == "LEASED") is durable

@@ -39,6 +39,7 @@ def access(request, scope=TASK):
         raise HTTPException(403, "Permissão OP380 indisponível para este perfil.")
     request.state.op380_can_authorize = OP380_AUTHORIZE in state["permissions"]
     request.state.op380_can_write = OP380_WRITE in state["permissions"]
+    request.state.op380_agent_version = state.get("version") or "0"
     return client, f"{client.dominio.casefold()}/{client.usuario.casefold()}", BudgetRuns(repo)
 
 
@@ -234,12 +235,15 @@ def authorize_write(request: Request, run: str, csrf: str = Form(...), unit: str
     if confirmacao != f"GRAVAR {unit}":
         raise HTTPException(422, "Digite GRAVAR e a sigla da unidade para autorizar a gravação.")
     owned(runs, run, owner)
+    settings = load_server_settings()
     try:
         runs.queue_write(run, unit, owner, client.agent_id, preview,
                          lambda payload, key: enqueue_ssw_task(
                              OP380_WRITE, {**client.identity_payload(), **payload},
                              idempotency_key=key, concurrency_key=f"ssw.session:{client.session_binding}",
-                             target_agent_id=client.agent_id, priority=40))
+                             target_agent_id=client.agent_id, priority=40),
+                         max_payload_bytes=settings.max_payload_bytes, max_result_bytes=settings.max_result_bytes,
+                         agent_version=getattr(request.state, "op380_agent_version", None))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(409, str(exc)) from None
     return RedirectResponse(f"/op380/{run}", status_code=303)
