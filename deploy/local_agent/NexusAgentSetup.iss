@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.19"
+  #define MyAppVersion "0.2.20"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "."

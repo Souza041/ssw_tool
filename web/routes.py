@@ -762,7 +762,7 @@ def job_stream(request: Request, job_id: str):
                 mensagem = job.logs.get()
                 yield f"data: {json.dumps({'type': 'log', 'message': mensagem})}\n\n"
 
-                yield f"data: {json.dumps({'type': 'progress', 'progress': job.progress, 'total': job.total, 'started_at': job.started_at, 'server_now': datetime.now().astimezone().isoformat()})}\n\n"
+                yield f"data: {json.dumps({'type': 'progress', 'progress': job.progress, 'total': job.total, 'started_at': job.started_at, 'server_now': datetime.now().astimezone().isoformat(), 'connection_state': job.connection_state})}\n\n"
 
             if job.status == "done":
                 payload = {

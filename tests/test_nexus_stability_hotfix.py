@@ -120,15 +120,26 @@ def test_claim_diagnostics_do_not_log_secrets(caplog):
     assert "hidden-secret" not in caplog.text and "private-token" not in caplog.text
 
 
-def test_transient_log_batch_does_not_abort_op930(caplog):
+def test_transient_log_batch_does_not_abort_op930(caplog, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     job_id = "11111111-1111-1111-1111-111111111111"
     results = []
+    log_calls = []
+
+    def logs(*_):
+        log_calls.append(True)
+        if len(log_calls) == 1:
+            raise executor.AgentProtocolError("secret", status=500)
+
     client = SimpleNamespace(
         claim=lambda _: {"job": {"id": job_id, "payload": {}, "task": executor.OP930_TASK, "lease_token": "private"}},
+        settings=SimpleNamespace(agent_id="windows-test"),
+        session=SimpleNamespace(close=lambda: None),
         heartbeat=lambda *_: {},
-        logs=lambda *_: (_ for _ in ()).throw(executor.AgentProtocolError("secret", status=500)),
+        logs=logs,
         complete=lambda *_a, **kw: results.append(kw) or {"status": "SUCCEEDED"},
     )
+    client.independent = lambda: client
     registry = executor.HandlerRegistry()
 
     def handler(_payload, context):

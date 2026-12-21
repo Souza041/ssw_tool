@@ -101,10 +101,15 @@ class HeartbeatRequest(LeaseRequest):
     progress_total: int = Field(default=0, ge=0)
 
 
+class OP930ReconcileRequest(LeaseRequest):
+    session_binding: str = Field(pattern=r"^[A-Za-z0-9_-]{32,128}$")
+
+
 class LogEntry(BaseModel):
     level: str = Field(default="INFO", max_length=10)
     message: str = Field(min_length=1)
     event_at: datetime | None = None
+    event_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
 
 
 class LogsRequest(LeaseRequest):
@@ -491,6 +496,24 @@ def heartbeat(
         progress_current=body.progress_current,
         progress_total=body.progress_total,
     ))
+
+
+@router.post("/api/local-agent/v1/op930-reconcile")
+def op930_reconcile(
+    body: OP930ReconcileRequest,
+    x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
+    authorization: str = Header("", alias="Authorization"),
+):
+    # Exige autenticação e grant ATUAIS: o fallback de lease anterior aceita
+    # agentes cujo grant foi removido e por isso não cabe nesta rota.
+    settings, repository, agent_id, tasks = _agent_context(x_nexus_agent_id, authorization)
+    if "ssw.manual.incidentes_op930" not in tasks:
+        raise HTTPException(403, "OP930 não autorizada para este agente.")
+    result = _lease_error(lambda: repository.reconcile_op930(
+        job_id=body.job_id, agent_id=agent_id, lease_token=body.lease_token,
+        session_binding=body.session_binding, lease_seconds=settings.lease_seconds,
+    ))
+    return {**result, "lease_seconds": settings.lease_seconds}
 
 
 @router.post("/api/local-agent/v1/logs")

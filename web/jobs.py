@@ -48,6 +48,7 @@ class Job:
     finished_at: str | None = None
     result_dir: Path | None = None
     result_expires_at: float = 0
+    connection_state: str = "Aguardando agente"
 
 
 class MonitoringDetached(RuntimeError):
@@ -220,7 +221,7 @@ async def manual_workbook(upload):
 
 
 def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
-    from datetime import datetime
+    from datetime import datetime, timedelta
     from modules.local_agent.config import MANUAL_SSW_QUEUE_SECONDS, load_server_settings
     from modules.local_agent.repository import LocalAgentRepository, utc_now
 
@@ -242,6 +243,12 @@ def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
         job.started_at = remote.get("started_at") or remote.get("created_at")
         job.finished_at = remote.get("finished_at")
         status = remote["status"]
+        if (task == "ssw.manual.incidentes_op930" and status == "LEASED"
+                and remote.get("started_at")
+                and utc_now() - datetime.fromisoformat(remote["started_at"])
+                >= timedelta(seconds=repo._op930_ceiling())):
+            repo.expire_op930_if_due(remote_id)
+            continue
         if status == "SUCCEEDED":
             return _receive_manual_result(job, repo, remote, agent_id, lg=lg)
         if status in {"FAILED", "CANCELLED"}:
@@ -252,7 +259,22 @@ def await_manual_ssw(job, task, remote_id, agent_id, *, lg=False):
                 raise RuntimeError("Sessão SSW expirada. Entre novamente no Nexus.")
             raise RuntimeError("A execução falhou ou foi cancelada no agente. Verifique o resultado antes de repetir.")
         if status == "LEASED" and datetime.fromisoformat(remote["lease_expires_at"]) < utc_now():
+            if task == "ssw.manual.incidentes_op930":
+                job.connection_state = "Pausado: aguardando reconciliação do lease"
+                time.sleep(1)
+                continue
             raise RuntimeError("O agente perdeu a conexão. O resultado pode ser incerto. Verifique o SSW antes de repetir.")
+        if task == "ssw.manual.incidentes_op930":
+            if status == "LEASED":
+                last_confirmed = datetime.fromisoformat(remote.get("updated_at") or utc_now().isoformat())
+                if utc_now() - last_confirmed > timedelta(seconds=25):
+                    job.connection_state = "Reconectando"
+                elif job.connection_state.startswith("Pausado"):
+                    job.connection_state = "Retomando"
+                else:
+                    job.connection_state = "Executando"
+            else:
+                job.connection_state = "Aguardando agente"
         if status == "QUEUED" and time.monotonic() >= queue_deadline:
             repo.request_cancel(remote_id)
             raise RuntimeError("O agente não iniciou a tarefa. Confira a conexão e as permissões.")

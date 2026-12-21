@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -34,6 +35,7 @@ _schema_lock = threading.Lock()
 _writer_locks_guard = threading.Lock()
 _writer_locks: dict[Path, threading.Lock] = {}
 _writer_owners: dict[Path, tuple[str, float]] = {}
+request_id_context: ContextVar[str] = ContextVar("nexus_request_id", default="-")
 
 
 @contextmanager
@@ -46,8 +48,8 @@ def _writer_slot(path: Path, operation: str = "initialize"):
         exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
         with _writer_locks_guard:
             owner, since = _writer_owners.get(key, ("unknown", time.monotonic()))
-        logger.warning("SQLite Local Agent ocupado etapa=writer_slot codigo=5 janela_s=%s operacao=%s titular=%s titular_s=%.3f",
-                       _LOCK_WINDOW, operation, owner, time.monotonic() - since)
+        logger.warning("SQLite Local Agent ocupado requisicao=%s etapa=writer_slot codigo=5 janela_s=%s operacao=%s titular=%s titular_s=%.3f",
+                       request_id_context.get(), _LOCK_WINDOW, operation, owner, time.monotonic() - since)
         raise exc
     started = time.monotonic()
     with _writer_locks_guard:
@@ -60,7 +62,8 @@ def _writer_slot(path: Path, operation: str = "initialize"):
             _writer_owners.pop(key, None)
         lock.release()
         if elapsed >= 0.5:
-            logger.warning("SQLite Local Agent escrita lenta operacao=%s duracao_s=%.3f", operation, elapsed)
+            logger.warning("SQLite Local Agent escrita lenta requisicao=%s operacao=%s duracao_s=%.3f",
+                           request_id_context.get(), operation, elapsed)
 
 _initialized_databases: dict[Path, tuple[int, int]] = {}
 _LOCK_WINDOW = 4.0
@@ -183,9 +186,9 @@ class LocalAgentRepository:
                 ended = time.monotonic()
                 if commit_end != acquired and ended - started >= 0.5:
                     logger.warning(
-                        "SQLite Local Agent fases operacao=%s espera_s=%.3f conexao_s=%.3f "
+                        "SQLite Local Agent fases requisicao=%s operacao=%s espera_s=%.3f conexao_s=%.3f "
                         "begin_s=%.3f corpo_s=%.3f commit_s=%.3f fechamento_s=%.3f",
-                        operation, acquired-started, configured-acquired, begun-configured,
+                        request_id_context.get(), operation, acquired-started, configured-acquired, begun-configured,
                         body_end-begun, commit_end-body_end, ended-commit_end,
                     )
 
@@ -433,6 +436,10 @@ class LocalAgentRepository:
             log_columns = {row["name"] for row in db.execute("PRAGMA table_info(local_agent_logs)")}
             if "event_at" not in log_columns:
                 db.execute("ALTER TABLE local_agent_logs ADD COLUMN event_at TEXT")
+            if "event_id" not in log_columns:
+                db.execute("ALTER TABLE local_agent_logs ADD COLUMN event_id TEXT")
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_local_agent_logs_event
+                          ON local_agent_logs(job_id, event_id) WHERE event_id IS NOT NULL""")
             db.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_local_agent_jobs_idempotency
                 ON local_agent_jobs(idempotency_key)
@@ -822,6 +829,10 @@ class LocalAgentRepository:
             WHERE current_job_id IN (
                 SELECT id FROM local_agent_jobs
                 WHERE status='LEASED' AND lease_expires_at < ?
+                  AND (task != 'ssw.manual.incidentes_op930' OR NOT EXISTS (
+                      SELECT 1 FROM local_agent_agents a
+                      WHERE a.agent_id=local_agent_jobs.agent_id AND a.agent_version='0.2.20'
+                  ))
             )
         """, (now_text,))
         db.execute("""
@@ -843,7 +854,112 @@ class LocalAgentRepository:
                 agent_id = NULL, lease_token = NULL, lease_expires_at = NULL,
                 updated_at = ?
             WHERE status = 'LEASED' AND lease_expires_at < ?
+              AND (task != 'ssw.manual.incidentes_op930' OR NOT EXISTS (
+                  SELECT 1 FROM local_agent_agents a
+                  WHERE a.agent_id=local_agent_jobs.agent_id AND a.agent_version='0.2.20'
+              ))
         """, (now_text, now_text, now_text))
+
+        # OP930 mantém o vínculo exclusivo enquanto a comunicação é incerta.
+        # Só o mesmo agente pode reconciliar o lease; o teto operacional encerra
+        # definitivamente jobs abandonados sem colocá-los na fila de outro agente.
+        ceiling = self._op930_ceiling()
+        cutoff = utc_text(datetime.fromisoformat(now_text) - timedelta(seconds=ceiling))
+        db.execute("""
+            UPDATE local_agent_agents SET current_job_id=NULL
+            WHERE current_job_id IN (
+                SELECT id FROM local_agent_jobs
+                WHERE task='ssw.manual.incidentes_op930' AND status='LEASED'
+                  AND started_at < ?
+            )
+        """, (cutoff,))
+        db.execute("""
+            UPDATE local_agent_jobs
+            SET status=CASE WHEN cancellation_requested=1 THEN 'CANCELLED' ELSE 'FAILED' END,
+                finished_at=?, updated_at=?, lease_token=NULL, lease_expires_at=NULL,
+                error_message='Prazo operacional OP930 encerrado.'
+            WHERE task='ssw.manual.incidentes_op930' AND status='LEASED'
+              AND started_at < ?
+        """, (now_text, now_text, cutoff))
+
+    @staticmethod
+    def _op930_ceiling() -> int:
+        try:
+            configured = int(os.getenv("NEXUS_OP930_MAX_SECONDS", "43200"))
+        except ValueError:
+            configured = 43200
+        return max(3600, min(configured, 86400))
+
+    def reconcile_op930(self, *, job_id: str, agent_id: str, lease_token: str,
+                        session_binding: str, lease_seconds: int,
+                        now: datetime | None = None) -> dict[str, Any]:
+        """Renova um lease OP930 incerto com fencing do token anterior."""
+        current = now or utc_now()
+        timestamp = utc_text(current)
+        with self._transaction(immediate=True) as db:
+            row = db.execute("""
+                SELECT task, status, agent_id, target_agent_id, lease_token,
+                       lease_expires_at, cancellation_requested, started_at,
+                       payload_json, concurrency_key
+                FROM local_agent_jobs WHERE id=?
+            """, (job_id,)).fetchone()
+            if (row is None or row["task"] != "ssw.manual.incidentes_op930"
+                    or row["status"] != "LEASED" or row["agent_id"] != agent_id
+                    or row["target_agent_id"] != agent_id
+                    or row["cancellation_requested"]
+                    or not row["lease_token"]
+                    or not secrets.compare_digest(row["lease_token"], lease_token)
+                    or not row["started_at"]
+                    or current - datetime.fromisoformat(row["started_at"])
+                    >= timedelta(seconds=self._op930_ceiling())):
+                raise LookupError("OP930 sem autorização vigente para reconciliação.")
+            payload = decoded_object(row["payload_json"])
+            if not session_binding or not secrets.compare_digest(
+                str(payload.get("session_binding") or ""), session_binding
+            ):
+                raise LookupError("Sessão SSW divergente na reconciliação OP930.")
+            if row["concurrency_key"] and db.execute("""
+                SELECT 1 FROM local_agent_jobs WHERE id!=? AND status='LEASED'
+                  AND concurrency_key=? LIMIT 1
+            """, (job_id, row["concurrency_key"])).fetchone():
+                raise LookupError("Outra execução ocupa o mesmo escopo.")
+            # Rotacionar também um lease ainda válido permite que um processo
+            # reiniciado invalide qualquer worker anterior do mesmo agente.
+            rotated = row["lease_expires_at"] < timestamp
+            next_token = secrets.token_urlsafe(32)
+            expires = utc_text(current + timedelta(seconds=lease_seconds))
+            updated = db.execute("""
+                UPDATE local_agent_jobs SET lease_token=?, lease_expires_at=?, updated_at=?
+                WHERE id=? AND status='LEASED' AND agent_id=? AND lease_token=?
+                  AND cancellation_requested=0
+            """, (next_token, expires, timestamp, job_id, agent_id, lease_token))
+            if updated.rowcount != 1:
+                raise LookupError("Lease OP930 substituído.")
+            db.execute("UPDATE local_agent_agents SET current_job_id=?, last_seen_at=? WHERE agent_id=?",
+                       (job_id, timestamp, agent_id))
+            return {"lease_token": next_token, "lease_expires_at": expires,
+                    "rotated": rotated, "cancellation_requested": False}
+
+    def expire_op930_if_due(self, job_id: str, *, now: datetime | None = None) -> bool:
+        current = now or utc_now()
+        timestamp = utc_text(current)
+        cutoff = utc_text(current - timedelta(seconds=self._op930_ceiling()))
+        with self._transaction(immediate=True) as db:
+            row = db.execute("""
+                SELECT agent_id, cancellation_requested FROM local_agent_jobs
+                WHERE id=? AND task='ssw.manual.incidentes_op930' AND status='LEASED'
+                  AND started_at < ?
+            """, (job_id, cutoff)).fetchone()
+            if row is None:
+                return False
+            db.execute("""UPDATE local_agent_jobs SET
+                          status=CASE WHEN cancellation_requested=1 THEN 'CANCELLED' ELSE 'FAILED' END,
+                          finished_at=?, updated_at=?, lease_token=NULL, lease_expires_at=NULL,
+                          error_message='Prazo operacional OP930 encerrado.' WHERE id=?""",
+                       (timestamp, timestamp, job_id))
+            db.execute("UPDATE local_agent_agents SET current_job_id=NULL WHERE agent_id=? AND current_job_id=?",
+                       (row["agent_id"], job_id))
+            return True
 
     def claim(self, **options) -> dict[str, Any] | None:
         return self.poll(**options)["job"]
@@ -1064,7 +1180,7 @@ class LocalAgentRepository:
     ) -> int:
         if not 1 <= len(entries) <= 100:
             raise ValueError("Lote de logs inválido.")
-        normalized: list[tuple[str, str]] = []
+        normalized: list[tuple[str, str, str | None, str | None]] = []
         for entry in entries:
             level = str(entry.get("level") or "INFO").upper()
             if level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
@@ -1077,9 +1193,12 @@ class LocalAgentRepository:
                     event_at = utc_text(datetime.fromisoformat(str(event_at)))
                 except ValueError:
                     event_at = None
-            normalized.append((
-                level, checked_log_message(entry.get("message"), maximum_bytes=self.max_log_bytes), event_at,
-            ))
+            event_id = entry.get("event_id")
+            if event_id is not None and (not isinstance(event_id, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", event_id)):
+                raise ValueError("Identificador de evento inválido.")
+            normalized.append((level, checked_log_message(
+                entry.get("message"), maximum_bytes=self.max_log_bytes), event_at, event_id))
         with self._transaction(immediate=True) as db:
             timestamp = utc_text(now or utc_now())
             lease = db.execute("""
@@ -1090,9 +1209,10 @@ class LocalAgentRepository:
             if lease is None:
                 raise LookupError("Lease inválido para logs.")
             db.executemany("""
-                INSERT INTO local_agent_logs(job_id, created_at, level, message, event_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, [(job_id, timestamp, level, message, event_at) for level, message, event_at in normalized])
+                INSERT OR IGNORE INTO local_agent_logs(job_id, created_at, level, message, event_at, event_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, [(job_id, timestamp, level, message, event_at, event_id)
+                  for level, message, event_at, event_id in normalized])
         return len(normalized)
 
     def complete(
@@ -1269,7 +1389,7 @@ class LocalAgentRepository:
         timestamp = utc_text(now or utc_now())
         with self._transaction(immediate=True) as db:
             row = db.execute(
-                "SELECT status FROM local_agent_jobs WHERE id=?", (job_id,)
+                "SELECT status, task, lease_expires_at, agent_id FROM local_agent_jobs WHERE id=?", (job_id,)
             ).fetchone()
             if row is None:
                 raise LookupError("Tarefa não encontrada.")
@@ -1281,6 +1401,14 @@ class LocalAgentRepository:
                 """, (timestamp, timestamp, job_id))
                 return "CANCELLED"
             if row["status"] == "LEASED":
+                if row["task"] == "ssw.manual.incidentes_op930":
+                    db.execute("""UPDATE local_agent_jobs SET status='CANCELLED',
+                                  cancellation_requested=1, finished_at=?, updated_at=?,
+                                  lease_token=NULL, lease_expires_at=NULL WHERE id=?""",
+                               (timestamp, timestamp, job_id))
+                    db.execute("UPDATE local_agent_agents SET current_job_id=NULL WHERE agent_id=? AND current_job_id=?",
+                               (row["agent_id"], job_id))
+                    return "CANCELLED"
                 db.execute("""
                     UPDATE local_agent_jobs
                     SET cancellation_requested=1, updated_at=? WHERE id=?

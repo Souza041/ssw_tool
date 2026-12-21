@@ -1,0 +1,11 @@
+{
+  "version": "0.2.20",
+  "sha256": "ff934884576ca6198ef0e5901f9059418b4bd481534b2bfb6f64310d9bb15ac0",
+  "size": 375857590,
+  "published_at": null,
+  "changelog": "OP930 com workspace persistente, reconciliação autenticada de lease, heartbeat independente e outbox idempotente; checkpoints e escopo preservados.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}

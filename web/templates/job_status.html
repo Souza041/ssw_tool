@@ -113,6 +113,9 @@
             const total = data.total || 0;
 
             progressText.textContent = total > 0 ? `${progress}/${total} no total` : "Preparando execução";
+            if (data.connection_state && data.connection_state !== "Executando") {
+                stageText.textContent = `${data.connection_state} · ${stage}`;
+            }
 
             const percent = total > 0 ? Math.round((progress / total) * 100) : 0;
             progressBar.style.width = `${percent}%`;

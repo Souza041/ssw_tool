@@ -1,5 +1,8 @@
 import logging
 import mimetypes
+import re
+import time
+from uuid import uuid4
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -71,6 +74,28 @@ async def bloquear_operacoes_qa(request, call_next):
                 status_code=503,
             )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def nexus_request_diagnostics(request, call_next):
+    if not request.url.path.startswith("/api/local-agent/v1/"):
+        return await call_next(request)
+    from modules.local_agent.repository import request_id_context
+
+    supplied = request.headers.get("X-Nexus-Request-Id", "")
+    request_id = supplied if re.fullmatch(r"[0-9a-f]{32}", supplied) else uuid4().hex
+    marker = request_id_context.set(request_id)
+    started = time.monotonic()
+    try:
+        response = await call_next(request)
+        response.headers["X-Nexus-Request-Id"] = request_id
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        if elapsed_ms >= 500:
+            logger.warning("Nexus API lenta requisicao=%s rota=%s status=%s latencia_ms=%s",
+                           request_id, request.url.path, response.status_code, elapsed_ms)
+        return response
+    finally:
+        request_id_context.reset(marker)
 
 app.add_middleware(
     SessionMiddleware,

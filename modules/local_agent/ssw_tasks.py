@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from datetime import date
+from contextlib import nullcontext
 import base64
+import json
 import logging
 import os
 from pathlib import Path
@@ -553,6 +555,14 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
     from ssw.client import SSWClient
 
     clean = validate_ssw_payload(task, payload)
+    workspace = getattr(context, "op930_workspace", None) if task == "ssw.manual.incidentes_op930" else None
+    if workspace is not None:
+        archived = workspace.artifact("archive")
+        saved_result = workspace.get("result_json")
+        if archived and saved_result:
+            workspace.put("stage", "upload")
+            context.upload_gce_report(MANUAL_ARTIFACT_KIND, archived[0].read_bytes())
+            return json.loads(saved_result)
     transport = require_browser_session(
         domain=clean["dominio"], user=clean["usuario"], session_binding=clean["session_binding"],
     )
@@ -584,7 +594,8 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
             context.raise_if_cancelled()
             context.set_progress(1, 1)
             return {"op380_grid": grid}
-        with TemporaryDirectory(prefix="nexus-manual-ssw-") as temporary:
+        directory = nullcontext(str(workspace.root)) if workspace is not None else TemporaryDirectory(prefix="nexus-manual-ssw-")
+        with directory as temporary:
             root = Path(temporary)
             job = _RemoteJobProgress(context)
             job.id = root.name
@@ -609,9 +620,14 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
             with ZipFile(archive, "w", compression=ZIP_STORED) as bundle:
                 for index, (source, _) in enumerate(manifest):
                     bundle.write(source, str(index))
+            result = {"files": [row for _, row in manifest], **options}
+            if workspace is not None:
+                workspace.record_artifact("archive", archive)
+                workspace.put("result_json", json.dumps(result, ensure_ascii=False))
+                workspace.put("stage", "upload")
             with archive.open("rb") as stream:
                 context.upload_gce_report(MANUAL_ARTIFACT_KIND, stream.read(GCE_MAX_REPORT_BYTES + 1))
-            return {"files": [row for _, row in manifest], **options}
+            return result
     finally:
         lease.release()
 
@@ -706,6 +722,18 @@ def _collect_manual_ssw(task, client, params, root, job):
         timeout = params.pop("timeout")
         resume_source_id = params.pop("resume_source_id", None)
         resume_kwargs = {}
+        workspace = getattr(job.context, "op930_workspace", None)
+        if workspace is not None and resume_source_id is None:
+            base = workspace.artifact("base")
+            volume = workspace.artifact("volume")
+            if base and volume and base[1] and volume[1]:
+                resume_kwargs = {
+                    "resume_audit": base[0], "resume_volume": volume[0],
+                    "expected_records": base[1], "expected_volume": volume[1],
+                }
+                enriched = workspace.artifact("op101")
+                if enriched and enriched[1] == base[1]:
+                    resume_kwargs["resume_enriched"] = enriched[0]
         if resume_source_id is not None:
             if not hasattr(job.context, "download_resume"):
                 raise RuntimeError("Recuperação OP930 indisponível neste agente.")
@@ -727,13 +755,8 @@ def _collect_manual_ssw(task, client, params, root, job):
         executar_incidentes_op930(client, output_dir=root, timeout_seconds=timeout, job=job,
                                   publicar=publicar, checkpoint=checkpoint, xml_checkpoint=xml_checkpoint,
                                   **resume_kwargs, **params)
-        if not job.op930_partial and not job.op930_pending:
-            def clear_checkpoints():
-                checkpoint.clear()
-                if xml_checkpoint is not None:
-                    xml_checkpoint.clear()
-
-            job.context.on_confirmed = clear_checkpoints
+        # Checkpoints reais permanecem disponíveis para retomada/auditoria;
+        # sua expiração natural continua controlando a reutilização.
         return {"op930_partial": job.op930_partial,
                 "op930_recoverable": job.op930_recoverable,
                 "op930_pending": job.op930_pending,

@@ -55,6 +55,7 @@ def executar_incidentes_op930(
     xml_checkpoint=None,
     resume_audit: Path | None = None,
     resume_volume: Path | None = None,
+    resume_enriched: Path | None = None,
     expected_records: int | None = None,
     expected_volume: int | None = None,
 ) -> Path:
@@ -67,6 +68,13 @@ def executar_incidentes_op930(
             add_log(job, msg)
 
     grupos = grupos or GRUPOS_ATIVOS_MVP
+    workspace = getattr(getattr(job, "context", None), "op930_workspace", None)
+
+    def stage(name):
+        if workspace is not None:
+            workspace.put("stage", name)
+
+    stage("extracao")
 
     bruto_dir = output_dir / "op930" / "bruto"
     tratado_dir = output_dir / "op930" / "tratado"
@@ -82,6 +90,7 @@ def executar_incidentes_op930(
     volumes = []
 
     if resume_audit is not None or resume_volume is not None:
+        stage("retomada_extracao")
         if (resume_audit is None or resume_volume is None or expected_records is None
                 or expected_volume is None or expected_records <= 0 or expected_volume <= 0):
             raise ValueError("Recuperação requer auditoria, volume e contagens verificadas.")
@@ -114,15 +123,16 @@ def executar_incidentes_op930(
 
             log(f"Gerando OP930 {atual}/{total} | {grupo} | {cnpj}")
 
+            raw_name = f"raw:{grupo}:{cnpj}"
+            restored = workspace.artifact(raw_name) if workspace is not None else None
             try:
-                arquivo = op930.gerar_e_baixar_por_cnpj(
-                    output_dir=bruto_dir,
-                    data_inicial=data_inicial,
-                    data_final=data_final,
-                    cnpj=cnpj,
-                    grupo=grupo,
+                arquivo = restored[0] if restored else op930.gerar_e_baixar_por_cnpj(
+                    output_dir=bruto_dir, data_inicial=data_inicial,
+                    data_final=data_final, cnpj=cnpj, grupo=grupo,
                     timeout_seconds=timeout_seconds,
                 )
+                if workspace is not None and restored is None:
+                    workspace.record_artifact(raw_name, arquivo)
 
             except RelatorioSemDados:
                 sem_dados.append((grupo, cnpj))
@@ -255,6 +265,7 @@ def executar_incidentes_op930(
         )
 
     log("Consolidando bases...")
+    stage("consolidacao")
 
     # ---------------------------------------------------------
     # VOLUME TOTAL DE CTRCs
@@ -343,6 +354,8 @@ def executar_incidentes_op930(
         save_table(base_volume, arquivo_volume)
     else:
         shutil.copyfile(resume_volume, arquivo_volume)
+    if workspace is not None:
+        workspace.record_artifact("volume", arquivo_volume, count=len(base_volume))
 
     log(
         "Base de volume OP930 gerada: "
@@ -378,6 +391,8 @@ def executar_incidentes_op930(
         base_final.to_excel(output_file, index=False)
     else:
         shutil.copyfile(resume_audit, output_file)
+    if workspace is not None:
+        workspace.record_artifact("base", output_file, count=quantidade_esperada)
 
     log(
         f"Base consolidada inicial gerada: "
@@ -388,6 +403,7 @@ def executar_incidentes_op930(
     # 2. Enriquece a base consultando a OP101
     # ---------------------------------------------------------
     log("Iniciando enriquecimento pela OP101...")
+    stage("op101")
 
     check_cancel = getattr(getattr(job, "context", None), "raise_if_cancelled", lambda: None)
     op101_history = OP101History(client, check_cancel=check_cancel)
@@ -399,15 +415,19 @@ def executar_incidentes_op930(
             from web.jobs import set_progress
             set_progress(job, total + processados, total_progresso)
 
-    base_enriquecida = enriquecer_base_com_op101(
-        df=base_final,
-        op101=op101_history,
-        job=job,
-        log_func=log_func,
-        checkpoint=checkpoint,
-        progress=progresso_op101,
-        check_cancel=check_cancel,
-    )
+    if resume_enriched is not None:
+        base_enriquecida = pd.read_excel(resume_enriched, sheet_name=0)
+        if (len(base_enriquecida) != quantidade_esperada or "CTRC" not in base_enriquecida
+                or "STATUS_OP101" not in base_enriquecida
+                or base_enriquecida["CTRC"].isna().any()
+                or base_enriquecida["CTRC"].astype(str).tolist() != base_final["CTRC"].astype(str).tolist()):
+            raise ValueError("Resultado OP101 do workspace não corresponde à extração íntegra.")
+        log("Resultado OP101 verificado; retomando download XML.")
+    else:
+        base_enriquecida = enriquecer_base_com_op101(
+            df=base_final, op101=op101_history, job=job, log_func=log_func,
+            checkpoint=checkpoint, progress=progresso_op101, check_cancel=check_cancel,
+        )
     metricas_op101 = base_enriquecida.attrs.get("op101_metricas")
     if metricas_op101:
         log("OP101 registros={registros} CTRCs={ctrcs_unicos} consultas_logicas={consultas} "
@@ -425,6 +445,10 @@ def executar_incidentes_op930(
 
     pendentes = int((base_enriquecida["STATUS_OP101"] != "OK").sum())
     interrompida = base_enriquecida.attrs.get("op101_interrompida", False)
+    if workspace is not None and not interrompida and not pendentes and resume_enriched is None:
+        enriched_path = consolidado_dir / "incidentes_op930_op101.xlsx"
+        base_enriquecida.to_excel(enriched_path, index=False)
+        workspace.record_artifact("op101", enriched_path, count=quantidade_esperada)
     parcial = bool(pendentes or falhas_extracao)
     if parcial:
         resumo = f"{pendentes} registro(s) OP101 pendente(s) e {len(falhas_extracao)} falha(s) de extração OP930."
@@ -460,6 +484,7 @@ def executar_incidentes_op930(
     log("Colunas analíticas preparadas.")
 
     log("Iniciando download dos XMLs vinculados aos CTRCs...")
+    stage("xml_download")
 
     def progresso_xml(processados):
         if job:
@@ -492,6 +517,7 @@ def executar_incidentes_op930(
     log("Download dos XMLs finalizado.")
 
     log("Iniciando leitura dos XMLs dos CT-es...")
+    stage("xml_leitura")
 
     base_enriquecida = enriquecer_base_com_xml_cte(
         df=base_enriquecida,
@@ -589,6 +615,7 @@ def executar_incidentes_op930(
         df=base_enriquecida,
         caminho_saida=arquivo_auditoria,
     )
+    stage("auditoria")
 
     log(
         f"Base de auditoria gerada: "
@@ -633,6 +660,7 @@ def executar_incidentes_op930(
     # ---------------------------------------------------------
 
     if publicar is not None:
+        stage("preparacao_publicacao")
         publicar(arquivo_auditoria, arquivo_volume)
         if not parcial and job:
             set_progress(job, total_progresso, total_progresso)

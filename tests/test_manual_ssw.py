@@ -48,6 +48,7 @@ class AgentHTTP:
 
 @pytest.fixture
 def nexus(tmp_path, monkeypatch, request):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "agent-profile"))
     agent_version = getattr(request, "param", INDIVIDUAL_AGENT_VERSION)
     db = tmp_path / "queue.sqlite"
     repo = LocalAgentRepository(db, max_payload_bytes=4 * 1024 * 1024)
@@ -686,7 +687,32 @@ def test_op930_heartbeat_twelve_hour_ceiling_and_manual_cancel(nexus):
     state = nexus.repo.heartbeat(job_id=remote_id, agent_id=agent_id,
                                  lease_token=lease_token, lease_seconds=120, now=now)
     assert state["cancellation_requested"]
-    assert nexus.repo.request_cancel(remote_id) == "CANCELLATION_REQUESTED"
+    assert nexus.repo.request_cancel(remote_id) == "CANCELLED"
+
+
+def test_op930_reconcile_requires_current_device_grant_and_original_session(nexus):
+    from modules.local_agent.repository import utc_text
+
+    response = nexus.http.post("/incidentes-op930", data={**REPORT_INPUT, "timeout": 300}, follow_redirects=False)
+    assert response.status_code == 303
+    remote_id = jobs.JOBS[response.headers["location"].split("/")[-1]].remote_id
+    agent_id = nexus.alice.settings.agent_id
+    token = "l" * 48
+    now = utc_now()
+    with nexus.repo._transaction(immediate=True) as db:
+        db.execute("""UPDATE local_agent_jobs SET status='LEASED', agent_id=?, lease_token=?,
+                     lease_expires_at=?, started_at=? WHERE id=?""",
+                   (agent_id, token, utc_text(now - timedelta(seconds=1)),
+                    utc_text(now - timedelta(minutes=3)), remote_id))
+    headers = {"X-Nexus-Agent-Id": agent_id, "Authorization": "Bearer " + nexus.alice.settings.token}
+    body = {"job_id": remote_id, "lease_token": token, "session_binding": "b" * 48}
+    assert nexus.http.post("/api/local-agent/v1/op930-reconcile", headers=headers, json=body).status_code == 409
+    body["session_binding"] = "a" * 48
+    reconciled = nexus.http.post("/api/local-agent/v1/op930-reconcile", headers=headers, json=body)
+    assert reconciled.status_code == 200 and reconciled.json()["lease_token"] != token
+    body["lease_token"] = reconciled.json()["lease_token"]
+    nexus.repo.revoke_agent(agent_id)
+    assert nexus.http.post("/api/local-agent/v1/op930-reconcile", headers=headers, json=body).status_code == 403
 
 
 def test_op930_monitor_reconnects_to_existing_remote_job(nexus):

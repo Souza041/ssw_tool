@@ -418,6 +418,13 @@ class AgentRuntime:
         if state == "started":
             self.current_task, self.current_context = task, context
             self.status = "Executando"
+        elif state in {"executando", "reconectando", "pausado", "retomando"}:
+            self.current_task, self.current_context = task, context
+            self.status = {
+                "executando": "Executando", "reconectando": "Reconectando",
+                "pausado": "Pausado: aguardando autorização",
+                "retomando": "Retomando",
+            }[state]
         else:
             self.history.insert(0, {"at": datetime.now(timezone.utc).isoformat(),
                                     "task": task, "state": state})

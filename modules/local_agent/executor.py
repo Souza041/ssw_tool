@@ -3,12 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
+import os
 import platform
 import re
 import threading
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 from typing import Any, Callable
 
 import requests
@@ -110,14 +112,16 @@ class AgentClient:
 
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         started = time.monotonic()
+        request_id = uuid4().hex
+        response = None
         endpoint = path if path in {
             "/api/local-agent/v1/" + name for name in
-            ("claim", "heartbeat", "logs", "complete", "remote-auth/claim", "remote-auth/complete", "logout")
+            ("claim", "heartbeat", "logs", "complete", "op930-reconcile", "remote-auth/claim", "remote-auth/complete", "logout")
         } else "-"
         try:
             response = self.session.post(
                 f"{self.settings.server_url}{path}",
-                headers=self.headers,
+                headers={**self.headers, "X-Nexus-Request-Id": request_id},
                 json=payload,
                 timeout=self.settings.request_timeout_seconds,
             )
@@ -132,6 +136,12 @@ class AgentClient:
             raise AgentProtocolError(f"Falha de comunicação com a VPS: {type(exc).__name__}.",
                                      endpoint=endpoint, category=failure_category(exc),
                                      job_id=payload.get("job_id")) from exc
+        finally:
+            elapsed_ms = round((time.monotonic() - started) * 1000)
+            if elapsed_ms >= 500 and endpoint != "-":
+                logger.warning("Nexus HTTP lento requisicao=%s job=%s endpoint=%s status=%s latencia_ms=%s",
+                               request_id, payload.get("job_id", "-"), endpoint,
+                               getattr(response, "status_code", "-"), elapsed_ms)
         if not isinstance(data, dict):
             raise AgentProtocolError("Resposta inválida da VPS.", endpoint=endpoint, job_id=payload.get("job_id"))
         self.last_contact_at = datetime.now(timezone.utc).isoformat()
@@ -181,6 +191,35 @@ class AgentClient:
             "progress_total": total,
         })
 
+    def reconcile_op930(self, job_id: str, lease_token: str, session_binding: str) -> dict[str, Any]:
+        return self._post("/api/local-agent/v1/op930-reconcile", {
+            "job_id": job_id, "lease_token": lease_token,
+            "session_binding": session_binding,
+        })
+
+    def independent(self) -> "AgentClient":
+        """A separate HTTP connection pool for lease traffic."""
+        if not isinstance(self.session, requests.Session):
+            # Injectable transports used by isolated integration tests.
+            return AgentClient(self.settings, session=self.session, agent_version=self.agent_version)
+        session = requests.Session()
+        session.trust_env = self.session.trust_env
+        session.proxies = dict(self.session.proxies)
+        session.verify = self.session.verify
+        session.cert = self.session.cert
+        return AgentClient(self.settings, session=session, agent_version=self.agent_version)
+
+    def refresh_connection(self) -> None:
+        """Re-evaluate Nexus proxy routing after a network change, off the UI thread."""
+        if os.name != "nt" or not isinstance(self.session, requests.Session):
+            return
+        from modules.local_agent.windows_app import _proxy_session
+
+        replacement = _proxy_session(self.settings.server_url)
+        previous = self.session
+        self.session = replacement
+        previous.close()
+
     def logs(self, job_id: str, lease_token: str, entries: list[dict[str, str]]) -> None:
         self._post("/api/local-agent/v1/logs", {
             "job_id": job_id, "lease_token": lease_token, "entries": entries,
@@ -211,6 +250,8 @@ class AgentClient:
             raise ValueError("Relatório GCE vazio ou acima do limite.")
         endpoint = "/api/local-agent/v1/gce-reports/{job_id}/{kind}"
         for attempt in range(3):
+            request_id = uuid4().hex
+            started = time.monotonic()
             try:
                 response = self.session.put(
                     f"{self.settings.server_url}/api/local-agent/v1/gce-reports/{job_id}/{kind}",
@@ -218,6 +259,7 @@ class AgentClient:
                         **self.headers, "Content-Type": "application/octet-stream",
                         "X-Nexus-Lease": lease_token,
                         "X-Nexus-SHA256": hashlib.sha256(content).hexdigest(),
+                        "X-Nexus-Request-Id": request_id,
                     },
                     data=content, timeout=max(60, self.settings.request_timeout_seconds),
                     allow_redirects=False,
@@ -234,6 +276,11 @@ class AgentClient:
                                            endpoint=endpoint, job_id=job_id,
                                            category="proxy" if response.status_code == 407 else "http",
                                            status=response.status_code)
+            finally:
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                if elapsed_ms >= 500:
+                    logger.warning("Nexus upload lento requisicao=%s job=%s endpoint=%s latencia_ms=%s",
+                                   request_id, job_id, endpoint, elapsed_ms)
             if attempt == 2 or not error.transient:
                 raise error
             time.sleep(0.5 * (attempt + 1))
@@ -334,6 +381,9 @@ class ExecutionContext:
             raise ValueError("Progresso inválido.")
         with self._lock:
             self.progress = Progress(current, total)
+        callback = getattr(self, "progress_callback", None)
+        if callback is not None:
+            callback(current, total)
 
     def progress_snapshot(self) -> Progress:
         with self._lock:
@@ -343,6 +393,9 @@ class ExecutionContext:
         return self.cancel_event.is_set()
 
     def raise_if_cancelled(self) -> None:
+        gate = getattr(self, "authorization_gate", None)
+        if gate is not None:
+            gate()
         if self.cancelled():
             raise RuntimeError(self.cancellation_reason)
 
@@ -407,6 +460,168 @@ class _Heartbeat:
                 return
 
 
+def _op930_session_ready(workspace) -> bool:
+    if workspace.artifact("archive"):
+        return True
+    from ssw.browser_transport import browser_session_snapshot
+
+    expected = workspace.payload()
+    return any(
+        row.get("session_binding") == expected.get("session_binding")
+        and row.get("observed_unit") == expected.get("unidade")
+        and row.get("state") in {"authenticated", "busy"}
+        for row in browser_session_snapshot()
+    )
+
+
+class _OP930Lease:
+    """Independent lease and log loops; worker crosses an authorization gate."""
+
+    def __init__(self, client: AgentClient, workspace, context: ExecutionContext,
+                 lease_seconds: int, on_event=None):
+        self.client = client.independent()
+        self.log_client = client.independent()
+        self.workspace = workspace
+        self.context = context
+        self.lease_seconds = lease_seconds
+        self.on_event = on_event
+        self._token = workspace.lease_token()
+        self._lock = threading.Lock()
+        self.authorized = threading.Event()
+        self.authorized.set()
+        self.stop_event = threading.Event()
+        self.confirmed_until = time.monotonic() + lease_seconds - 5
+        self.heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True,
+                                                 name="op930-lease")
+        self.outbox_thread = threading.Thread(target=self._outbox_loop, daemon=True,
+                                              name="op930-outbox")
+        self._state = "executando"
+        self._last_refresh = 0.0
+        self._last_log_refresh = 0.0
+
+    def token(self):
+        with self._lock:
+            return self._token
+
+    def _set_state(self, state):
+        if state == self._state:
+            return
+        self._state = state
+        self.workspace.put("status", state)
+        if self.on_event:
+            try:
+                self.on_event(state, OP930_TASK, self.context)
+            except Exception:
+                pass
+
+    def start(self):
+        self.heartbeat_thread.start()
+        self.outbox_thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        self.heartbeat_thread.join(timeout=1)
+        self.outbox_thread.join(timeout=1)
+        for session in (self.client.session, self.log_client.session):
+            if hasattr(session, "close"):
+                session.close()
+
+    def wait_authorized(self):
+        while not self.authorized.wait(1):
+            if self.context.cancelled():
+                raise RuntimeError(self.context.cancellation_reason)
+        if self.context.cancelled():
+            raise RuntimeError(self.context.cancellation_reason)
+
+    def _fatal(self, exc):
+        self.authorized.clear()
+        self.context.cancellation_reason = f"Autorização OP930 perdida ({exc.category})."
+        self.context.cancel_event.set()
+        self._set_state("bloqueado")
+
+    def _heartbeat_loop(self):
+        while not self.stop_event.is_set() and not self.context.cancelled():
+            progress = self.context.progress_snapshot()
+            try:
+                state = self.client.heartbeat(self.workspace.job_id, self.token(),
+                                              progress.current, progress.total)
+                if state.get("cancellation_requested"):
+                    self.context.cancellation_reason = "Execução cancelada pelo servidor."
+                    self.context.cancel_event.set()
+                    self.authorized.clear()
+                    self._set_state("cancelado")
+                    return
+                self.confirmed_until = time.monotonic() + self.lease_seconds - 5
+                self.authorized.set()
+                self._set_state("executando")
+                wait = max(2, min(10, self.lease_seconds // 3))
+            except AgentProtocolError as exc:
+                log_failure("heartbeat", exc, job_id=self.workspace.job_id)
+                if exc.status == 409:
+                    self.authorized.clear()
+                    self._set_state("pausado")
+                    if not _op930_session_ready(self.workspace):
+                        self.stop_event.wait(2)
+                        continue
+                    try:
+                        response = self.client.reconcile_op930(
+                            self.workspace.job_id, self.token(),
+                            str(self.workspace.payload().get("session_binding") or ""),
+                        )
+                        with self._lock:
+                            self._token = response["lease_token"]
+                            self.workspace.put("lease_token", self._token, private=True)
+                        self.confirmed_until = time.monotonic() + self.lease_seconds - 5
+                        self.authorized.set()
+                        self._set_state("retomando")
+                        wait = 0
+                    except AgentProtocolError as recovery_error:
+                        log_failure("reconciliacao", recovery_error, job_id=self.workspace.job_id)
+                        if not recovery_error.transient:
+                            self._fatal(recovery_error)
+                            return
+                        wait = 2
+                elif exc.transient:
+                    if time.monotonic() - self._last_refresh >= 30:
+                        self._last_refresh = time.monotonic()
+                        try:
+                            getattr(self.client, "refresh_connection", lambda: None)()
+                        except (OSError, ValueError, RuntimeError, requests.RequestException) as refresh_error:
+                            log_failure("proxy_nexus", refresh_error, job_id=self.workspace.job_id)
+                    if time.monotonic() >= self.confirmed_until:
+                        self.authorized.clear()
+                        self._set_state("pausado")
+                    else:
+                        self._set_state("reconectando")
+                    wait = 2
+                else:
+                    self._fatal(exc)
+                    return
+            self.stop_event.wait(wait)
+
+    def _outbox_loop(self):
+        while not self.stop_event.wait(1) and not self.context.cancelled():
+            if not self.authorized.is_set():
+                continue
+            entries = self.workspace.pending_logs()
+            if not entries:
+                continue
+            try:
+                self.log_client.logs(self.workspace.job_id, self.token(), entries)
+                self.workspace.acknowledge_logs([row["event_id"] for row in entries])
+            except AgentProtocolError as exc:
+                log_failure("logs", exc, job_id=self.workspace.job_id)
+                if exc.transient and time.monotonic() - self._last_log_refresh >= 30:
+                    self._last_log_refresh = time.monotonic()
+                    try:
+                        getattr(self.log_client, "refresh_connection", lambda: None)()
+                    except (OSError, ValueError, RuntimeError, requests.RequestException) as refresh_error:
+                        log_failure("proxy_nexus", refresh_error, job_id=self.workspace.job_id)
+                if not exc.transient and exc.status != 409:
+                    self._fatal(exc)
+                    return
+
+
 class LocalAgentExecutor:
     def __init__(self, client: AgentClient, registry: HandlerRegistry, on_event=None):
         self.client = client
@@ -414,6 +629,17 @@ class LocalAgentExecutor:
         self.on_event = on_event
 
     def run_once(self) -> bool:
+        from modules.local_agent.op930_workspace import OP930Workspace
+
+        pending = OP930Workspace.pending()
+        if pending:
+            workspace = pending[0]
+            try:
+                with workspace.exclusive():
+                    return self._resume_op930(workspace)
+            except BlockingIOError:
+                return False
+
         response = self.client.claim(self.registry.capabilities())
         job = response.get("job")
         if job is None:
@@ -426,6 +652,14 @@ class LocalAgentExecutor:
         payload = job.get("payload")
         if not job_id or not lease_token or not isinstance(payload, dict):
             raise AgentProtocolError("Contrato de job incompleto.")
+        if task == OP930_TASK:
+            workspace = OP930Workspace(job_id)
+            try:
+                with workspace.exclusive():
+                    workspace.initialize(payload, lease_token, self.client.settings.agent_id)
+                    return self._run_op930(job, response, workspace)
+            except BlockingIOError:
+                return False
 
         buffered_logs: list[dict[str, str]] = []
 
@@ -536,6 +770,133 @@ class LocalAgentExecutor:
                 context.on_confirmed()
             except OSError as exc:
                 log_failure("limpeza_retomada", exc, job_id=job_id)
+        return True
+
+    def _resume_op930(self, workspace) -> bool:
+        token = workspace.lease_token()
+        completion = workspace.get("completion")
+        if not _op930_session_ready(workspace):
+            workspace.put("status", "pausado")
+            return False
+        if completion and not workspace.pending_logs():
+            saved = json.loads(completion)
+            try:
+                receipt = self.client.complete(workspace.job_id, token, **saved)
+                workspace.put("status", "concluido" if receipt.get("status") == "SUCCEEDED" else "falhou")
+                return True
+            except AgentProtocolError as exc:
+                if exc.transient:
+                    log_failure("confirmacao_pendente", exc, job_id=workspace.job_id)
+                    return False
+                if exc.status != 409:
+                    workspace.put("status", "bloqueado")
+                    raise
+        try:
+            response = self.client.reconcile_op930(
+                workspace.job_id, token,
+                str(workspace.payload().get("session_binding") or ""),
+            )
+        except AgentProtocolError as exc:
+            if not exc.transient:
+                workspace.put("status", "bloqueado")
+            log_failure("retomada_op930", exc, job_id=workspace.job_id)
+            return False
+        workspace.put("lease_token", response["lease_token"], private=True)
+        job = {"id": workspace.job_id, "task": OP930_TASK,
+               "lease_token": response["lease_token"], "payload": workspace.payload()}
+        return self._run_op930(job, response, workspace)
+
+    def _run_op930(self, job: dict[str, Any], response: dict[str, Any], workspace) -> bool:
+        job_id = workspace.job_id
+        payload = job["payload"]
+        def log_callback(level: str, message: str) -> None:
+            workspace.add_log(level, message)
+
+        context = ExecutionContext(log_callback)
+        context.job_id = job_id
+        context.agent_scope = self.client.settings.agent_id
+        context.op930_workspace = workspace
+        context.progress_callback = lambda current, total: workspace.put(
+            "progress", json.dumps([current, total]))
+        previous_progress = workspace.get("progress")
+        if previous_progress:
+            current, total = json.loads(previous_progress)
+            context.set_progress(current, total)
+        lease = _OP930Lease(self.client, workspace, context,
+                            int(response.get("lease_seconds") or 120), self.on_event)
+        context.authorization_gate = lease.wait_authorized
+
+        def upload(kind: str, content: bytes) -> None:
+            while True:
+                lease.wait_authorized()
+                try:
+                    self.client.upload_gce_report(job_id, lease.token(), kind, content)
+                    return
+                except AgentProtocolError as exc:
+                    log_failure("op930_upload", exc, job_id=job_id)
+                    if not exc.transient and exc.status != 409:
+                        raise
+                    if exc.transient:
+                        try:
+                            getattr(self.client, "refresh_connection", lambda: None)()
+                        except (OSError, ValueError, RuntimeError, requests.RequestException) as refresh_error:
+                            log_failure("proxy_nexus", refresh_error, job_id=job_id)
+                    time.sleep(2)
+
+        context._gce_upload = upload
+        context.download_resume = lambda source_id, kind: self.client.download_resume(
+            job_id, lease.token(), source_id, kind)
+        if self.on_event:
+            self.on_event("started", OP930_TASK, context)
+        lease.start()
+        succeeded = False
+        result: dict[str, Any] = {}
+        error_message = None
+        try:
+            context.log("Iniciando ou retomando OP930.")
+            result = self.registry.get(OP930_TASK)(payload, context)
+            if not isinstance(result, dict):
+                raise TypeError("Handler deve retornar um objeto JSON.")
+            context.raise_if_cancelled()
+            succeeded = True
+            context.log("OP930 concluída; aguardando confirmação do servidor.")
+        except BaseException as exc:
+            log_failure("handler", exc, job_id=job_id)
+            error_message = (f"{type(exc).__name__}: {context.cancellation_reason}"
+                             if isinstance(exc, RuntimeError) and context.cancelled()
+                             else f"{type(exc).__name__}: falha no handler ({failure_category(exc)})")
+            workspace.add_log("ERROR", error_message)
+        completion = {"succeeded": succeeded, "result": result if succeeded else {},
+                      "error_message": error_message}
+        workspace.put("completion", json.dumps(completion, ensure_ascii=False))
+        workspace.put("stage", "confirmacao")
+        try:
+            while not context.cancelled():
+                lease.wait_authorized()
+                # Publication follows durable acknowledgment of every log. A
+                # timeout may mean the server committed; event_id deduplicates.
+                if workspace.pending_logs():
+                    time.sleep(1)
+                    continue
+                try:
+                    receipt = self.client.complete(job_id, lease.token(), **completion)
+                    workspace.put("status", "concluido" if receipt.get("status") == "SUCCEEDED" else "falhou")
+                    if receipt.get("status") == "SUCCEEDED" and context.on_confirmed:
+                        context.on_confirmed()
+                    break
+                except AgentProtocolError as exc:
+                    log_failure("op930_complete", exc, job_id=job_id)
+                    if not exc.transient and exc.status != 409:
+                        workspace.put("status", "bloqueado")
+                        break
+                    time.sleep(2)
+            if context.cancelled():
+                workspace.put("status", "cancelado" if "cancelada" in context.cancellation_reason else "bloqueado")
+        finally:
+            lease.stop()
+            if self.on_event:
+                self.on_event("completed" if workspace.get("status") == "concluido" else "failed",
+                              OP930_TASK, context)
         return True
 
     def run_forever(self, *, poll_seconds: int, stop_event: threading.Event) -> None:

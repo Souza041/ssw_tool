@@ -22,6 +22,8 @@ def test_op930_monitor_can_pass_two_hours_without_cancelling(monkeypatch):
     ]
 
     class Repo:
+        _op930_ceiling = staticmethod(lambda: 43200)
+
         def __init__(self, *_):
             pass
 
@@ -32,6 +34,7 @@ def test_op930_monitor_can_pass_two_hours_without_cancelling(monkeypatch):
             calls.append("cancel")
 
     monkeypatch.setattr(repository_module, "LocalAgentRepository", Repo)
+    monkeypatch.setattr(repository_module, "utc_now", lambda: datetime(2026, 12, 18, 10, 15, tzinfo=timezone.utc))
     monkeypatch.setattr(jobs, "_receive_manual_result", lambda *_args, **_kwargs: ["arquivo"])
     monkeypatch.setattr(jobs, "load_server_settings", lambda: SimpleNamespace(database_path="unused"), raising=False)
     monkeypatch.setattr("modules.local_agent.config.load_server_settings",
