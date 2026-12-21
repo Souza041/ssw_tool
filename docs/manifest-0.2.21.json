@@ -1,0 +1,11 @@
+{
+  "version": "0.2.21",
+  "sha256": "77fff653e4c7cb25fb6b2f2608af2391f9ac8a6d39e997f1813817127893c654",
+  "size": 378059370,
+  "published_at": null,
+  "changelog": "OP380 com gravação multipáginas em POST único e reconciliação integral, limites conferidos antes da reserva, Access Center com permissão financeira efetiva e lease durável OP930 para 0.2.20 em diante.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}
