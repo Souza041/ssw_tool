@@ -20,6 +20,8 @@ from web.admin_access import is_admin
 
 
 logger = logging.getLogger(__name__)
+from ssw.domains import account_name
+
 router = APIRouter(prefix="/oc73/observabilidade", tags=["OC73"])
 BASE_DIR = Path(__file__).resolve().parents[2]
 templates = Jinja2Templates(directory=[
@@ -33,7 +35,7 @@ def _exigir_acesso_observabilidade(request: Request):
     if client is None:
         request.session.clear()
         return RedirectResponse("/login", status_code=303)
-    if not usuario_pode_observar(getattr(client, "usuario", None)):
+    if not usuario_pode_observar(account_name(client)):
         raise HTTPException(
             status_code=403,
             detail="Acesso à observabilidade OC73 não autorizado.",

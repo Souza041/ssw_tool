@@ -28,7 +28,9 @@ from modules.local_agent.config import (
     GCE_PIPELINE_TASK,
     GCE_QUERY_TASK,
     INDIVIDUAL_TASKS,
+    OP380_AUTHORIZE,
     OP380_SCOPES,
+    OP380_WRITE,
     MANUAL_ARTIFACT_KIND,
     MANUAL_SSW_TASKS,
     individual_task_grants,
@@ -43,6 +45,7 @@ from modules.local_agent.repository import (
     LocalAgentRepository,
 )
 from modules.local_agent.remote_auth import RemoteAuthConflict, broker
+from ssw.domains import DEFAULT_DOMAIN
 from web.admin_access import is_admin
 from web.session_store import obter_client
 
@@ -865,6 +868,7 @@ def admin_cancel(
 
 class EnrollmentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    dominio: str = Field(default=DEFAULT_DOMAIN, pattern=r"^[A-Za-z0-9_-]{1,32}$")
     usuario: str = Field(pattern=r"^[A-Za-z0-9._-]{1,80}$")
     machine_name: str = Field(min_length=1,max_length=64)
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{64}$")
@@ -905,7 +909,7 @@ def enrollment_request(body: EnrollmentRequest, request: Request):
     if _repository(settings).registration_key_configured():
         raise HTTPException(410, "Use a chave corporativa de cadastro.")
     try:
-        ref = _repository(settings).request_enrollment(usuario=body.usuario, machine_name=body.machine_name, token=body.token, source=request.client.host if request.client else "unknown")
+        ref = _repository(settings).request_enrollment(dominio=body.dominio, usuario=body.usuario, machine_name=body.machine_name, token=body.token, source=request.client.host if request.client else "unknown")
     except (ValueError, RuntimeError):
         raise HTTPException(409, "Solicitação indisponível ou limite atingido.") from None
     return {"id":ref}
@@ -956,6 +960,8 @@ def agent_manager(request: Request):
     return Jinja2Templates(directory="web/templates").TemplateResponse(
         request, "agent_manager.html", {
             "is_admin": True, "users": users, "agents": agents,
+            "financial_scopes": [{"task": scope, "available": scope in ceiling}
+                                 for scope in (OP380_AUTHORIZE, OP380_WRITE)],
             "permission_audit": repo.permission_audit(), "access_audit": repo.access_audit(),
             "registration_audit": repo.registration_audit(),
             "now": utc_text(utc_now()),

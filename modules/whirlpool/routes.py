@@ -19,6 +19,7 @@ from modules.whirlpool.portal_jobs import (
     criar_portal_job,
     executar_portal_job,
 )
+from ssw.domains import account_name
 from web.session_store import obter_client
 from web.jobs import executar_job, set_progress
 
@@ -47,7 +48,7 @@ def _session_owner(request: Request) -> str | None:
 
 
 def _usuario(client) -> str:
-    return str(getattr(client, "usuario", "")).strip().casefold()
+    return account_name(client).casefold()
 
 
 def _csrf(request: Request, token: str) -> None:

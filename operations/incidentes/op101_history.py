@@ -7,6 +7,7 @@ import time
 
 import requests
 
+from ssw.domains import client_domain
 from ssw.browser_transport import SSWBrowserAuthenticationError, SSWUncertainResultError
 from ssw.client import SSWClient
 from ssw.utils import dummy
@@ -141,7 +142,7 @@ class OP101History:
                 "t_data_fin": self.data_ssw(hoje),
                 "seq_ctrc": sequencial,
                 "local": "",
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "dummy": dummy(),
             },
         )
@@ -162,7 +163,7 @@ class OP101History:
                 "act": "O",
                 "g_ctrc_nro_ctrc": numero,
                 "seq_ctrc": sequencial,
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "data_ini_inf": data_inicial.strftime("%d/%m/%y"),
                 "data_fin_inf": hoje.strftime("%d/%m/%y"),
                 "dummy": dummy(),

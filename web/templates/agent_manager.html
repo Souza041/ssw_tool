@@ -60,6 +60,17 @@
           </ul>
           {% else %}<p>Nenhuma permissão concedida.</p>{% endif %}
         </div>
+        <div class="am-permissions">
+          <h4>Permissões financeiras</h4>
+          {% for scope in financial_scopes %}
+          {% set granted = scope.task in user.permissions %}
+          <form class="am-account-form" action="/admin/agent-access/permissions" method="post"{% if scope.task.endswith('.write') and not granted %} onsubmit="return confirm('Conceder a gravação financeira da OP380 a ' + this.elements.identity.value + '?')"{% endif %}>
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}"><input type="hidden" name="task" value="{{ scope.task }}">
+            <span>{{ task_names.get(scope.task, scope.task) }}<br><small class="am-muted">{{ 'Concedida' if granted else 'Não concedida' if scope.available else 'Fora das allowlists do servidor' }}</small></span>
+            <button class="am-button {{ 'am-destructive' if granted }}" name="action" value="{{ 'remove' if granted else 'grant' }}" type="submit"{% if not granted and not scope.available %} disabled{% endif %}>{{ 'Revogar' if granted else 'Conceder' }}</button>
+          </form>
+          {% endfor %}
+        </div>
         <form class="am-account-form" action="/admin/agent-access/account" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="identity" value="{{ user.identity_key }}">
           <button class="am-button {{ 'am-destructive' if not user.disabled_at }}" name="action" value="{{ 'enable' if user.disabled_at else 'disable' }}" type="submit">{{ 'Desbloquear' if user.disabled_at else 'Bloquear' }}</button>

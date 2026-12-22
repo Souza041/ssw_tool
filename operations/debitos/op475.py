@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from decimal import Decimal
 
+from ssw.domains import DEFAULT_DOMAIN, client_domain
 from ssw.client import SSWClient
 from ssw.utils import dummy
 
@@ -345,6 +346,13 @@ class OP475Despesas:
             .upper()
         )
 
+        # O nome fixo é da ROD; nos demais domínios vale o cadastro devolvido pelo SSW.
+        nome_unidade = (
+            self.nome_unidade
+            if client_domain(self.client) == DEFAULT_DOMAIN
+            else self.consultar_filial(unidade_base)
+        )
+
         response = self.client.post(
             "/bin/ssw0094",
             {
@@ -369,11 +377,11 @@ class OP475Despesas:
                 # na unidade base da sessão
                 "f11": unidade_base,
                 "unidade11":
-                    self.nome_unidade,
+                    nome_unidade,
 
                 "f16": unidade_base,
                 "unidade16":
-                    self.nome_unidade,
+                    nome_unidade,
 
                 "f17": hoje,
                 "f18": hoje,
@@ -384,7 +392,7 @@ class OP475Despesas:
                 "sigla_unidade26":
                     unidade_base,
                 "unidade26":
-                    self.nome_unidade,
+                    nome_unidade,
 
                 "dt_pg_inic27": hoje,
                 "dt_pg_fim28": hoje,

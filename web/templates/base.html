@@ -268,13 +268,14 @@
     <link rel="stylesheet" href="{{ asset_url('/static/nexus-sprint04.css') if asset_url is defined else '/static/nexus-sprint04.css' }}">
     <script defer src="{{ asset_url('/static/nexus-sprint02.js') if asset_url is defined else '/static/nexus-sprint02.js' }}"></script>
 </head>
+{% set ssw_dominio = request.session.get('ssw_dominio', 'ROD') %}
 <body class="{% if request.url.path == '/login' %}nexus-login-page{% endif %}">
 <div class="layout">
     <div class="nexus-mobile-bar"><button type="button" id="nexus-menu-toggle" aria-label="Abrir menu" aria-expanded="false">☰</button><span>NEXUS / AUTOMATION</span></div>
     <div class="nexus-sidebar-backdrop" id="nexus-sidebar-backdrop"></div>
     <aside class="nexus-sidebar" id="nexus-sidebar" aria-label="Navegação principal">
       <a href="/" class="nexus-logo"><span class="brand-mark">N</span><span><b>Nexus</b><small>Automation Hub</small></span></a>
-      <div class="nexus-workspace">RODOBRAS <span>·</span> WORKSPACE</div>
+      <div class="nexus-workspace">{{ 'RODOBRAS' if ssw_dominio == 'ROD' else ssw_dominio }} <span>·</span> WORKSPACE</div>
       <nav class="nexus-nav" aria-label="Módulos">
         <div class="nexus-nav-group"><div class="nexus-nav-label">PRINCIPAL</div>
           {% if request.session.get("ssw_session_id") %}<a href="/" data-nexus-path="/">◫ <span>Visão geral</span></a>{% endif %}
@@ -295,10 +296,10 @@
         <div class="nexus-nav-group"><div class="nexus-nav-label">DOCUMENTOS E OPERAÇÃO</div>
           <a href="/op101-comprovantes" data-nexus-path="/op101-comprovantes">✓ <span>OP101 · Comprovantes</span></a>
           <a href="/incidentes-op930" data-nexus-path="/incidentes-op930">◈ <span>OP930 · Incidentes</span></a>
-          <a href="/documentos" data-nexus-path="/documentos">▣ <span>Documentos GCE</span></a>
+          {% if ssw_dominio == 'ROD' %}<a href="/documentos" data-nexus-path="/documentos">▣ <span>Documentos GCE</span></a>
           <a href="/documentos-lg" data-nexus-path="/documentos-lg">▣ <span>Documentos LG</span></a>
           <a href="/lg-pod" data-nexus-path="/lg-pod">▣ <span>LG · Mapeamento POD</span></a>
-          <a href="/whirlpool/emails" data-nexus-path="/whirlpool/emails">✉ <span>Whirlpool · E-mails</span></a>
+          <a href="/whirlpool/emails" data-nexus-path="/whirlpool/emails">✉ <span>Whirlpool · E-mails</span></a>{% endif %}
         </div>
         {% if request.session.get("ssw_session_id") %}
         <div class="nexus-nav-group"><div class="nexus-nav-label">MONITORAMENTO</div>

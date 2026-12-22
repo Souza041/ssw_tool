@@ -5,12 +5,13 @@ import time
 from uuid import uuid4
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import PlainTextResponse
 from web.session_config import carregar_configuracao_sessao
+from ssw.domains import allowed_domains
 from web.qa_mode import qa_enabled, qa_data_dir
 from web.session_store import SESSION_MAX_AGE_SECONDS
 
@@ -25,7 +26,9 @@ logger.info(
 QA_MODE = qa_enabled()
 
 if not QA_MODE:
+    allowed_domains()  # Uma allowlist inválida impede a inicialização, não o primeiro login.
     from web.routes import router
+    from web.admin_access import exigir_dominio_central
     from modules.metricas.routes import router as metricas_router
 
     from modules.incidentes.router import router as incidentes_router
@@ -140,17 +143,18 @@ app.mount(
 )
 
 if not QA_MODE:
+    central = [Depends(exigir_dominio_central)]
     app.include_router(router)
-    app.include_router(metricas_router)
-    app.include_router(incidentes_router)
-    app.include_router(incidentes_consulta_router)
-    app.include_router(documentos_router)
-    app.include_router(lg_pod_router)
-    app.include_router(ocorrencia_73_router)
+    app.include_router(metricas_router, dependencies=central)
+    app.include_router(incidentes_router, dependencies=central)
+    app.include_router(incidentes_consulta_router, dependencies=central)
+    app.include_router(documentos_router, dependencies=central)
+    app.include_router(lg_pod_router, dependencies=central)
+    app.include_router(ocorrencia_73_router, dependencies=central)
     app.include_router(health_center_router)
     app.include_router(local_agent_router)
-    app.include_router(whirlpool_router)
-    app.include_router(documentos_lg_router)
+    app.include_router(whirlpool_router, dependencies=central)
+    app.include_router(documentos_lg_router, dependencies=central)
     app.include_router(op380_router)
 
 @app.on_event("startup")

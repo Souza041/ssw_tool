@@ -29,6 +29,7 @@ from modules.local_agent.config import (
     MANUAL_ARTIFACT_KIND, MANUAL_SSW_ARTIFACT_TASKS, MANUAL_SSW_QUEUE_SECONDS, MANUAL_SSW_TASKS, individual_task_grants,
     OP380_QUEUE_SECONDS, OP380_WRITE_QUEUE_SECONDS, OP380_TASK, OP380_WRITE,
 )
+from ssw.domains import DEFAULT_DOMAIN, allowed_domains, domain_allowed
 
 
 _schema_lock = threading.Lock()
@@ -1483,6 +1484,13 @@ class LocalAgentRepository:
             raise ValueError("Identidade de pareamento inválida.")
         return "/".join(parts)
 
+    @classmethod
+    def _allowed_identity(cls, value: str) -> str:
+        identity = cls._identity_key(value)
+        if not domain_allowed(identity.split("/", 1)[0]):
+            raise ValueError("Domínio SSW não autorizado neste Nexus.")
+        return identity
+
     def set_nexus_account_disabled(self, *, identity_key: str, disabled: bool,
                                    actor: str = "vps-admin") -> bool:
         identity = self._identity_key(identity_key)
@@ -1544,7 +1552,7 @@ class LocalAgentRepository:
             db.execute("""
                 INSERT INTO local_agent_access_audit
                     (occurred_at,identity_key,agent_id,actor,action)
-                VALUES (?, 'rod/*', NULL, ?, 'rotate-registration-key')
+                VALUES (?, '*', NULL, ?, 'rotate-registration-key')
             """, (utc_text(utc_now()), actor[:120]))
         return key
 
@@ -1584,7 +1592,7 @@ class LocalAgentRepository:
                 """, (agent, source, utc_text(now)))
                 db.execute("""
                     INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
-                    VALUES (?, 'rod/*', ?, 'registration-key', 'register-provisional')
+                    VALUES (?, '*', ?, 'registration-key', 'register-provisional')
                 """, (utc_text(now), agent))
         if not valid:
             raise PermissionError("Chave de cadastro inválida.")
@@ -1625,7 +1633,7 @@ class LocalAgentRepository:
     def bind_provisional_agent(self, *, agent_id: str, token_identity: str,
                                ceiling: frozenset[str]) -> bool:
         identity = self._identity_key(token_identity)
-        if not identity.startswith("rod/"):
+        if not domain_allowed(identity.split("/", 1)[0]):
             raise PermissionError("Identidade SSW fora do domínio autorizado.")
         now = utc_text(utc_now())
         with self._transaction(immediate=True) as db:
@@ -1659,8 +1667,8 @@ class LocalAgentRepository:
             """, (now, identity, agent_id, "ssw-auth"))
         return True
 
-    def request_enrollment(self, *, usuario, machine_name, token, source):
-        identity = self._identity_key(f"rod/{usuario}")
+    def request_enrollment(self, *, usuario, machine_name, token, source, dominio=DEFAULT_DOMAIN):
+        identity = self._allowed_identity(f"{dominio}/{usuario}")
         machine = re.sub(r"[^A-Za-z0-9._-]", "-", machine_name)[:64] or "windows"
         digest = hashlib.sha256(token.encode()).hexdigest()
         now = utc_now()
@@ -1749,7 +1757,8 @@ class LocalAgentRepository:
 
     @staticmethod
     def _active_binding(db: sqlite3.Connection, agent_id: str) -> sqlite3.Row | None:
-        return db.execute("""
+        domains = [domain.casefold() for domain in allowed_domains()]
+        return db.execute(f"""
             SELECT COALESCE(p.tasks_json,c.tasks_json) AS tasks_json,
                    c.token_hash, COALESCE(m.identity_key,b.identity_key) AS identity_key,
                    (SELECT pa.action FROM local_agent_permission_audit pa
@@ -1767,9 +1776,11 @@ class LocalAgentRepository:
             WHERE c.agent_id=? AND c.revoked_at IS NULL
               AND (c.expires_at IS NULL OR c.expires_at>=?)
               AND (m.agent_id IS NOT NULL OR b.agent_id IS NOT NULL)
-              AND COALESCE(m.identity_key,b.identity_key) LIKE 'rod/%'
+              AND substr(COALESCE(m.identity_key,b.identity_key), 1,
+                         instr(COALESCE(m.identity_key,b.identity_key), '/') - 1)
+                  IN ({",".join("?" for _ in domains)})
               AND (a.identity_key IS NULL OR a.disabled_at IS NULL)
-        """, (OP380_WRITE, agent_id, utc_text(utc_now()))).fetchone()
+        """, (OP380_WRITE, agent_id, utc_text(utc_now()), *domains)).fetchone()
 
     @staticmethod
     def _effective_tasks(row, ceiling: frozenset[str]) -> frozenset[str]:
@@ -1913,7 +1924,7 @@ class LocalAgentRepository:
 
     def change_identity_permission(self, *, identity_key: str, actor: str,
                                    task: str, grant: bool, ceiling: frozenset[str]) -> bool:
-        identity_key = self._identity_key(identity_key)
+        identity_key = self._allowed_identity(identity_key) if grant else self._identity_key(identity_key)
         checked_task(task)
         if grant and task not in ceiling:
             raise ValueError("Tarefa fora das allowlists para agentes individuais.")
@@ -2051,7 +2062,7 @@ class LocalAgentRepository:
         ttl_seconds: int,
         now: datetime | None = None,
     ) -> str:
-        identity_key = self._identity_key(identity_key)
+        identity_key = self._allowed_identity(identity_key)
         checked_tasks = sorted({checked_task(task) for task in tasks})
         if not checked_tasks:
             raise ValueError("Pareamento sem tarefas autorizadas.")
@@ -2220,6 +2231,8 @@ class LocalAgentRepository:
         return agents[0] if len(agents) == 1 else None
 
     def bound_agents(self, *, dominio: str, usuario: str) -> list[str]:
+        if not domain_allowed(dominio):
+            return []
         identity_key = self._identity_key(f"{dominio}/{usuario}")
         with self._connect() as db:
             rows = db.execute("""
@@ -2237,6 +2250,18 @@ class LocalAgentRepository:
                 ORDER BY c.agent_id
             """, (identity_key, utc_text(utc_now()))).fetchall()
         return [str(row["agent_id"]) for row in rows]
+
+    def agent_domain(self, agent_id: str) -> str:
+        """Domínio do vínculo do agente, inclusive revogado; vazio se nunca houve vínculo.
+
+        O payload dos jobs manuais é apagado na conclusão e não serve para esta decisão.
+        """
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT identity_key FROM local_agent_identity_agents WHERE agent_id=?
+                UNION ALL SELECT identity_key FROM local_agent_user_bindings WHERE agent_id=? LIMIT 1
+            """, (agent_id, agent_id)).fetchone()
+        return row["identity_key"].split("/", 1)[0].upper() if row else ""
 
     def revoke_agent(self, agent_id: str, *, now: datetime | None = None,
                      actor: str | None = None) -> bool:

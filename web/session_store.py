@@ -7,6 +7,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse
 
 from ssw.client import SSWClient
+from ssw.domains import domain_allowed
 
 
 @dataclass(repr=False)
@@ -148,8 +149,9 @@ def obter_client(request: Request) -> Any | None:
             from modules.local_agent.repository import LocalAgentRepository
             settings = load_server_settings()
             repository = LocalAgentRepository(settings.database_path)
-            active = (client.agent_id in settings.tokens
-                      or repository.agent_access_active(client.agent_id))
+            active = domain_allowed(client.dominio) and (
+                client.agent_id in settings.tokens
+                or repository.agent_access_active(client.agent_id))
         except Exception:
             active = False
         if not active:

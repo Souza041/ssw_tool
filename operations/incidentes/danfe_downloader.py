@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import unquote
 
+from ssw.domains import client_domain
 from ssw.client import SSWClient
 
 
@@ -259,7 +260,7 @@ class XMLCTeDownloader:
                 "data_ini_inf": self.data_ssw(inicio),
                 "data_fin_inf": self.data_ssw(hoje),
                 "seq_ctrc": sequencial_normalizado,
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "dummy": str(int(time.time() * 1000)),
             },
         )

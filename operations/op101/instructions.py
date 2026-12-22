@@ -1,6 +1,7 @@
 import re
 from datetime import datetime, timedelta
 
+from ssw.domains import client_domain
 from ssw.client import SSWClient
 from ssw.settings import settings
 from ssw.utils import data_barra_curta, data_ddmmaa, dummy
@@ -92,7 +93,7 @@ class OP101Instructions:
                 "act": "O",
                 "g_ctrc_nro_ctrc": numero_ctrc,
                 "seq_ctrc": seq_ctrc,
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "data_ini_inf": data_barra_curta(inicio),
                 "data_fin_inf": data_barra_curta(hoje),
                 "dummy": dummy(),
@@ -120,7 +121,7 @@ class OP101Instructions:
                 "f11": "N",
                 "seq_instr": "0",
                 "seq_ctrc": seq_ctrc,
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "dummy": dummy(),
             },
         )

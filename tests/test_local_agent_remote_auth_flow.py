@@ -91,7 +91,7 @@ def flow(tmp_path, monkeypatch):
     remote_auth.broker.reset()
 
 
-def _login(flow, agent, *, agent_id_field: str):
+def _login(flow, agent, *, agent_id_field: str, dominio: str = "ROD", usuario: str = "alice"):
     """Executa o login do portal enquanto o executor do agente atende a solicitação."""
     request = SimpleNamespace(session={"login_csrf": "csrf", "remote_auth_binding": "b" * 48},
                               url=SimpleNamespace(path="/login"))
@@ -99,7 +99,7 @@ def _login(flow, agent, *, agent_id_field: str):
 
     def portal():
         outcome["response"] = flow.web.login_run(
-            request, dominio="ROD", usuario="alice", unidade="CWB", agent_id=agent_id_field,
+            request, dominio=dominio, usuario=usuario, unidade="CWB", agent_id=agent_id_field,
             login_csrf="csrf", cpf="", senha="")
 
     thread = threading.Thread(target=portal)

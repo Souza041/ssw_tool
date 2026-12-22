@@ -14,6 +14,7 @@ import re
 from datetime import timezone
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
+from ssw.domains import DEFAULT_DOMAIN
 from web import automation_metrics
 logger = logging.getLogger(__name__)
 
@@ -317,7 +318,8 @@ def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
                 with bundle.open(entry) as source, (root / entry.filename).open("xb") as target:
                     shutil.copyfileobj(source, target, length=1024 * 1024)
         archive.unlink()
-        files = _finish_manual_result(job, task, result, root, manifest)
+        files = _finish_manual_result(job, task, result, root, manifest,
+                                      domain=repo.agent_domain(agent_id))
         base = "/documentos-lg/jobs" if lg else "/jobs"
         job.result_files = [
             {**row, "url": f"{base}/{job.id}/arquivos/{index}"}
@@ -352,9 +354,11 @@ def _receive_manual_result(job, repo, remote, agent_id, *, lg=False):
     return job.result_files
 
 
-def _finish_manual_result(job, task, result, root, files):
+def _finish_manual_result(job, task, result, root, files, *, domain=DEFAULT_DOMAIN):
     from datetime import date
 
+    if domain != DEFAULT_DOMAIN and task in {"ssw.manual.metricas_op455", "ssw.manual.documentos_lg"}:
+        raise RuntimeError(f"Resultado de {domain} recusado na base central da {DEFAULT_DOMAIN}.")
     if task == "ssw.manual.op535":
         from operations.op535.workflow import processar_relatorio_op535
 
@@ -386,6 +390,11 @@ def _finish_manual_result(job, task, result, root, files):
             job.recoverable = result.get("op930_recoverable") is True
             job.publication_status = "not_published"
             job.error = "Relatório parcial. A auditoria está disponível para download e o dashboard não foi atualizado."
+            return files
+        if domain != DEFAULT_DOMAIN:
+            # Dashboard e histórico de incidentes são da ROD: outro domínio só recebe os arquivos.
+            job.outcome = "complete_download_only"
+            job.publication_status = "not_published"
             return files
         # Os publishers usam nomes com extensão. A exposição web continua por índice.
         audit, volume = (root / "auditoria.xlsx", root / "volume.xlsx")

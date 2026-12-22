@@ -128,6 +128,9 @@
             document.getElementById("resume-form").style.display = data.resume_available ? "block" : "none";
             if (data.outcome === "partial") {
                 document.getElementById("download-outcome").textContent = "Execução parcial recuperável; relatório não publicado.";
+            } else if (data.outcome === "complete_download_only") {
+                const pending = Number((data.xml_coverage || {}).FALHA_TEMPORARIA || 0) + Number((data.xml_coverage || {}).FALHA_PROCESSAMENTO || 0) + Number((data.xml_coverage || {}).CAUSA_DESCONHECIDA || 0);
+                document.getElementById("download-outcome").textContent = "Execução completa; relatórios disponíveis para download, sem publicação no dashboard." + (pending ? ` ${pending} linha(s) com XML pendente.` : "");
             } else if (data.outcome === "complete_with_absence") {
                 document.getElementById("download-outcome").textContent = "Execução completa com XMLs comprovadamente indisponíveis; relatório publicado com cobertura limitada.";
             } else if (data.outcome === "complete_with_pending") {

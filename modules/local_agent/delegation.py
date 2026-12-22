@@ -7,13 +7,15 @@ import os
 from typing import Any
 
 from modules.local_agent.config import (
+    CENTRAL_DOMAIN_TASKS, DOMAIN_AWARE_AGENT_TASKS, DOMAIN_AWARE_AGENT_VERSION,
     GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, MANUAL_SSW_TASKS,
     OP380_SCOPES, OP380_TASK, OP380_WRITE, TRUE_VALUES,
     individual_task_grants, load_server_settings,
     remote_auth_agent_for,
 )
-from modules.local_agent.repository import LocalAgentRepository
+from modules.local_agent.repository import LocalAgentRepository, agent_version_at_least
 from modules.local_agent.ssw_tasks import validate_ssw_payload
+from ssw.domains import DEFAULT_DOMAIN, domain_allowed, normalize_domain
 
 
 SSW_TASKS = frozenset({
@@ -91,6 +93,11 @@ def enqueue_ssw_task(
     if not delegation_enabled(task):
         raise RuntimeError("Delegação da tarefa SSW está desativada ou não autorizada.")
     clean_payload = validate_ssw_payload(task, payload)
+    domain = normalize_domain(clean_payload.get("dominio")) or DEFAULT_DOMAIN
+    if not domain_allowed(domain):
+        raise RuntimeError("Domínio SSW não autorizado neste Nexus.")
+    if domain != DEFAULT_DOMAIN and task in CENTRAL_DOMAIN_TASKS:
+        raise RuntimeError(f"Automação vinculada à base central da {DEFAULT_DOMAIN}; indisponível em {domain}.")
     settings = load_server_settings()
     if not settings.enabled:
         raise RuntimeError("Nexus Local Agent está desativado.")
@@ -121,6 +128,10 @@ def enqueue_ssw_task(
             raise RuntimeError(state["message"])
         if not repository.agent_has_capability(target_agent_id, task):
             raise RuntimeError("O agente não anunciou suporte para esta automação. Verifique a versão instalada.")
+        if domain != DEFAULT_DOMAIN and task in DOMAIN_AWARE_AGENT_TASKS:
+            agent = repository.permission_state(target_agent_id, frozenset())
+            if not agent_version_at_least(agent and agent["version"], DOMAIN_AWARE_AGENT_VERSION):
+                raise RuntimeError(f"Esta automação em {domain} exige o Nexus Local Agent 0.2.23 ou superior.")
     if task == GCE_QUERY_TASK:
         identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
         bound_agents = repository.bound_agents(**identity)

@@ -22,7 +22,7 @@
         <input name="unidade" value="CWB">
 
         <label>Nome unidade</label>
-        <input name="nome_unidade" value="RODOBRAS TRANSP RODOVIARIOS">
+        <input name="nome_unidade" {% if request.session.get('ssw_dominio', 'ROD') == 'ROD' %}value="RODOBRAS TRANSP RODOVIARIOS"{% else %}required{% endif %}>
 
         <button type="submit">Gerar relatório</button>
     </form>

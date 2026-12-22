@@ -6,6 +6,7 @@ from urllib.parse import unquote
 import pandas as pd
 from openpyxl import load_workbook
 
+from ssw.domains import client_domain
 from ssw.client import SSWClient
 from ssw.utils import dummy
 
@@ -134,7 +135,7 @@ class OP101Comprovantes:
         response = self.client.post(
             "/bin/ssw0053",
             data={
-                "act": f"FAMILIA@ROD@{sequencial}@{data_inf}",
+                "act": f"FAMILIA@{client_domain(self.client)}@{sequencial}@{data_inf}",
                 "dd_f_t_data_ini": "",
                 "dd_f_t_data_fin": "",
                 "dd_f_t_ser_ctrc": "",
@@ -202,7 +203,7 @@ class OP101Comprovantes:
                 "data_ini_inf": self.formatar_data_inf(data_ini),
                 "data_fin_inf": self.formatar_data_inf(data_fin),
                 "seq_ctrc": sequencial,
-                "FAMILIA": "ROD",
+                "FAMILIA": client_domain(self.client),
                 "dummy": dummy(),
             },
         )

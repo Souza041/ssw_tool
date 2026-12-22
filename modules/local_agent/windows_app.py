@@ -204,7 +204,7 @@ def _interactive_pair(config_path: Path) -> dict:
     dialog.setMinimumWidth(440)
     layout = QVBoxLayout(dialog)
     layout.addWidget(QLabel("Informe a chave corporativa de cadastro uma única vez.\n"
-                            "Após o cadastro, entre no Nexus com seu usuário SSW Rodobras."))
+                            "Após o cadastro, entre no Nexus com seu usuário SSW."))
     form = QFormLayout()
     key_input = QLineEdit()
     key_input.setEchoMode(QLineEdit.Password)
@@ -466,7 +466,7 @@ class AgentRuntime:
                                 headers=self.client.headers, timeout=15)
                             response.raise_for_status()
                             identity = response.json().get("identity")
-                            if isinstance(identity, str) and identity.startswith("rod/"):
+                            if isinstance(identity, str) and "/" in identity:
                                 self.identity = identity
                                 config = load_config(self.config_path)
                                 config.pop("registration_pending", None)

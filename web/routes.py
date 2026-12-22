@@ -55,6 +55,7 @@ from operations.op101.batch_comprovantes import executar_op101_comprovantes_job
 
 from operations.incidentes.workflow import executar_incidentes_op930
 from modules.ocorrencia_73.observabilidade import usuario_pode_observar
+from ssw.domains import account_name, allowed_domains, client_domain, domain_allowed, normalize_domain
 
 router = APIRouter()
 templates = Jinja2Templates(directory="web/templates")
@@ -97,6 +98,7 @@ def login_form(request: Request):
             "request": request,
             "browser_auth": ssw_settings.auth_mode == "browser" or _remote_auth_enabled(),
             "login_csrf": request.session["login_csrf"],
+            "domains": allowed_domains(),
         },
     )
 
@@ -137,6 +139,9 @@ def login_run(
         expected_csrf = str(request.session.get("login_csrf") or "")
         if not expected_csrf or not secrets.compare_digest(expected_csrf, login_csrf):
             raise ValueError("Sessao de login invalida. Recarregue a pagina.")
+        dominio = normalize_domain(dominio)
+        if not domain_allowed(dominio):
+            raise PermissionError("Domínio SSW não autorizado neste Nexus.")
         cpf = "".join(ch for ch in cpf if ch.isdigit())
         if not _remote_auth_enabled() and ssw_settings.auth_mode != "browser" and len(cpf) != 11:
             raise ValueError("Informe um CPF com 11 dígitos.")
@@ -145,9 +150,6 @@ def login_run(
             from modules.local_agent.config import load_server_settings, remote_auth_agent_for
             from modules.local_agent.remote_auth import RemoteIdentity, broker
             from modules.local_agent.repository import LocalAgentRepository
-
-            if dominio.strip().casefold() != "rod":
-                raise PermissionError("Acesso restrito ao domínio Rodobras.")
 
             settings = load_server_settings()
             repository = LocalAgentRepository(
@@ -159,8 +161,7 @@ def login_run(
             provisional = False
             eligible_agents = repository.bound_agents(dominio=dominio, usuario=usuario)
             if agent_id:
-                provisional = (dominio.strip().casefold() == "rod"
-                               and repository.provisional_agent_id(agent_id))
+                provisional = repository.provisional_agent_id(agent_id)
                 if agent_id not in eligible_agents and not provisional:
                     raise PermissionError("Agente de destino não pertence a esta identidade.")
             elif len(eligible_agents) == 1:
@@ -221,8 +222,9 @@ def login_run(
         remover_sessao(request)
         session_id = criar_sessao(client)
         request.session["ssw_session_id"] = session_id
+        request.session["ssw_dominio"] = client_domain(client)
         request.session["oc73_observabilidade"] = usuario_pode_observar(
-            client.usuario
+            account_name(client)
         )
 
         return RedirectResponse("/", status_code=303)
@@ -243,6 +245,8 @@ def login_run(
                 "error": error,
                 "browser_auth": ssw_settings.auth_mode == "browser" or _remote_auth_enabled(),
                 "login_csrf": request.session.get("login_csrf", ""),
+                "domains": allowed_domains(),
+                "selected_domain": normalize_domain(dominio),
             },
         )
 

@@ -3,6 +3,7 @@ from html import unescape
 from pathlib import Path
 from urllib.parse import unquote
 
+from ssw.domains import client_domain
 from ssw.client import SSWClient
 from ssw.settings import settings
 from ssw.utils import dummy
@@ -88,7 +89,7 @@ class OP103Report:
             "/bin/ssw0166",
             {
                 "act": act,
-                "f2": "ROD",
+                "f2": client_domain(self.client),
                 "f4": unidade_base,
 
                 # Coletas normais

@@ -43,7 +43,17 @@ MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
 }) | MANUAL_SSW_TASKS
-INDIVIDUAL_AGENT_VERSION = "0.2.22"
+INDIVIDUAL_AGENT_VERSION = "0.2.23"
+# Publicam ou importam na base central da ROD. Outro domínio nunca as executa.
+CENTRAL_DOMAIN_TASKS = frozenset({
+    GCE_PIPELINE_TASK, GCE_QUERY_TASK, MANUAL_SSW_ROUTES["/documentos-lg/executar"],
+    MANUAL_SSW_ROUTES["/api/metricas/refresh"],
+})
+# Até a 0.2.22 o agente envia o domínio ROD fixo ao SSW nestas automações.
+DOMAIN_AWARE_AGENT_VERSION = (0, 2, 23)
+DOMAIN_AWARE_AGENT_TASKS = frozenset(MANUAL_SSW_ROUTES[path] for path in (
+    "/debitos", "/op103", "/op101-comprovantes", "/incidentes-op930",
+))
 TASK_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,99}$")
 TRUE_VALUES = {"1", "true", "yes", "sim", "on"}
 
