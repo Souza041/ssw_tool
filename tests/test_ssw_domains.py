@@ -231,6 +231,28 @@ def test_btr_job_policy_by_automation_and_agent_version(nexus, monkeypatch, path
     assert nexus.alice.claim(["system.ping", task])["job"] is None
 
 
+def test_op380_mdz_requires_the_agent_that_knows_the_unit(nexus):
+    from modules.local_agent.config import OP380_TASK
+
+    def session(version):
+        nexus.repo.poll(agent_id=nexus.alice.settings.agent_id, capabilities=nexus.ceiling, lease_seconds=60,
+                        paired_ceiling=nexus.ceiling, agent_version=version,
+                        sessions=[{"session_binding": nexus.binding, "state": "authenticated", "observed_unit": "CWB"}])
+
+    def enqueue(unit):
+        return delegation.enqueue_ssw_task(
+            OP380_TASK, {"dominio": "ROD", "usuario": "alice", "unidade": "CWB", "session_binding": nexus.binding,
+                         "unidade_relatorio": unit, "ano": "2027"},
+            idempotency_key=None, concurrency_key=unit, target_agent_id=nexus.alice.settings.agent_id)
+
+    session("0.2.23")
+    with pytest.raises(RuntimeError, match="MDZ exige o Nexus Local Agent 0.2.24"):
+        enqueue("MDZ")
+    assert nexus.repo.get_job(enqueue("CWB"))["status"] == "QUEUED"
+    session("0.2.24")
+    assert nexus.repo.get_job(enqueue("MDZ"))["payload"]["unidade_relatorio"] == "MDZ"
+
+
 def test_btr_session_cannot_use_rod_agent_nor_see_rod_job(nexus):
     rod_agent = nexus.alice.settings.agent_id
     created = nexus.http.post("/op103", data=FORM_DATA["/op103"], follow_redirects=False)

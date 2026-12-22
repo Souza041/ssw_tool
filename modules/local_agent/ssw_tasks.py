@@ -720,10 +720,10 @@ def _collect_manual_ssw(task, client, params, root, job):
     if task == "ssw.manual.incidentes_op930":
         from operations.incidentes.workflow import executar_incidentes_op930
         from operations.incidentes.checkpoint import OP101Checkpoint, XMLCheckpoint
-        from modules.local_agent.windows_credentials import default_config_path
+        from modules.local_agent.profiles import profile_directory
 
         # A mesma identidade, unidade e período podem retomar após novo login.
-        root_checkpoints = default_config_path().parent
+        root_checkpoints = profile_directory()
         scope = (getattr(job.context, "agent_scope", ""), str(client.dominio).casefold(),
                  str(client.usuario).casefold(), client.unidade,
                  params["data_inicial"], params["data_final"])

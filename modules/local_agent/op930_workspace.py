@@ -11,13 +11,14 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4
 
-from modules.local_agent.windows_credentials import default_config_path, protect_token, unprotect_token
+from modules.local_agent.profiles import profile_directory
+from modules.local_agent.windows_credentials import protect_token, unprotect_token
 
 
 class OP930Workspace:
     def __init__(self, job_id: str, *, base: Path | None = None):
         self.job_id = str(UUID(job_id))
-        self.root = (base or default_config_path().parent / "op930-workspaces") / self.job_id
+        self.root = (base or profile_directory() / "op930-workspaces") / self.job_id
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db_path = self.root / "state.sqlite3"
         with self._connect() as db:
@@ -157,7 +158,7 @@ class OP930Workspace:
 
     @classmethod
     def pending(cls, *, base: Path | None = None):
-        root = base or default_config_path().parent / "op930-workspaces"
+        root = base or profile_directory() / "op930-workspaces"
         if not root.is_dir():
             return []
         result = []

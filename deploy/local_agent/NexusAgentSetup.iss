@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.23"
+  #define MyAppVersion "0.2.24"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "."
@@ -26,7 +26,7 @@ UninstallDisplayIcon={app}\NexusAgent.exe
 CloseApplications=yes
 RestartApplications=no
 
-; Remove bibliotecas da versão anterior. Configuração, DPAPI e checkpoints ficam em
+; Remove bibliotecas da versão anterior. Perfis, configuração, DPAPI e checkpoints ficam em
 ; {localappdata}\Nexus\Agent e nunca são tocados pelo instalador.
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"

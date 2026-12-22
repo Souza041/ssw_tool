@@ -409,11 +409,16 @@ def validate_workbook(workbook, capture, *, report=None):
 
     with workbook.open("rb") as stream:
         _, units = import_workbook(stream.read(MAX_UPLOAD + 1), WORKBOOK_YEAR)
-    if set(units) != set(UNITS):
-        raise ControlledStop("A planilha precisa conter exatamente as seis unidades operacionais.")
-    historical, historical_totals = parse_historical(read_capture(capture)[32])
+    if set(units) not in ({"MDZ"}, set(UNITS) - {"MDZ"}, set(UNITS)):
+        raise ControlledStop("A planilha precisa conter as seis unidades operacionais, a MDZ ou ambas.")
+    if UNIT in units:
+        if capture is None:
+            raise ControlledStop("Informe --captura para validar a CWB com a grade histórica.")
+        historical, historical_totals = parse_historical(read_capture(capture)[32])
     measures = []
     for index, code in enumerate(UNITS, 1):
+        if code not in units:
+            continue
         data = units[code]
         if data["errors"]:
             raise ControlledStop(f"{code}: a planilha contém {len(data['errors'])} erro(s) de importação.")
@@ -462,7 +467,7 @@ def main():
     parser.add_argument("--captura", type=Path)
     parser.add_argument("--relatorio", type=Path, help="JSON opcional com as medições, sem valores da planilha.")
     args = parser.parse_args()
-    if bool(args.planilha) != bool(args.captura):
+    if args.captura and not args.planilha:
         parser.error("--captura deve ser usada exclusivamente com --planilha.")
     try:
         if args.planilha:

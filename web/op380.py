@@ -15,6 +15,7 @@ from modules.local_agent.delegation import enqueue_ssw_task, individual_permissi
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
 from modules.op380_repository import BudgetRuns
 from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNITS, WRITE_BLOCK, amount, import_workbook
+from ssw.domains import client_domain
 from web.session_store import RemoteAuthenticatedClient, obter_client
 
 
@@ -150,7 +151,8 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
     if not (workbook.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(422, "Selecione a planilha original XLSX.")
     try:
-        file_hash, data = await run_in_threadpool(import_workbook, await workbook.read(MAX_UPLOAD + 1), year)
+        file_hash, data = await run_in_threadpool(import_workbook, await workbook.read(MAX_UPLOAD + 1), year,
+                                                  client_domain(client))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     if action == "inspect":

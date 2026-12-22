@@ -110,6 +110,10 @@ def utc_text(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+# Uma identidade nunca contém ":"; nenhum pareamento criado pela web colide com este prefixo.
+RECOVERY_PREFIX = "recovery:"
+
+
 class BootstrapReplayError(RuntimeError):
     pass
 
@@ -1081,8 +1085,10 @@ class LocalAgentRepository:
             """, (agent_id, capabilities_json, now_text, now_text, agent_version, ack))
             db.execute("DELETE FROM local_agent_sessions WHERE agent_id=?", (agent_id,))
             for digest, state, operation, observed_unit in session_rows:
+                # O mesmo vínculo web pode ter sido usado antes no outro perfil deste computador:
+                # vale o agente que informa a sessão agora.
                 db.execute("""
-                    INSERT INTO local_agent_sessions (
+                    INSERT OR REPLACE INTO local_agent_sessions (
                         session_digest, agent_id, state, operation, observed_unit, last_seen_at
                     ) VALUES (?, ?, ?, ?, ?, ?)
                 """, (digest, agent_id, state, operation, observed_unit, now_text))
@@ -1535,7 +1541,72 @@ class LocalAgentRepository:
             """, (agent_id,)).fetchone()
         if active:
             raise RuntimeError("Aguarde a conclusão da tarefa antes de sair.")
-        return self.revoke_agent(agent_id)
+        return self.revoke_agent(agent_id, actor="local-agent")
+
+    def active_job_count(self, agent_id: str, *, now: datetime | None = None) -> int:
+        """Tarefas em execução ou pausadas que este agente ainda pode concluir."""
+        current = now or utc_now()
+        with self._connect() as db:
+            return db.execute("""
+                SELECT COUNT(*) FROM local_agent_jobs WHERE agent_id=? AND status='LEASED' AND (
+                    lease_expires_at>=? OR (task='ssw.manual.incidentes_op930'
+                                            AND cancellation_requested=0 AND started_at>=?))
+            """, (agent_id, utc_text(current),
+                  utc_text(current - timedelta(seconds=self._op930_ceiling())))).fetchone()[0]
+
+    def issue_recovery_code(self, *, identity_key: str, tasks: frozenset[str], operator: str,
+                            reason: str, ttl_seconds: int) -> str:
+        """Código de uso único para recadastrar um computador de uma identidade já conhecida.
+
+        Não concede permissões: a identidade volta com a política que já tinha. Um código
+        anterior ainda não usado deixa de valer.
+        """
+        identity = self._allowed_identity(identity_key)
+        operator, reason = str(operator).strip()[:80], " ".join(str(reason).split())[:200]
+        if not operator or len(reason) < 10:
+            raise ValueError("Informe o operador e um motivo com ao menos 10 caracteres.")
+        now = utc_text(utc_now())
+        with self._connect() as db:
+            known = db.execute("""
+                SELECT a.disabled_at FROM local_agent_identity_permissions p
+                LEFT JOIN local_agent_nexus_accounts a ON a.identity_key=p.identity_key
+                WHERE p.identity_key=?
+            """, (identity,)).fetchone()
+        if known is None:
+            raise LookupError("Identidade sem histórico de acesso neste Nexus.")
+        if known["disabled_at"]:
+            raise PermissionError("Identidade bloqueada no Access Center.")
+        with self._transaction(immediate=True) as db:
+            db.execute("""
+                UPDATE local_agent_pairings SET used_at=?
+                WHERE identity_key=? AND used_at IS NULL AND created_by LIKE 'recovery:%'
+            """, (now, identity))
+        code = self.create_pairing(identity_key=identity, tasks=tasks,
+                                   created_by=f"{RECOVERY_PREFIX}{operator}"[:80], ttl_seconds=ttl_seconds)
+        with self._transaction(immediate=True) as db:
+            db.execute("""
+                INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
+                VALUES (?,?,NULL,?,?)
+            """, (now, identity, operator, f"recovery-issued: {reason}"))
+        return code
+
+    def identity_status(self, identity_key: str) -> dict[str, Any]:
+        identity = self._identity_key(identity_key)
+        with self._connect() as db:
+            policy = db.execute("""
+                SELECT p.updated_at,a.disabled_at FROM local_agent_identity_permissions p
+                LEFT JOIN local_agent_nexus_accounts a ON a.identity_key=p.identity_key
+                WHERE p.identity_key=?
+            """, (identity,)).fetchone()
+            agents = db.execute("""
+                SELECT m.agent_id,c.machine_name,c.revoked_at,s.last_seen_at
+                FROM local_agent_identity_agents m
+                JOIN local_agent_credentials c ON c.agent_id=m.agent_id
+                LEFT JOIN local_agent_agents s ON s.agent_id=m.agent_id
+                WHERE m.identity_key=? ORDER BY m.created_at
+            """, (identity,)).fetchall()
+        return {"identity": identity, "known": policy is not None,
+                "disabled": bool(policy and policy["disabled_at"]), "agents": [dict(row) for row in agents]}
 
     def rotate_registration_key(self, *, actor: str) -> str:
         """Retorna o segredo uma única vez; apenas sal e hash ficam no banco."""
@@ -2088,6 +2159,7 @@ class LocalAgentRepository:
         code: str,
         machine_name: str,
         grant_ceiling: frozenset[str] | None = None,
+        recovery_only: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         normalized = str(code or "").strip().upper()
@@ -2102,10 +2174,11 @@ class LocalAgentRepository:
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         with self._transaction(immediate=True) as db:
             pairing = db.execute("""
-                SELECT identity_key, tasks_json FROM local_agent_pairings
+                SELECT identity_key, tasks_json, created_by FROM local_agent_pairings
                 WHERE code_hash=? AND used_at IS NULL AND expires_at>=?
             """, (code_hash, timestamp)).fetchone()
-            if pairing is None:
+            recovery = pairing is not None and pairing["created_by"].startswith(RECOVERY_PREFIX)
+            if pairing is None or (recovery_only and not recovery):
                 raise LookupError("Código de pareamento inválido, expirado ou já utilizado.")
             tasks = frozenset(json.loads(pairing["tasks_json"]))
             if grant_ceiling is not None:
@@ -2143,7 +2216,14 @@ class LocalAgentRepository:
                 "UPDATE local_agent_pairings SET used_at=? WHERE code_hash=? AND used_at IS NULL",
                 (timestamp, code_hash),
             )
-        return {"agent_id": agent_id, "token": token, "tasks": sorted(tasks)}
+            if recovery:
+                db.execute("""
+                    INSERT INTO local_agent_access_audit(occurred_at,identity_key,agent_id,actor,action)
+                    VALUES (?,?,?,?, 'recovery-redeemed')
+                """, (timestamp, pairing["identity_key"], agent_id,
+                      pairing["created_by"][len(RECOVERY_PREFIX):]))
+        return {"agent_id": agent_id, "token": token, "tasks": sorted(tasks),
+                "identity": pairing["identity_key"]}
 
     def authenticate_dynamic_agent(self, *, agent_id: str, token: str) -> frozenset[str] | None:
         with self._connect() as db:

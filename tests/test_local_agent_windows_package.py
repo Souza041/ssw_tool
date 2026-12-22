@@ -54,7 +54,7 @@ def test_0220_installer_keeps_upgrade_identity():
     from modules.local_agent.config import INDIVIDUAL_AGENT_VERSION
 
     setup = (ROOT / "deploy/local_agent/NexusAgentSetup.iss").read_text(encoding="utf-8")
-    assert INDIVIDUAL_AGENT_VERSION == "0.2.23"
-    assert '#define MyAppVersion "0.2.23"' in setup
+    assert INDIVIDUAL_AGENT_VERSION == "0.2.24"
+    assert '#define MyAppVersion "0.2.24"' in setup
     assert "AppId={{C80DEBF4-04D8-4D5D-961B-C6007B7F2CB2}" in setup
     assert "DefaultDirName={localappdata}\\Programs\\Nexus Local Agent" in setup

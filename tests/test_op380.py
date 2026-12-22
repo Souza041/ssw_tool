@@ -63,7 +63,7 @@ def xml(data, unit="CWB"):
             + f'<input name="seq_orcamento" value="{data["budget"]}"><input name="cod_fil_pgto" value="{data["branch"]}">').encode("ascii")
 
 
-def test_workbook_six_units_decimal_and_invalid_formulas():
+def test_workbook_all_units_decimal_and_invalid_formulas():
     _, units = import_workbook(workbook(), 2027)
     assert tuple(units) == UNITS
     assert units["CWB"]["records"]["5701"][1:] == ["1.01", *(["0.00"] * 11)]
@@ -71,6 +71,38 @@ def test_workbook_six_units_decimal_and_invalid_formulas():
     assert "fórmula sem valor calculado" in bad["CWB"]["errors"][0]
     _, bad = import_workbook(workbook(-0.01), 2027)
     assert "negativo" in bad["CWB"]["errors"][0]
+
+
+def mdz_workbook(title="ROD MDZ Orç 2027", code=5701):
+    """Reproduz a aba da MDZ: título na linha 1, cabeçalho na 5, evento na coluna E e PREV./REAL/VAR. por mês."""
+    book = Workbook()
+    sheet = book.active
+    sheet.title = title
+    sheet["B1"] = "ROD MDZ – Orçamento 2027"
+    sheet["E5"], sheet["G5"] = "EVENTO", "DESCRIÇÃO DO EVENTO"
+    sheet["E6"], sheet["F6"], sheet["G6"] = code, "Custos Fixos", "Despesas"
+    for index, month in enumerate(MONTHS):
+        column = 16 + 3 * index
+        for offset, (label, value) in enumerate((("PREV.", 100 + index), ("REAL", 7), ("VAR. %", 0.5))):
+            sheet.cell(5, column + offset, f"{month}/27 {label}")
+            sheet.cell(6, column + offset, value)
+    sheet["AZ5"], sheet["AZ6"] = "TOTAL 2027 (PREV.)", 999999
+    out = BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+def test_mdz_only_workbook_maps_event_column_and_prev_months():
+    for title in ("ROD MDZ Orç 2027", "MDZ Orç 2027"):
+        _, units = import_workbook(mdz_workbook(title), 2027)
+        assert units == {"MDZ": {"errors": [], "records": {
+            "5701": ["Despesas", *(f"{100 + i}.00" for i in range(12))]}}}
+    with pytest.raises(ValueError, match="não pertence ao domínio BTR"):
+        import_workbook(mdz_workbook(), 2027, "BTR")
+    with pytest.raises(ValueError, match="Nenhuma aba"):
+        import_workbook(mdz_workbook(), 2028)
+    with pytest.raises(ValueError, match="inválido"):
+        import_workbook(mdz_workbook("ROD XYZ Orç 2027"), 2027)
 
 
 def test_simulation_keeps_other_cells_and_distinct_seq_and_blocks_missing():

@@ -7,7 +7,7 @@ import os
 from typing import Any
 
 from modules.local_agent.config import (
-    CENTRAL_DOMAIN_TASKS, DOMAIN_AWARE_AGENT_TASKS, DOMAIN_AWARE_AGENT_VERSION,
+    CENTRAL_DOMAIN_TASKS, DOMAIN_AWARE_AGENT_TASKS, DOMAIN_AWARE_AGENT_VERSION, OP380_MDZ_AGENT_VERSION,
     GCE_PIPELINE_TASK, GCE_QUERY_TASK, INDIVIDUAL_TASKS, MANUAL_SSW_TASKS,
     OP380_SCOPES, OP380_TASK, OP380_WRITE, TRUE_VALUES,
     individual_task_grants, load_server_settings,
@@ -132,6 +132,10 @@ def enqueue_ssw_task(
             agent = repository.permission_state(target_agent_id, frozenset())
             if not agent_version_at_least(agent and agent["version"], DOMAIN_AWARE_AGENT_VERSION):
                 raise RuntimeError(f"Esta automação em {domain} exige o Nexus Local Agent 0.2.23 ou superior.")
+        if task in {OP380_TASK, OP380_WRITE} and clean_payload.get("unidade_relatorio") == "MDZ":
+            agent = repository.permission_state(target_agent_id, frozenset())
+            if not agent_version_at_least(agent and agent["version"], OP380_MDZ_AGENT_VERSION):
+                raise RuntimeError("A unidade MDZ exige o Nexus Local Agent 0.2.24 ou superior.")
     if task == GCE_QUERY_TASK:
         identity = {key: clean_payload[key] for key in ("dominio", "usuario")}
         bound_agents = repository.bound_agents(**identity)

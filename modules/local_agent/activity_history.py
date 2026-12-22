@@ -4,11 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from modules.local_agent.windows_credentials import default_config_path
+from modules.local_agent.profiles import profile_directory
 
 
 def history_path() -> Path:
-    return default_config_path().with_name("activity.json")
+    return profile_directory() / "activity.json"
 
 
 def load() -> list[dict]:

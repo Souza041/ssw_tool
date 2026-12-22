@@ -18,7 +18,7 @@ from modules.local_agent.config import OP380_TASK as TASK
 from ssw.utils import dummy
 
 
-UNITS = ("MTZ", "CWB", "JOI", "GRU", "POA", "FRT")
+UNITS = ("MTZ", "CWB", "JOI", "GRU", "POA", "FRT", "MDZ")
 MONTHS = "JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".split()
 MAX_UPLOAD = 12 * 1024 * 1024
 CENT = Decimal("0.01")
@@ -98,7 +98,7 @@ def read_unit(sheet, cached, year, unit):
     return {"records": records, "errors": errors}
 
 
-def import_workbook(raw, year):
+def import_workbook(raw, year, domain="ROD"):
     if not raw or len(raw) > MAX_UPLOAD or not 2000 <= year <= 2099:
         raise ValueError("Envie um XLSX de até 12 MiB e um exercício válido.")
     try:
@@ -112,13 +112,15 @@ def import_workbook(raw, year):
             try:
                 units = {}
                 for sheet in formulas:
-                    match = re.fullmatch(r"([A-Z0-9]{3}) ORC ([0-9]{4})", normalized(sheet.title))
+                    match = re.fullmatch(r"(?:(ROD|BTR) )?([A-Z0-9]{3}) ORC ([0-9]{4})", normalized(sheet.title))
                     if not match:
                         continue
-                    unit, declared = match.groups()
+                    prefix, unit, declared = match.groups()
                     if int(declared) != year:
                         # Somente a aba do exercício selecionado alimenta a unidade.
                         continue
+                    if prefix and prefix != domain:
+                        raise ValueError(f"A aba {prefix} {unit} não pertence ao domínio {domain} desta sessão.")
                     if unit not in UNITS or unit in units:
                         raise ValueError("Aba operacional com unidade, exercício ou nome duplicado inválido.")
                     if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 256:

@@ -782,4 +782,15 @@ def shutdown_browsers(timeout: float = 15) -> bool:
     return not any(worker._thread.is_alive() for worker in workers)
 
 
+def reopen_after_shutdown() -> bool:
+    """Volta a aceitar logins após shutdown_browsers; recusa se algum Chromium anterior ainda vive."""
+    with _live_workers_lock:
+        if any(worker._thread.is_alive() for worker in _live_workers):
+            return False
+    with _registry_lock:
+        _registry.clear()
+    _shutting_down.clear()
+    return True
+
+
 atexit.register(shutdown_browsers)

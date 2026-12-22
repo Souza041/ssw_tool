@@ -319,6 +319,8 @@ class WindowsRemoteAuthExecutor:
     def __init__(self, client: Any) -> None:
         self.client = client
         self.proxy_needs_configuration = False
+        # Recebe "dominio/usuario" e devolve o motivo da recusa; None autoriza abrir o login.
+        self.refuse_identity = None
 
     def run_once(self) -> bool:
         response = self.client.remote_auth_claim()
@@ -347,6 +349,16 @@ class WindowsRemoteAuthExecutor:
         accepted = False
         stage = "client_init"
         ssw_client = None
+        refusal = self.refuse_identity and self.refuse_identity(
+            f"{identity.dominio}/{identity.usuario}".casefold())
+        if refusal:
+            # A sessão de uma identidade nunca é criada no perfil de outra.
+            logging.getLogger(__name__).warning("SSW auth rejected stage=profile reason=%s", refusal)
+            self.client.remote_auth_complete(
+                request_id=request_id, lease_token=lease_token, challenge=challenge,
+                identity_fingerprint=expected_identity, accepted=False,
+            )
+            return True
         try:
             from ssw.client import SSWClient
 

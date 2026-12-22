@@ -641,15 +641,18 @@ def redeem_pairing(body: PairingRedeemRequest):
     settings = _settings()
     if not settings.pairing_enabled:
         raise HTTPException(status_code=503, detail="Pareamento de agentes desativado.")
-    if _repository(settings).registration_key_configured():
-        raise HTTPException(status_code=410, detail="Use a chave corporativa de cadastro.")
+    # Com a chave corporativa ativa, só os códigos de recuperação emitidos na VPS são aceitos.
+    recovery_only = _repository(settings).registration_key_configured()
     try:
         result = _repository(settings).redeem_pairing(
+            recovery_only=recovery_only,
             code=body.code,
             machine_name=body.machine_name,
             grant_ceiling=initial_individual_grants(settings),
         )
     except LookupError as exc:
+        if recovery_only:
+            raise HTTPException(status_code=410, detail="Use a chave corporativa de cadastro.") from None
         raise HTTPException(status_code=404, detail=str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -899,7 +902,7 @@ def nexus_agent_me(x_nexus_agent_id: str = Header("", alias="X-Nexus-Agent-Id"),
     if state is None:
         raise HTTPException(404, "Identidade indisponível.")
     return {"identity": state["identity_key"], "permissions": sorted(state["permissions"]),
-            "agent_id": agent_id}
+            "agent_id": agent_id, "active_jobs": repo.active_job_count(agent_id)}
 
 @router.post("/api/local-agent/v1/enrollment", status_code=201)
 def enrollment_request(body: EnrollmentRequest, request: Request):

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+from dataclasses import dataclass
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import platform
+import re
 import sys
 import threading
 import time
@@ -16,6 +19,7 @@ from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import requests
 
+from modules.local_agent import profiles
 from modules.local_agent.config import load_executor_settings
 from modules.local_agent.executor import (
     AgentClient, AgentProtocolError, HandlerRegistry, LocalAgentExecutor,
@@ -48,17 +52,28 @@ def _nexus_proxy_with_credentials(server: str) -> str:
     return urlunsplit((parsed.scheme, netloc, "", "", ""))
 
 
-def _configure_logging() -> Path:
-    path = default_config_path().with_name("agent.log")
+_log_handler = None
+LOGGER_NAMES = (__name__, "modules.local_agent.remote_auth", "modules.local_agent.ssw_tasks.gce",
+                "modules.local_agent.executor", "modules.local_agent.lifecycle", "modules.local_agent.profiles")
+
+
+def _configure_logging(directory: Path | None = None) -> Path:
+    """Um log por perfil: ao trocar, o arquivo do perfil anterior é fechado."""
+    global _log_handler
+    path = (directory or default_config_path().parent) / "agent.log"
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(path, maxBytes=512_000, backupCount=2, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    for name in (__name__, "modules.local_agent.remote_auth", "modules.local_agent.ssw_tasks.gce", "modules.local_agent.executor",
-                 "modules.local_agent.lifecycle"):
+    previous, _log_handler = _log_handler, handler
+    for name in LOGGER_NAMES:
         logger = logging.getLogger(name)
+        if previous is not None:
+            logger.removeHandler(previous)
         logger.setLevel(logging.INFO)
         logger.addHandler(handler)
         logger.propagate = False
+    if previous is not None:
+        previous.close()
     return path
 
 
@@ -184,11 +199,16 @@ def pair(server_url: str, code: str, config_path: Path) -> dict:
         "token_dpapi": protect_token(str(payload["token"])),
         "tasks": list(payload["tasks"]),
     }
+    if isinstance(payload.get("identity"), str):
+        config["identity"] = payload["identity"]
     save_config(config_path, config)
     return config
 
 
-def _interactive_pair(config_path: Path) -> dict:
+RECOVERY_CODE = re.compile(r"[0-9A-Fa-f]{12}-[0-9A-Fa-f]{12}")
+
+
+def _interactive_pair(config_path: Path, parent=None) -> dict:
     from PySide6.QtCore import QObject, Signal
     from PySide6.QtWidgets import (QApplication, QDialog, QFormLayout, QLabel,
                                    QLineEdit, QPushButton, QVBoxLayout)
@@ -199,16 +219,16 @@ def _interactive_pair(config_path: Path) -> dict:
         completed = Signal(object)
         failed = Signal(str)
 
-    dialog = QDialog()
-    dialog.setWindowTitle("Nexus Local Agent · cadastrar dispositivo")
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("Nexus Local Agent · adicionar perfil SSW")
     dialog.setMinimumWidth(440)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(QLabel("Informe a chave corporativa de cadastro uma única vez.\n"
-                            "Após o cadastro, entre no Nexus com seu usuário SSW."))
+    layout.addWidget(QLabel("Informe a chave corporativa ou um código de recuperação da TI.\n"
+                            "Após o cadastro, entre no Nexus com o usuário SSW deste perfil."))
     form = QFormLayout()
     key_input = QLineEdit()
     key_input.setEchoMode(QLineEdit.Password)
-    form.addRow("Chave corporativa", key_input)
+    form.addRow("Chave ou código", key_input)
     layout.addLayout(form)
     status = QLabel("Aguardando cadastro. A interface permanece disponível sem internet.")
     status.setWordWrap(True)
@@ -234,8 +254,9 @@ def _interactive_pair(config_path: Path) -> dict:
 
     def submit():
         key = key_input.text().strip()
-        if len(key) < 32:
-            status.setText("Informe a chave corporativa completa.")
+        recovery = bool(RECOVERY_CODE.fullmatch(key))
+        if len(key) < 32 and not recovery:
+            status.setText("Informe a chave corporativa ou o código de recuperação completo.")
             return
         button.setEnabled(False)
         status.setText("Conectando ao Nexus…")
@@ -243,6 +264,9 @@ def _interactive_pair(config_path: Path) -> dict:
 
         def work():
             try:
+                if recovery:
+                    signals.completed.emit(pair(OFFICIAL_SERVER, key, config_path))
+                    return
                 with _proxy_session() as session:
                     response = session.post(
                         OFFICIAL_SERVER + "/api/local-agent/v1/register-device",
@@ -260,7 +284,8 @@ def _interactive_pair(config_path: Path) -> dict:
                     signals.completed.emit(config)
             except Exception as exc:
                 log_failure("cadastro_dispositivo", exc, target=logging.getLogger(__name__))
-                signals.failed.emit("Nexus indisponível. Verifique a rede e tente novamente.")
+                signals.failed.emit("Código recusado, expirado ou Nexus indisponível." if recovery else
+                                    "Nexus indisponível. Verifique a rede e tente novamente.")
 
         threading.Thread(target=work, name="nexus-registration", daemon=True).start()
 
@@ -413,6 +438,68 @@ class AgentRuntime:
         self.identity = os.getenv("NEXUS_LOCAL_AGENT_IDENTITY", "")
         self.status = "Conectando"
         self.pending_registration = False
+        self.config_path = None
+        self.profile_id = ""
+        # Retido durante cada ciclo de login ou tarefa: quem o obtém sabe que nada está em execução.
+        self.cycle_lock = threading.Lock()
+        self.remote_auth.refuse_identity = self._refuse_identity
+
+    def _refuse_identity(self, identity: str) -> str | None:
+        if self.identity:
+            return None if identity == self.identity.casefold() else "profile_mismatch"
+        if self.pending_registration and any(
+                item.identity == identity and item.id != self.profile_id for item in profiles.list_profiles()):
+            return "profile_already_exists"
+        return None
+
+    def remember_identity(self, identity: str) -> None:
+        """Grava a identidade confirmada pelo servidor em pareamentos antigos que não a tinham."""
+        if self.pending_registration:
+            return  # O ciclo do agente grava a identidade junto com o fim do cadastro.
+        if self.config_path is None:
+            self.identity = identity
+            return
+        try:
+            config = load_config(self.config_path)
+            if not config.get("identity"):
+                save_config(self.config_path, {**config, "identity": identity})
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("Não foi possível atualizar a identidade local.")
+        self.identity = identity
+
+    def _server_active_jobs(self) -> int | None:
+        """Tarefas ainda em aberto no servidor; None quando não há como saber."""
+        try:
+            with _proxy_session(self.client.settings.server_url) as session:
+                response = session.get(self.client.settings.server_url + "/api/local-agent/v1/me",
+                                       headers=self.client.headers, timeout=15)
+            if response.status_code in (401, 403):
+                return 0  # Dispositivo revogado ou ainda sem vínculo não tem tarefa.
+            response.raise_for_status()
+            active = response.json().get("active_jobs")
+            return active if type(active) is int else None
+        except Exception as exc:
+            log_failure("consulta_tarefas_ativas", exc, target=logging.getLogger(__name__))
+            return None
+
+    def stop_if_idle(self, timeout: float = 20) -> str | None:
+        """Para de receber tarefas somente se nada estiver ativo; senão devolve o motivo e segue ativo."""
+        from modules.local_agent.op930_workspace import OP930Workspace
+
+        busy = "Há uma tarefa em andamento neste perfil. Aguarde a conclusão ou cancele-a no Nexus."
+        if self.current_task:
+            return busy
+        if not self.cycle_lock.acquire(timeout=timeout):
+            return busy if self.current_task else (
+                "Há um login SSW ou uma comunicação em andamento. Conclua ou feche a janela do SSW e tente novamente.")
+        try:
+            active = self._server_active_jobs()
+            if active or (active is None and OP930Workspace.pending()):
+                return busy
+            self.stop_event.set()
+            return None
+        finally:
+            self.cycle_lock.release()
 
     def _on_event(self, state, task, context):
         from datetime import datetime, timezone
@@ -439,66 +526,152 @@ class AgentRuntime:
 
     def run(self, update_status=None) -> None:
         last_network_check = 0.0
+        lock = getattr(self, "cycle_lock", None) or nullcontext()
         while not self.stop_event.is_set():
             previous_status = self.status
-            try:
-                ssw_changed = getattr(self, "ssw_network_changed", None)
-                if ssw_changed is not None and ssw_changed.is_set():
-                    self.remote_auth.proxy_needs_configuration = not _prepare_individual_proxy(interactive=False)
-                    ssw_changed.clear()
-                changed = getattr(self, "network_changed", None)
-                now = time.monotonic()
-                if changed is not None and (changed.is_set() or now - last_network_check >= 30):
-                    session = _proxy_session(self.client.settings.server_url)
-                    old_session = self.client.session
-                    self.client.session = session
-                    if old_session is not session:
-                        old_session.close()
-                    last_network_check = now
-                    changed.clear()
-                worked = self.remote_auth.run_once()
-                if not worked and not self.stop_event.is_set():
-                    worked = self.executor.run_once()
-                    if self.pending_registration and self.client.permission_revision is not None:
-                        try:
-                            response = self.client.session.get(
-                                self.client.settings.server_url + "/api/local-agent/v1/me",
-                                headers=self.client.headers, timeout=15)
-                            response.raise_for_status()
-                            identity = response.json().get("identity")
-                            if isinstance(identity, str) and "/" in identity:
-                                self.identity = identity
-                                config = load_config(self.config_path)
-                                config.pop("registration_pending", None)
-                                config["identity"] = identity
-                                save_config(self.config_path, config)
-                                self.pending_registration = False
-                        except (OSError, ValueError, requests.RequestException):
-                            logging.getLogger(__name__).warning("Não foi possível atualizar a identidade local.")
-                self.status = (PROXY_STATUS if self.remote_auth.proxy_needs_configuration else
-                               "Aguardando login SSW" if self.pending_registration else "Conectado")
-            except (AgentProtocolError, RemoteAuthError, requests.RequestException) as exc:
-                log_failure("poll", exc, target=logging.getLogger(__name__))
-                if getattr(self, "network_changed", None) is not None:
-                    self.network_changed.set()
-                worked = False
-                detail = str(exc)
-                self.status = ("Aguardando login SSW" if self.pending_registration and "HTTP 401" in detail else
-                               "Sessão expirada" if "HTTP 401" in detail else
-                               "Acesso revogado" if "HTTP 403" in detail else
-                               "Muitas solicitações" if "HTTP 429" in detail else
-                               "Conflito de sessão" if "HTTP 409" in detail else
-                               "Desconectado")
-            except Exception:
-                logging.getLogger(__name__).warning("Agent runtime failed")
-                if getattr(self, "network_changed", None) is not None:
-                    self.network_changed.set()
-                worked = False
-                self.status = "Atenção necessária"
+            with lock:
+                if self.stop_event.is_set():
+                    break
+                try:
+                    ssw_changed = getattr(self, "ssw_network_changed", None)
+                    if ssw_changed is not None and ssw_changed.is_set():
+                        self.remote_auth.proxy_needs_configuration = not _prepare_individual_proxy(interactive=False)
+                        ssw_changed.clear()
+                    changed = getattr(self, "network_changed", None)
+                    now = time.monotonic()
+                    if changed is not None and (changed.is_set() or now - last_network_check >= 30):
+                        session = _proxy_session(self.client.settings.server_url)
+                        old_session = self.client.session
+                        self.client.session = session
+                        if old_session is not session:
+                            old_session.close()
+                        last_network_check = now
+                        changed.clear()
+                    worked = self.remote_auth.run_once()
+                    if not worked and not self.stop_event.is_set():
+                        worked = self.executor.run_once()
+                        if self.pending_registration and self.client.permission_revision is not None:
+                            try:
+                                response = self.client.session.get(
+                                    self.client.settings.server_url + "/api/local-agent/v1/me",
+                                    headers=self.client.headers, timeout=15)
+                                response.raise_for_status()
+                                identity = response.json().get("identity")
+                                if isinstance(identity, str) and "/" in identity:
+                                    config = load_config(self.config_path)
+                                    config.pop("registration_pending", None)
+                                    config["identity"] = identity
+                                    save_config(self.config_path, config)
+                                    self.identity = identity
+                                    self.pending_registration = False
+                            except (OSError, ValueError, requests.RequestException):
+                                logging.getLogger(__name__).warning("Não foi possível atualizar a identidade local.")
+                    self.status = (PROXY_STATUS if self.remote_auth.proxy_needs_configuration else
+                                   "Aguardando login SSW" if self.pending_registration else "Conectado")
+                except (AgentProtocolError, RemoteAuthError, requests.RequestException) as exc:
+                    log_failure("poll", exc, target=logging.getLogger(__name__))
+                    if getattr(self, "network_changed", None) is not None:
+                        self.network_changed.set()
+                    worked = False
+                    detail = str(exc)
+                    self.status = ("Aguardando login SSW" if self.pending_registration and "HTTP 401" in detail else
+                                   "Sessão expirada" if "HTTP 401" in detail else
+                                   "Acesso revogado" if "HTTP 403" in detail else
+                                   "Muitas solicitações" if "HTTP 429" in detail else
+                                   "Conflito de sessão" if "HTTP 409" in detail else
+                                   "Desconectado")
+                except Exception:
+                    logging.getLogger(__name__).warning("Agent runtime failed")
+                    if getattr(self, "network_changed", None) is not None:
+                        self.network_changed.set()
+                    worked = False
+                    self.status = "Atenção necessária"
             if update_status is not None and self.status != previous_status and not self.stop_event.is_set():
                 update_status()
             if not worked:
                 self.stop_event.wait(self.poll_seconds)
+
+
+@dataclass(frozen=True)
+class ProfileChange:
+    runtime: AgentRuntime | None = None  # None: o perfil atual segue em uso.
+    message: str = ""
+    quit: bool = False
+
+
+def open_profile(profile: profiles.Profile, *, defer_network: bool = True) -> AgentRuntime:
+    """Prepara o agente com os dados do perfil; nada do perfil anterior é aproveitado."""
+    config = load_config(profile.config_path)
+    unprotect_token(str(config["token_dpapi"]))  # Falha antes de tocar no estado do processo.
+    profiles.activate(profile)
+    _configure_logging(profile.directory)
+    _apply_config(config)
+    runtime = AgentRuntime(defer_network=defer_network)
+    runtime.config_path = profile.config_path
+    runtime.profile_id = profile.id
+    runtime.pending_registration = bool(config.get("registration_pending"))
+    return runtime
+
+
+def _unlink_on_server(runtime: AgentRuntime) -> bool:
+    try:
+        with _proxy_session(runtime.client.settings.server_url) as session:
+            response = session.post(runtime.client.settings.server_url + "/api/local-agent/v1/logout",
+                                    headers=runtime.client.headers, timeout=20)
+        if response.status_code not in (204, 401, 403):
+            response.raise_for_status()
+        return True
+    except Exception as exc:
+        log_failure("desvincular_perfil", exc, target=logging.getLogger(__name__))
+        return False
+
+
+def change_profile(runtime: AgentRuntime, worker, target: str | None = None, *,
+                   unlink: bool = False) -> ProfileChange:
+    """Troca de perfil ou desvincula o atual. Fecha todo Chromium antes de abrir o próximo perfil."""
+    from modules.local_agent.lifecycle import drain
+    from ssw import browser_transport
+
+    external = not runtime.profile_id  # Aberto com --config: não participa da lista de perfis.
+    if not unlink and (external or profiles.find(target or "") is None):
+        return ProfileChange(message="Este perfil não existe mais neste computador.")
+    refusal = runtime.stop_if_idle()
+    if refusal:
+        return ProfileChange(message=refusal)
+    closed = drain(runtime, worker)
+    message = ""
+    if unlink:
+        if _unlink_on_server(runtime):
+            runtime.config_path.unlink(missing_ok=True)
+            following = None if external else profiles.current()
+            if following is None:
+                return ProfileChange(message="Perfil desvinculado do Nexus.", quit=True)
+            target, message = following.id, "Perfil desvinculado. Os demais perfis foram preservados."
+        else:
+            target = runtime.profile_id
+            message = "Não foi possível confirmar a desvinculação no servidor. O perfil foi mantido."
+            if external:
+                return ProfileChange(message=message, quit=True)
+    if not closed or not browser_transport.reopen_after_shutdown():
+        # Sem a confirmação de que o Chromium terminou, o próximo perfil só abre em um processo novo.
+        profiles.select(target)
+        return ProfileChange(message="A sessão anterior não encerrou por completo. "
+                                     "O agente será fechado; abra-o novamente.", quit=True)
+    for profile_id, notice in ((target, message),
+                               (runtime.profile_id, "Não foi possível abrir o perfil escolhido. O anterior foi mantido.")):
+        profile = profiles.find(profile_id)
+        if profile is None:
+            continue
+        try:
+            opened = open_profile(profile)
+        except Exception as exc:
+            log_failure("abrir_perfil", exc, target=logging.getLogger(__name__))
+            continue
+        profiles.select(profile.id)
+        runtime.client.session.close()
+        logging.getLogger(__name__).info("Perfil em uso agente=%s", opened.client.settings.agent_id)
+        return ProfileChange(opened, notice)
+    return ProfileChange(message="Não foi possível abrir nenhum perfil. O agente será fechado.", quit=True)
 
 
 def _run_tray(runtime: AgentRuntime) -> bool:
@@ -577,11 +750,28 @@ def _run_tray(runtime: AgentRuntime) -> bool:
     return repair
 
 
+def _open_first_usable(profile, *, listed: bool, defer_network: bool) -> AgentRuntime:
+    """Abre o perfil escolhido; um token ilegível em um perfil não impede o uso dos demais."""
+    others = [item for item in profiles.list_profiles() if item.id != profile.id] if listed else []
+    for index, item in enumerate((profile, *others)):
+        try:
+            runtime = open_profile(item, defer_network=defer_network)
+        except (OSError, ValueError) as exc:
+            log_failure("abrir_perfil", exc, target=logging.getLogger(__name__))
+            if index == len(others):
+                raise
+            continue
+        if listed:
+            profiles.select(item.id)
+        return runtime
+    raise AssertionError("inalcançável")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--server-url")
     parser.add_argument("--pair-code")
-    parser.add_argument("--config", type=Path, default=default_config_path())
+    parser.add_argument("--config", type=Path, help="Usa um pareamento avulso, fora dos perfis.")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--shutdown", action="store_true",
                         help="Pede à instância em execução que encerre (usado pelo instalador).")
@@ -598,41 +788,44 @@ def main() -> int:
         if server is None:
             return 0
         prioritize_session_end()
-    _configure_logging()
+    profile = profiles.external(args.config) if args.config else profiles.current()
+    if profile is not None:
+        profiles.activate(profile)
+    _configure_logging(profiles.profile_directory())
     from modules.local_agent.lifecycle import contain_child_processes
     contain_child_processes()
     _prepare_playwright()
     if args.server_url or args.pair_code:
         if not args.server_url or not args.pair_code:
             parser.error("--server-url e --pair-code devem ser usados juntos.")
-        config = pair(args.server_url, args.pair_code, args.config)
-    elif args.config.is_file():
-        config = load_config(args.config)
-        from datetime import datetime, timezone
-        try:
-            expired = bool(config.get("expires_at") and
-                           datetime.fromisoformat(config["expires_at"]) <= datetime.now(timezone.utc))
-        except (TypeError, ValueError):
-            expired = True
-        if expired and not args.once:
+        if not args.config:
+            profile = profiles.new_profile()  # Nunca sobrescreve o pareamento existente.
+        pair(args.server_url, args.pair_code, profile.config_path)
+    else:
+        previous = None
+        if profile is not None and profile.config_path.is_file():
+            config = load_config(profile.config_path)
+            from datetime import datetime, timezone
             try:
-                config = _interactive_pair(args.config)
+                expired = bool(config.get("expires_at") and
+                               datetime.fromisoformat(config["expires_at"]) <= datetime.now(timezone.utc))
+            except (TypeError, ValueError):
+                expired = True
+            if expired and not args.once:
+                previous = profile
+        if profile is None or not profile.config_path.is_file() or previous is not None:
+            if args.once and profiles.profile_directory().joinpath("enrollment.json").is_file():
+                raise RuntimeError("Cadastro antigo pendente; abra a interface para usar a chave corporativa.")
+            if not args.config:
+                profile = profiles.new_profile()
+            try:
+                _interactive_pair(profile.config_path)
             except RuntimeError:
                 return 1
-    elif args.config.with_name("enrollment.json").is_file():
-        if args.once:
-            raise RuntimeError("Cadastro antigo pendente; abra a interface para usar a chave corporativa.")
-        config = _interactive_pair(args.config)
-    else:
-        try:
-            config = _interactive_pair(args.config)
-        except RuntimeError:
-            return 1
-    _apply_config(config)
+            if previous is not None and not args.config:
+                previous.config_path.unlink(missing_ok=True)
     try:
-        runtime = AgentRuntime(defer_network=not args.once)
-        runtime.config_path = args.config
-        runtime.pending_registration = bool(config.get("registration_pending"))
+        runtime = _open_first_usable(profile, listed=not args.config, defer_network=not args.once)
     except Exception as exc:
         from modules.local_agent.windows_proxy import ProxyResolutionError
         if not args.once and isinstance(exc, ProxyResolutionError):

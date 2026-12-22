@@ -176,7 +176,8 @@ def login_run(
                 agent_id, offline_seconds=settings.agent_offline_seconds
             ):
                 raise ConnectionError(
-                    "O Nexus Local Agent deste computador está offline. Abra-o e tente novamente."
+                    f"O Nexus Local Agent deste computador está offline ou em outro perfil. "
+                    f"Abra-o, selecione o perfil {dominio}/{usuario} e tente novamente."
                 )
             binding = str(request.session.get("remote_auth_binding") or "")
             request_id = broker.create(
@@ -223,6 +224,8 @@ def login_run(
         session_id = criar_sessao(client)
         request.session["ssw_session_id"] = session_id
         request.session["ssw_dominio"] = client_domain(client)
+        # Vínculo de uso único: voltar à página e entrar em outro domínio nunca repete o anterior.
+        request.session["remote_auth_binding"] = secrets.token_urlsafe(48)
         request.session["oc73_observabilidade"] = usuario_pode_observar(
             account_name(client)
         )

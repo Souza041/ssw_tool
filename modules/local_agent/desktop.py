@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, 
     QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+from modules.local_agent import profiles
 from modules.local_agent.config import INDIVIDUAL_AGENT_VERSION
 from modules.local_agent.desktop_prefs import load, save
 
@@ -39,8 +40,8 @@ def _icon(color: str) -> QIcon:
 class Bridge(QObject):
     release = Signal(object)
     diagnostic = Signal(str)
-    logout_result = Signal(bool, str)
-    identity = Signal(str)
+    identity = Signal(object, str)
+    profile_changed = Signal(object)
     drained = Signal()
 
 
@@ -52,10 +53,10 @@ class AgentWindow(QMainWindow):
         self.bridge = Bridge()
         self.bridge.release.connect(self._show_release)
         self.bridge.diagnostic.connect(self._show_diagnostic)
-        self.bridge.logout_result.connect(self._show_logout_result)
         self.bridge.identity.connect(self._show_identity)
         self.bridge.drained.connect(self._finish_quit)
-        self.closing = self.finished = False
+        self.bridge.profile_changed.connect(self._profile_changed)
+        self.closing = self.finished = self.switching = self.quit_requested = False
         from modules.local_agent.lifecycle import SessionEndHandler
         self.session_end = SessionEndHandler(runtime, worker)
         self.release_data = None
@@ -130,6 +131,7 @@ class AgentWindow(QMainWindow):
         intro = QLabel("Acompanhe a conexão e a execução do agente neste computador.")
         intro.setObjectName("intro")
         layout.addWidget(intro)
+        layout.addWidget(self._profile_card())
         card = QFrame()
         card.setObjectName("card")
         card_layout = QVBoxLayout(card)
@@ -148,6 +150,115 @@ class AgentWindow(QMainWindow):
         layout.addWidget(card)
         layout.addStretch()
         return page
+
+    def _profile_card(self):
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(24, 18, 24, 18)
+        layout.setSpacing(10)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Perfil SSW"))
+        self.profile_select = QComboBox()
+        # A troca só acontece no botão: girar a roda do mouse sobre a lista não muda o perfil.
+        self.profile_select.currentIndexChanged.connect(lambda _index: self._update_profile_controls())
+        row.addWidget(self.profile_select, 1)
+        self.profile_use = QPushButton("Usar este perfil")
+        self.profile_use.clicked.connect(self.use_selected_profile)
+        row.addWidget(self.profile_use)
+        self.profile_add = QPushButton("Adicionar perfil SSW")
+        self.profile_add.clicked.connect(self.add_profile)
+        row.addWidget(self.profile_add)
+        layout.addLayout(row)
+        self.profile_hint = QLabel()
+        self.profile_hint.setWordWrap(True)
+        layout.addWidget(self.profile_hint)
+        self._reload_profiles()
+        return card
+
+    def _reload_profiles(self):
+        items = profiles.list_profiles()
+        current = getattr(self.runtime, "profile_id", "")
+        self.profile_select.blockSignals(True)
+        self.profile_select.clear()
+        for item in items:
+            self.profile_select.addItem(profiles.label(item, items), item.id)
+        self.profile_select.setCurrentIndex(self.profile_select.findData(current))
+        self.profile_select.blockSignals(False)
+        self._profiles_shown = self.runtime.identity
+        self._update_profile_controls()
+
+    def _update_profile_controls(self):
+        current = getattr(self.runtime, "profile_id", "")
+        locked = bool(self.runtime.current_task or self.switching or self.closing or not current)
+        self.profile_select.setEnabled(not locked)
+        self.profile_add.setEnabled(not locked)
+        self.profile_use.setEnabled(not locked and self.profile_select.currentData() not in (None, current))
+        self.profile_hint.setText(
+            "Trocando de perfil…" if self.switching else
+            "A troca de perfil fica bloqueada enquanto houver uma tarefa em andamento." if self.runtime.current_task else
+            "Cada perfil tem dispositivo, permissões e sessão SSW próprios. "
+            "Ao trocar, a janela do SSW é fechada e é preciso entrar novamente.")
+
+    def use_selected_profile(self):
+        self._change_profile(self.profile_select.currentData())
+
+    def add_profile(self):
+        """Cadastra um novo dispositivo Nexus neste computador; os perfis existentes não são alterados."""
+        waiting = next((item for item in profiles.list_profiles() if item.pending and item.readable), None)
+        if waiting is not None and waiting.id == getattr(self.runtime, "profile_id", ""):
+            self._inform("Este perfil novo ainda aguarda o primeiro login no Nexus.")
+            return
+        if waiting is None:
+            from modules.local_agent.windows_app import _interactive_pair
+            waiting = profiles.new_profile()
+            try:
+                _interactive_pair(waiting.config_path, parent=self)
+            except RuntimeError:
+                return
+        self._change_profile(waiting.id)
+
+    def _inform(self, message):
+        QMessageBox.information(self, "Perfis SSW", message)
+
+    def _change_profile(self, target=None, *, unlink=False):
+        if self.switching or self.closing:
+            return
+        self.switching = True
+        self._update_profile_controls()
+        runtime, worker = self.runtime, self.worker
+
+        def work():
+            from modules.local_agent.windows_app import ProfileChange, change_profile
+            try:
+                result = change_profile(runtime, worker, target, unlink=unlink)
+            except Exception as exc:
+                from modules.local_agent.executor import log_failure
+                log_failure("trocar_perfil", exc)
+                result = ProfileChange(message="Falha ao trocar de perfil. O agente será fechado; abra-o novamente.",
+                                       quit=True)
+            self.bridge.profile_changed.emit(result)
+        threading.Thread(target=work, name="nexus-profile", daemon=True).start()
+
+    def _profile_changed(self, result):
+        self.switching = False
+        if result.runtime is not None:
+            self.runtime = result.runtime
+            self.worker = threading.Thread(target=self.runtime.run, name="nexus-agent", daemon=True)
+            self.session_end.runtime, self.session_end.worker = self.runtime, self.worker
+            self.worker.start()
+            self._last_status = None
+            self.pairing.setText(f"Agente: {self.runtime.client.settings.agent_id}")
+            self.check_identity()
+        self._reload_profiles()
+        self.refresh()
+        if self.quit_requested:
+            self.quit()
+            return
+        if result.message:
+            self._inform(result.message)
+        if result.quit:
+            self.quit()
 
     def _activities(self):
         page, layout = self._page("Atividades")
@@ -217,7 +328,7 @@ class AgentWindow(QMainWindow):
         form.addRow(self.notifications)
         layout.addLayout(form)
         layout.addWidget(QLabel("A conexão SSW e suas credenciais de proxy são configuradas separadamente."))
-        logout_button = QPushButton("Desvincular este computador")
+        logout_button = QPushButton("Desvincular o perfil em uso")
         logout_button.clicked.connect(self.logout)
         layout.addWidget(logout_button)
         layout.addStretch()
@@ -289,11 +400,16 @@ class AgentWindow(QMainWindow):
             QFrame#card QLabel {{background:transparent}}
             QPushButton,QComboBox,QLineEdit,QTextEdit {{border:1px solid {colors[2]};border-radius:7px;padding:9px}}
             QPushButton:hover {{background:{colors[2]}}}
+            QWidget#pages QPushButton:disabled,QWidget#pages QComboBox:disabled {{color:#8fa3af;border-style:dashed}}
         """)
 
     def refresh(self):
         status = "Encerrando após concluir a tarefa" if self.closing else self.runtime.status
         self.status.setText("Estado: " + status)
+        if self.runtime.identity != self._profiles_shown:
+            self._reload_profiles()
+        else:
+            self._update_profile_controls()
         self.identity.setText("Identidade SSW: " + (self.runtime.identity or "Indisponível"))
         permissions = self.runtime.client.permissions
         self.permissions.setText("Automações autorizadas: " +
@@ -312,7 +428,7 @@ class AgentWindow(QMainWindow):
         if status != self._last_status:
             color = "#31d0aa" if status == "Conectado" else "#eab65c" if status in ("Executando", "Conectando") or self.closing else "#e47777"
             self.tray.setIcon(_icon(color))
-            self.tray.setToolTip("Nexus Local Agent · " + status)
+            self.tray.setToolTip(" · ".join(filter(None, ("Nexus Local Agent", self.runtime.identity, status))))
             if self._last_status and self.prefs["notifications"] and status in ("Conectado", "Desconectado"):
                 self.tray.showMessage("Nexus Local Agent", status)
             self._last_status = status
@@ -330,22 +446,26 @@ class AgentWindow(QMainWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def check_identity(self):
+        runtime = self.runtime
+
         def work():
             try:
                 from modules.local_agent.windows_app import _proxy_session
-                response = _proxy_session(self.runtime.client.settings.server_url).get(
-                    self.runtime.client.settings.server_url + "/api/local-agent/v1/me",
-                    headers=self.runtime.client.headers, timeout=15)
+                response = _proxy_session(runtime.client.settings.server_url).get(
+                    runtime.client.settings.server_url + "/api/local-agent/v1/me",
+                    headers=runtime.client.headers, timeout=15)
                 response.raise_for_status()
                 identity = response.json().get("identity", "")
                 if isinstance(identity, str):
-                    self.bridge.identity.emit(identity)
+                    self.bridge.identity.emit(runtime, identity)
             except Exception:
                 pass
         threading.Thread(target=work, daemon=True).start()
 
-    def _show_identity(self, identity):
-        self.runtime.identity = identity
+    def _show_identity(self, runtime, identity):
+        if runtime is not self.runtime or not identity:
+            return  # Resposta atrasada do perfil anterior.
+        runtime.remember_identity(identity)
         self.identity.setText("Identidade SSW: " + (identity or "Indisponível"))
 
     def _show_release(self, data):
@@ -444,6 +564,9 @@ class AgentWindow(QMainWindow):
         """Encerra em segundo plano: a janela segue respondendo a um desligamento do Windows."""
         if self.closing:
             return
+        if self.switching:
+            self.quit_requested = True  # Conclui assim que a troca devolver o controle.
+            return
         self.closing = True
         self.runtime.stop_event.set()
         self.refresh()
@@ -463,29 +586,15 @@ class AgentWindow(QMainWindow):
 
     def logout(self):
         if self.runtime.current_task:
-            QMessageBox.information(self, "Desvincular computador", "Aguarde a conclusão da tarefa em andamento.")
+            self._inform("Aguarde a conclusão da tarefa em andamento.")
             return
-        def work():
-            from ssw.browser_transport import cancel_pending_logins
-            self.runtime.stop_event.set()
-            cancel_pending_logins()
-            self.worker.join()
-            try:
-                response = self.runtime.client.session.post(
-                    self.runtime.client.settings.server_url + "/api/local-agent/v1/logout",
-                    headers=self.runtime.client.headers, timeout=20)
-                if response.status_code not in (204, 401, 403):
-                    response.raise_for_status()
-                self.runtime.config_path.unlink(missing_ok=True)
-                self.bridge.logout_result.emit(True, "Computador desvinculado do Nexus.")
-            except Exception:
-                self.bridge.logout_result.emit(False, "Não foi possível confirmar a desvinculação no servidor. Reinicie o agente para tentar novamente.")
-        threading.Thread(target=work, name="nexus-logout", daemon=True).start()
-
-    def _show_logout_result(self, completed, message):
-        QMessageBox.information(self, "Desvincular computador", message)
-        if completed:
-            self.quit()
+        answer = QMessageBox.question(
+            self, "Desvincular perfil",
+            f"Desvincular {self.runtime.identity or 'este perfil'} deste computador?\n\n"
+            "Os demais perfis são preservados. Para voltar a usar este, será preciso cadastrá-lo de novo.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            self._change_profile(unlink=True)
 
 
 def instance_name() -> str:
@@ -579,4 +688,4 @@ def run_desktop(runtime, server, *, start_minimized=False):
     finally:
         if not window.finished:
             from modules.local_agent.lifecycle import drain
-            drain(runtime, worker)
+            drain(window.runtime, window.worker)
