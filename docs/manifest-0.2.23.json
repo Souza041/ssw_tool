@@ -1,0 +1,11 @@
+{
+  "version": "0.2.23",
+  "sha256": "c8af2c0d79b2642aa44025848024f1036fffc371dddc651090f01a042cf8750c",
+  "size": 270195517,
+  "published_at": null,
+  "changelog": "Suporte aos domínios SSW ROD e BTR nas automações compartilhadas. Inclui o encerramento seguro no desligamento do Windows da 0.2.22. Na atualização a partir da 0.2.21 ou anterior, use Sair na bandeja antes de instalar.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}

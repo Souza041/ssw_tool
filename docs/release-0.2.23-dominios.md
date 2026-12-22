@@ -1,6 +1,6 @@
 # Nexus 0.2.23 · domínios SSW ROD e BTR
 
-Branch `fix/op930-resiliencia`. Código da release: commit `@CODE@`. O deploy, a publicação do instalador e qualquer lançamento real são manuais. Não há migration de schema nem alteração de dados existentes.
+Branch `fix/op930-resiliencia`. Código da release: commit `70771f74d902434e31a9f9df7e3a004d805aae32`. O deploy, a publicação do instalador e qualquer lançamento real são manuais. Não há migration de schema nem alteração de dados existentes.
 
 ## Configuração
 
@@ -43,8 +43,8 @@ A regra da 0.2.21 não mudou: a gravação só vale com a última decisão audit
 
 | Arquivo | SHA256 | Bytes |
 | --- | --- | ---: |
-| `NexusAgentSetup-0.2.23.exe` | `@SETUP@` | @SIZE@ |
-| `NexusAgent.exe` (dentro do instalador) | `@EXE@` | |
+| `NexusAgentSetup-0.2.23.exe` | `c8af2c0d79b2642aa44025848024f1036fffc371dddc651090f01a042cf8750c` | 270.195.517 |
+| `NexusAgent.exe` (dentro do instalador) | `3ba12401b4a030e22f4aeb5136f480cd3a97302c122b26bb11ad64a1b9175853` | |
 
 Sem assinatura Authenticode, como nas versões anteriores. A 0.2.23 contém a 0.2.22, que não precisa ser publicada. Os instaladores 0.2.21 e 0.2.22 não foram sobrescritos.
 
@@ -55,7 +55,7 @@ Atende ROD e BTR de imediato, sem atualizar agentes. Rode na VPS como `automacao
 ```bash
 set -euo pipefail
 cd /home/automacao/bots/ssw_tool
-REL=@CODE@
+REL=70771f74d902434e31a9f9df7e3a004d805aae32
 PY=/home/automacao/venv/bin/python
 DB=/var/lib/nexus/local-agent.sqlite3
 ENV=/etc/nexus/local-agent.env
@@ -131,7 +131,7 @@ R=/home/automacao/nexus-release-0223
   --root /var/lib/nexus/agent-releases publish "$R/NexusAgentSetup-0.2.23.exe" \
   --version 0.2.23 --minimum-version 0.2.7 --policy optional \
   --changelog "$R/CHANGELOG-0.2.23.md" \
-  --sha256 @SETUP@
+  --sha256 c8af2c0d79b2642aa44025848024f1036fffc371dddc651090f01a042cf8750c
 ```
 
 ## Conferência em BTR
