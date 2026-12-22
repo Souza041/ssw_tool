@@ -372,6 +372,7 @@ class WindowsRemoteAuthExecutor:
                 "Unidade inicial observada invalida.": "unit_invalid",
                 "O prazo do login humano expirou; conclua credenciais e CAPTCHA no Chromium.": "human_timeout",
                 "Nao foi possivel iniciar ou confirmar o Chromium do SSW.": "browser_failure",
+                "Login SSW cancelado: o Nexus Local Agent está sendo encerrado.": "agent_shutdown",
                 "O proxy recusou a autenticação. Use Configurar proxy.": "proxy_auth_required",
                 "Credenciais do proxy indisponíveis. Use Configurar proxy.": "proxy_credentials_unavailable",
             }

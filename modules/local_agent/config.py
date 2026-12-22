@@ -43,7 +43,7 @@ MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
 }) | MANUAL_SSW_TASKS
-INDIVIDUAL_AGENT_VERSION = "0.2.21"
+INDIVIDUAL_AGENT_VERSION = "0.2.22"
 TASK_RE = re.compile(r"^[a-z][a-z0-9_.-]{2,99}$")
 TRUE_VALUES = {"1", "true", "yes", "sim", "on"}
 

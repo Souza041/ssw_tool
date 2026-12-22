@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import re
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
@@ -35,6 +36,7 @@ LOGIN_FORM_SELECTOR = (
 )
 MENU_MARKER_SELECTOR = 'input[name="f3"][maxlength="3"]'
 MENU_UNIT_SELECTOR = "input[name='f2']"
+LOGIN_CANCELLED = "Login SSW cancelado: o Nexus Local Agent está sendo encerrado."
 
 _CAPTCHA_MARKERS = (
     re.compile(rb"(?:google\.com|recaptcha\.net)/recaptcha/", re.I),
@@ -256,7 +258,14 @@ def _request_failure_reason(message: str) -> str:
     return "transport_failure"
 
 
+_live_workers: set["_BrowserWorker"] = set()
+_live_workers_lock = threading.Lock()
+_shutting_down = threading.Event()
+
+
 class _BrowserWorker:
+    _closing: threading.Event | None = None
+
     def __init__(
         self,
         *,
@@ -274,11 +283,14 @@ class _BrowserWorker:
         self._commands: queue.Queue[tuple[str, Any, Future] | None] = queue.Queue()
         self._ready: Future = Future()
         self._authenticated = False
+        self._closing = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
             name=f"ssw-browser-{identity.user}",
             daemon=True,
         )
+        with _live_workers_lock:
+            _live_workers.add(self)
         self._thread.start()
 
     def wait_ready(self) -> None:
@@ -297,21 +309,28 @@ class _BrowserWorker:
         self._commands.put((command, value, future))
         return future.result(timeout=timeout)
 
-    def close(self) -> None:
+    def request_close(self) -> None:
+        self._closing.set()  # Interrompe o login humano, que não lê a fila de comandos.
+        self._commands.put(("close", None, Future()))
+
+    def close(self, timeout: float = 15) -> bool:
+        """Retorna somente depois que Chromium e driver terminaram, ou no prazo."""
         if self._thread.is_alive():
-            future: Future = Future()
-            self._commands.put(("close", None, future))
-            try:
-                future.result(timeout=15)
-            except Exception:
-                pass
+            self.request_close()
+            self._thread.join(timeout)
         self._authenticated = False
+        return not self._thread.is_alive()
+
+    def _raise_if_closing(self) -> None:
+        if self._closing is not None and self._closing.is_set():
+            raise SSWBrowserAuthenticationError(LOGIN_CANCELLED)
 
     def _run(self) -> None:
         manager = browser = context = page = None
         try:
             from playwright.sync_api import sync_playwright
 
+            self._raise_if_closing()
             manager = sync_playwright().start()
             browser = manager.chromium.launch(**_browser_launch_options(self.proxy))
             browser.on("disconnected", self._browser_disconnected)
@@ -365,6 +384,8 @@ class _BrowserWorker:
                         getattr(resource, method)()
                     except Exception:
                         pass
+            with _live_workers_lock:
+                _live_workers.discard(self)
 
     def _browser_disconnected(self, *_args) -> None:
         self._authenticated = False
@@ -397,6 +418,7 @@ class _BrowserWorker:
         elapsed = 0
         observed_domain = observed_user = ""
         while elapsed < deadline_ms:
+            self._raise_if_closing()
             if not _same_origin(page.url, self.base_url):
                 raise SSWBrowserAuthenticationError(
                     "O Chromium saiu da origem oficial; a sessao foi descartada."
@@ -680,6 +702,8 @@ def authenticated_browser_transport(
                         lease.release()
             current.shutdown()
             _registry.pop(identity, None)
+        if _shutting_down.is_set():
+            raise SSWBrowserAuthenticationError(LOGIN_CANCELLED)
         worker = _BrowserWorker(
             identity=identity,
             base_url=base_url,
@@ -732,4 +756,30 @@ def discard_all_browser_transports() -> None:
         transport.shutdown()
 
 
-atexit.register(discard_all_browser_transports)
+def cancel_pending_logins() -> None:
+    """Recusa novos logins e interrompe os que aguardam o usuário; preserva sessões em uso.
+
+    Não usa _registry_lock: ele fica retido durante todo o login humano.
+    """
+    _shutting_down.set()
+    with _live_workers_lock:
+        workers = list(_live_workers)
+    for worker in workers:
+        if not worker._ready.done():
+            worker.request_close()
+
+
+def shutdown_browsers(timeout: float = 15) -> bool:
+    """Fecha todos os Chromium deste processo e espera o término, até o prazo."""
+    _shutting_down.set()
+    with _live_workers_lock:
+        workers = list(_live_workers)
+    for worker in workers:
+        worker.request_close()
+    deadline = time.monotonic() + timeout
+    for worker in workers:
+        worker._thread.join(max(0.0, deadline - time.monotonic()))
+    return not any(worker._thread.is_alive() for worker in workers)
+
+
+atexit.register(shutdown_browsers)

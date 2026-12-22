@@ -1,0 +1,11 @@
+{
+  "version": "0.2.22",
+  "sha256": "d7d2cf997d97bdbe008bc12eb10ab34439a2911acf15a92752a64feb532eb811",
+  "size": 270164733,
+  "published_at": null,
+  "changelog": "Corrige o aviso de pasta temporária _MEI que bloqueava o desligamento do Windows: agente instalado em pasta (onedir), encerramento em logoff e desligamento, e Chromium do agente sempre fechado na saída. Na atualização, use Sair na bandeja antes de instalar.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}

@@ -22,9 +22,8 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="NexusAgent",
     debug=False,
     bootloader_ignore_signals=False,
@@ -34,3 +33,5 @@ exe = EXE(
     disable_windowed_traceback=False,
     target_arch=None,
 )
+# onedir: nada é extraído para %TEMP%\_MEI, então não há pasta temporária a remover na saída.
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=True, name="NexusAgent")

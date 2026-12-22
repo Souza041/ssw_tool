@@ -28,6 +28,9 @@ if ($Version -and $Version -ne $protocolVersion) {
 $Version = $protocolVersion
 if (-not $BuildLabel) { $BuildLabel = $Version }
 if ($BuildLabel -notmatch '^[A-Za-z0-9._-]+$') { throw "BuildLabel inválido." }
+if (Test-Path (Join-Path $root "dist\installer\$BuildLabel\NexusAgentSetup-$Version.exe")) {
+    throw "O instalador $BuildLabel já existe e não será sobrescrito."
+}
 & $pythonExe -m pip install --disable-pip-version-check -r (Join-Path $root "requirements.txt") -r (Join-Path $root "requirements-agent.txt")
 if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar as dependências do build." }
 $env:PLAYWRIGHT_BROWSERS_PATH = $browserRoot
@@ -35,7 +38,7 @@ $env:PLAYWRIGHT_BROWSERS_PATH = $browserRoot
 if ($LASTEXITCODE -ne 0) { throw "Falha ao preparar o Chromium do build." }
 & $pythonExe -m PyInstaller --clean --noconfirm (Join-Path $root "deploy\local_agent\NexusAgent.spec") --distpath (Join-Path $root "dist") --workpath (Join-Path $root "build\pyinstaller")
 if ($LASTEXITCODE -ne 0) { throw "Falha no PyInstaller." }
-$agentExe = Join-Path $root "dist\NexusAgent.exe"
+$agentExe = Join-Path $root "dist\NexusAgent\NexusAgent.exe"
 if (-not (Test-Path $agentExe)) { throw "PyInstaller não gerou NexusAgent.exe." }
 if ([string]::IsNullOrWhiteSpace($Iscc)) {
     $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue

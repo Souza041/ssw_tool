@@ -53,7 +53,8 @@ def _configure_logging() -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(path, maxBytes=512_000, backupCount=2, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    for name in (__name__, "modules.local_agent.remote_auth", "modules.local_agent.ssw_tasks.gce", "modules.local_agent.executor"):
+    for name in (__name__, "modules.local_agent.remote_auth", "modules.local_agent.ssw_tasks.gce", "modules.local_agent.executor",
+                 "modules.local_agent.lifecycle"):
         logger = logging.getLogger(name)
         logger.setLevel(logging.INFO)
         logger.addHandler(handler)
@@ -582,15 +583,24 @@ def main() -> int:
     parser.add_argument("--pair-code")
     parser.add_argument("--config", type=Path, default=default_config_path())
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--shutdown", action="store_true",
+                        help="Pede à instância em execução que encerre (usado pelo instalador).")
     args = parser.parse_args()
+    if args.shutdown:
+        from modules.local_agent.desktop import request_shutdown
+        return request_shutdown()
     if args.once:
         mutex = _single_instance()
     else:
         from modules.local_agent.desktop import establish_instance
+        from modules.local_agent.lifecycle import prioritize_session_end
         _, server = establish_instance()
         if server is None:
             return 0
+        prioritize_session_end()
     _configure_logging()
+    from modules.local_agent.lifecycle import contain_child_processes
+    contain_child_processes()
     _prepare_playwright()
     if args.server_url or args.pair_code:
         if not args.server_url or not args.pair_code:

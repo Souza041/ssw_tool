@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import threading
 from urllib.parse import urljoin, urlsplit
@@ -40,6 +41,7 @@ class Bridge(QObject):
     diagnostic = Signal(str)
     logout_result = Signal(bool, str)
     identity = Signal(str)
+    drained = Signal()
 
 
 class AgentWindow(QMainWindow):
@@ -52,6 +54,10 @@ class AgentWindow(QMainWindow):
         self.bridge.diagnostic.connect(self._show_diagnostic)
         self.bridge.logout_result.connect(self._show_logout_result)
         self.bridge.identity.connect(self._show_identity)
+        self.bridge.drained.connect(self._finish_quit)
+        self.closing = self.finished = False
+        from modules.local_agent.lifecycle import SessionEndHandler
+        self.session_end = SessionEndHandler(runtime, worker)
         self.release_data = None
         self._last_status = None
         self.setWindowTitle("Nexus Local Agent")
@@ -286,7 +292,7 @@ class AgentWindow(QMainWindow):
         """)
 
     def refresh(self):
-        status = self.runtime.status
+        status = "Encerrando após concluir a tarefa" if self.closing else self.runtime.status
         self.status.setText("Estado: " + status)
         self.identity.setText("Identidade SSW: " + (self.runtime.identity or "Indisponível"))
         permissions = self.runtime.client.permissions
@@ -304,7 +310,7 @@ class AgentWindow(QMainWindow):
             self.progress.setText("Progresso: Indisponível")
         self.history.setPlainText("\n".join(f"{x['at']} · {x['task']} · {x['state']}" for x in self.runtime.history))
         if status != self._last_status:
-            color = "#31d0aa" if status == "Conectado" else "#eab65c" if status in ("Executando", "Conectando") else "#e47777"
+            color = "#31d0aa" if status == "Conectado" else "#eab65c" if status in ("Executando", "Conectando") or self.closing else "#e47777"
             self.tray.setIcon(_icon(color))
             self.tray.setToolTip("Nexus Local Agent · " + status)
             if self._last_status and self.prefs["notifications"] and status in ("Conectado", "Desconectado"):
@@ -425,17 +431,44 @@ class AgentWindow(QMainWindow):
         event.ignore()
         self.hide()
 
+    def nativeEvent(self, event_type, message):
+        if os.name == "nt" and bytes(event_type) == b"windows_generic_MSG":
+            from ctypes import wintypes
+            msg = wintypes.MSG.from_address(int(message))
+            result = self.session_end.handle(msg.message, msg.wParam or 0, msg.lParam or 0)
+            if result is not None:
+                return True, result
+        return super().nativeEvent(event_type, message)
+
     def quit(self):
+        """Encerra em segundo plano: a janela segue respondendo a um desligamento do Windows."""
+        if self.closing:
+            return
+        self.closing = True
         self.runtime.stop_event.set()
+        self.refresh()
+
+        def work():
+            from modules.local_agent.lifecycle import drain
+            try:
+                drain(self.runtime, self.worker)
+            finally:
+                self.bridge.drained.emit()
+        threading.Thread(target=work, name="nexus-shutdown", daemon=True).start()
+
+    def _finish_quit(self):
+        self.finished = True
         self.tray.hide()
-        QApplication.instance().quit()
+        QApplication.instance().exit(0)
 
     def logout(self):
         if self.runtime.current_task:
             QMessageBox.information(self, "Desvincular computador", "Aguarde a conclusão da tarefa em andamento.")
             return
         def work():
+            from ssw.browser_transport import cancel_pending_logins
             self.runtime.stop_event.set()
+            cancel_pending_logins()
             self.worker.join()
             try:
                 response = self.runtime.client.session.post(
@@ -455,7 +488,55 @@ class AgentWindow(QMainWindow):
             self.quit()
 
 
-def establish_instance(name="NexusLocalAgentDesktop"):
+def instance_name() -> str:
+    return os.environ.get("NEXUS_LOCAL_AGENT_INSTANCE") or "NexusLocalAgentDesktop"
+
+
+def request_shutdown(name=None, *, timeout: float = 60) -> int:
+    """Encerra a instância em execução. 0: parada; 2: tarefa em andamento; 3: sem resposta."""
+    from modules.local_agent.lifecycle import wait_process_exit
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841 - exigido pelo QLocalSocket
+    socket = QLocalSocket()
+    socket.connectToServer(name or instance_name())
+    if not socket.waitForConnected(1000):
+        return 0
+    socket.write(b"quit")
+    socket.waitForBytesWritten(1000)
+    if not socket.bytesAvailable() and not socket.waitForReadyRead(5000):
+        return 3
+    reply = bytes(socket.readAll()).split()
+    if reply[:1] == [b"busy"]:
+        return 2
+    if len(reply) != 2 or reply[0] != b"closing" or not reply[1].isdigit():
+        return 3
+    return 0 if wait_process_exit(int(reply[1]), timeout) else 3
+
+
+def serve_instance(server, window) -> None:
+    """Atende "show" (segunda abertura) e "quit" (instalador e desinstalador)."""
+    def accept():
+        while (socket := server.nextPendingConnection()) is not None:
+            def read(socket=socket):
+                command = bytes(socket.readAll())
+                if command == b"show":
+                    window.restore()
+                elif command == b"quit":
+                    busy = bool(window.runtime.current_task)
+                    socket.write(b"busy" if busy else b"closing %d" % os.getpid())
+                    socket.flush()
+                    if not busy:
+                        window.quit()
+            socket.readyRead.connect(read)
+            socket.disconnected.connect(socket.deleteLater)
+            if socket.bytesAvailable():
+                read()
+    server.newConnection.connect(accept)
+    accept()
+
+
+def establish_instance(name=None):
+    name = name or instance_name()
     app = QApplication.instance() or QApplication([])
     socket = QLocalSocket()
     socket.connectToServer(name)
@@ -483,16 +564,19 @@ def run_desktop(runtime, server, *, start_minimized=False):
     splash.showMessage("Inicializando Nexus Local Agent…", Qt.AlignCenter)
     splash.show()
     app.processEvents()
-    worker = threading.Thread(target=runtime.run, name="nexus-agent", daemon=False)
+    worker = threading.Thread(target=runtime.run, name="nexus-agent", daemon=True)
     worker.start()
     window = AgentWindow(runtime, worker)
-    server.newConnection.connect(lambda: (server.nextPendingConnection().deleteLater(), window.restore()))
+    window.winId()  # Garante a janela nativa que recebe o fim de sessão, mesmo iniciando oculta.
+    serve_instance(server, window)
     window._apply_theme()
     splash.finish(window)
     if not start_minimized:
         window.show()
     try:
-        return app.exec()
+        # "Sair" pode concluir durante a splash, antes de existir o loop principal.
+        return 0 if window.finished else app.exec()
     finally:
-        runtime.stop_event.set()
-        worker.join()
+        if not window.finished:
+            from modules.local_agent.lifecycle import drain
+            drain(runtime, worker)
