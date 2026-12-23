@@ -1,6 +1,6 @@
 # Nexus 0.2.24 · vários perfis SSW no mesmo computador
 
-Branch `fix/op930-resiliencia`. Código da release: commit `456818e91970ebaeb86d139e26b304916269d969`. Deploy, publicação e lançamentos reais são manuais. Não há migration de schema.
+Branch `fix/op930-resiliencia`. Backend: commit `fa47afda63cf6f2300985fe20d9ec40d1eba970c`. Agente 0.2.24: gerado do commit `456818e91970ebaeb86d139e26b304916269d969`; os ajustes posteriores são só do backend e não exigem outro instalador. Deploy, publicação e lançamentos reais são manuais. Não há migration de schema.
 
 ## Como funciona
 
@@ -56,7 +56,7 @@ Se o perfil antigo do mesmo usuário ainda aparecer no computador, selecione-o e
 
 ## OP380: unidade MDZ
 
-O Budget Center aceita a MDZ junto das seis unidades atuais, ou uma planilha só com ela. A aba pode se chamar `ROD MDZ Orç 2027` ou `MDZ Orç 2027`. Uma aba com prefixo de outro domínio é recusada.
+O Budget Center aceita a MDZ junto das seis unidades atuais, ou uma planilha só com ela. A aba pode se chamar `ROD MDZ Orç 2027` ou `MDZ Orç 2027`. 
 
 - O evento vem da coluna `EVENTO` (E na planilha da MDZ) e os valores, das 12 colunas `PREV.` do exercício. `REAL`, `VAR. %` e totais são ignorados.
 - O código da filial vem da grade devolvida pelo SSW. Não há código fixo no Nexus.
@@ -70,6 +70,26 @@ Para repetir a validação, sem acesso ao SSW:
 ```powershell
 python -B -m scripts.homologar_op380_financeiro --planilha "$env:USERPROFILE\Downloads\Orçamento Rod MDZ 2027.xlsx"
 ```
+
+## OP380: planilhas com vários domínios
+
+O domínio de cada aba vem do nome (`BTR GRU Orç 2027`) ou do título na linha 1 (`BTR – Orçamento 2027`). Sem nenhum dos dois, a aba segue o modelo original e pertence à ROD.
+
+| Aba de `BTR_Orcamento_2027.xlsx` | Destino | Eventos | Acréscimos | Total |
+| --- | --- | ---: | ---: | ---: |
+| `MDZ Orç 2027` | BTR/MDZ | 128 | 137 | R$ 23.284.722,67 |
+| `MTZ Orç 2027` | BTR/MTZ | 128 | 327 | R$ 7.530.030,99 |
+| `BTR GRU Orç 2027` | BTR/GRU | 128 | 57 | R$ 1.020.805,00 |
+| **Total BTR** | | | **521** | **R$ 31.835.558,66** |
+| `ROD MDZ Orç 2027` (oculta) | ROD/MDZ | 128 | 502 | R$ 9.374.129,00 |
+
+- Só entram abas do domínio da sessão. As demais são ignoradas, com aviso na importação e na prévia.
+- Bases históricas, consolidados e outros exercícios ficam fora.
+- O título genérico do domínio e o filtro `<>GRU` são aceitos. Se o cabeçalho citar outro domínio ou outra unidade, ou excluir a própria unidade, o arquivo inteiro é bloqueado.
+- A prévia, a confirmação e a autorização mostram domínio, unidade, exercício, orçamento e filial. Os dois últimos vêm da consulta ao SSW.
+- As reservas e confirmações continuam separadas por domínio. BTR/MDZ e ROD/MDZ não se misturam.
+
+O XLSX é lido em memória e nunca é alterado.
 
 ## Artefatos
 
@@ -87,7 +107,7 @@ Primeiro o backend, depois o agente. Também serve se a 0.2.23 ainda não foi im
 ```bash
 set -euo pipefail
 cd /home/automacao/bots/ssw_tool
-REL=456818e91970ebaeb86d139e26b304916269d969
+REL=fa47afda63cf6f2300985fe20d9ec40d1eba970c
 PY=/home/automacao/venv/bin/python
 DB=/var/lib/nexus/local-agent.sqlite3
 ENV=/etc/nexus/local-agent.env
@@ -105,9 +125,9 @@ assert active == 0, f"{active} gravação(ões) OP380 ativas; aguarde antes do d
 print("sem gravações OP380 ativas")
 PY
 sudo install -d -m 0700 "$BK"
-echo "$OLD" | sudo tee "$BK/commit.pre-0224"
-sudo cp -a "$ENV" "$BK/local-agent.env.pre-0224"
-sudo "$PY" - "$DB" "$BK/local-agent.pre-0224.sqlite3" <<'PY'
+echo "$OLD" | sudo tee "$BK/commit.pre-0224-op380"
+sudo cp -a "$ENV" "$BK/local-agent.env.pre-0224-op380"
+sudo "$PY" - "$DB" "$BK/local-agent.pre-0224-op380.sqlite3" <<'PY'
 import sqlite3, sys
 src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 dst = sqlite3.connect(sys.argv[2])
@@ -116,7 +136,7 @@ assert dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 dst.close(); src.close()
 print("backup íntegro:", sys.argv[2])
 PY
-sudo chmod 0600 "$BK/local-agent.pre-0224.sqlite3"
+sudo chmod 0600 "$BK/local-agent.pre-0224-op380.sqlite3"
 sudo supervisorctl stop ssw_web
 git switch --detach "$REL"
 sudo "$PY" - "$ENV" <<'PY'
@@ -175,8 +195,8 @@ set -euo pipefail
 cd /home/automacao/bots/ssw_tool
 BK=/var/backups/nexus
 sudo supervisorctl stop ssw_web
-git switch --detach "$(sudo cat "$BK/commit.pre-0224")"
-sudo cp -a "$BK/local-agent.env.pre-0224" /etc/nexus/local-agent.env
+git switch --detach "$(sudo cat "$BK/commit.pre-0224-op380")"
+sudo cp -a "$BK/local-agent.env.pre-0224-op380" /etc/nexus/local-agent.env
 sudo supervisorctl start ssw_web
 sleep 5
 sudo supervisorctl status ssw_web
