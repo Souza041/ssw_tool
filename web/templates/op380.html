@@ -47,7 +47,7 @@
         <button type="submit">Simular unidades pendentes</button>
       </form>
     </div>
-    <p id="budget-error" role="alert" {% if not dispatch %}hidden{% endif %}>{% if dispatch %}Não foi possível enfileirar {{ dispatch|join(', ') }}. Confira a conexão e a versão do agente antes de retomar.{% endif %}</p>
+    <p id="budget-error" role="alert" {% if not dispatch %}hidden{% endif %}>{% if dispatch %}Não foi possível enfileirar {{ dispatch|join(', ') }}. O motivo aparece em cada unidade.{% endif %}</p>
     <div id="budget-units" class="budget-unit-grid" role="group" aria-label="Orçamento por unidade"></div>
     <noscript><p>Ative o JavaScript para acompanhar as unidades, consultar a grade e confirmar a prévia.</p>
       <ul>{% for unit in run.units %}<li>{{ unit.unit }} · {{ unit.state }}</li>{% endfor %}</ul>
@@ -93,5 +93,5 @@
   <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "company": run.company, "year": run.year, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize, "canWrite": can_write}|tojson }}</script>
   {% endif %}
 </div>
-<script src="/static/op380.js?v=2" defer></script>
+<script src="/static/op380.js?v=3" defer></script>
 {% endblock %}

@@ -6,7 +6,7 @@
   {% if error %}<div class="nexus-error" role="alert">{{ error }}</div>{% endif %}
   <form method="post" id="ssw-login-form" autocomplete="on">
   <input type="hidden" name="login_csrf" value="{{ login_csrf }}">
-  <div class="auth-fields"><div><label for="dominio">Domínio</label><select id="dominio" name="dominio" required>{% for domain in domains|default(['ROD']) %}<option value="{{ domain }}"{% if domain == selected_domain|default('') %} selected{% endif %}>{{ domain }}</option>{% endfor %}</select></div><div><label for="unidade">Unidade</label><input id="unidade" name="unidade" value="CWB" required></div></div>
+  <div class="auth-fields"><div><label for="dominio">Domínio</label><select id="dominio" name="dominio" required>{% for domain in domains|default(['ROD']) %}<option value="{{ domain }}"{% if domain == selected_domain|default('') %} selected{% endif %}>{{ domain }}</option>{% endfor %}</select></div><div><label for="unidade">Unidade</label><input id="unidade" name="unidade" value="CWB" placeholder="Unidade em que o SSW abre" required></div></div>
   {% if not browser_auth %}<label for="cpf">CPF</label><input id="cpf" name="cpf" inputmode="numeric" maxlength="14" placeholder="000.000.000-00" autocomplete="off" required>{% endif %}
   <label for="usuario">Usuário</label><input id="usuario" name="usuario" autocomplete="username" required placeholder="Seu usuário SSW">
   {% if browser_auth %}<label for="agent_id">Identificador do dispositivo (obrigatório no primeiro acesso)</label><input id="agent_id" name="agent_id" autocomplete="off" placeholder="Identificador exibido no aplicativo Nexus">{% endif %}
@@ -20,6 +20,10 @@
 fetch('/api/local-agent/v1/release').then(r=>r.json()).then(release=>{if(!release.available)return;const box=document.getElementById('agent-download');const link=document.createElement('a');link.href=release.download_url;link.textContent='Baixar Nexus Local Agent '+release.version;box.append(link,document.createTextNode(' · '+(release.size/1048576).toFixed(1)+' MiB · '+release.platform));}).catch(()=>{});
 function mask(v){const d=v.replace(/\D/g,'').slice(0,11);return d.replace(/^(\d{3})(\d)/,'$1.$2').replace(/^(\d{3})\.(\d{3})(\d)/,'$1.$2.$3').replace(/\.(\d{3})(\d)/,'.$1-$2')}
 if(cpf){cpf.addEventListener('input',()=>cpf.value=mask(cpf.value));cpf.addEventListener('input',()=>cpf.setCustomValidity(''));}
+// CWB é a unidade sugerida só para ROD; nos demais domínios, o usuário informa a dele.
+const domain=document.getElementById('dominio'),unit=document.getElementById('unidade');
+function suggest(){if(domain.value==='ROD'){if(!unit.value)unit.value='CWB'}else if(unit.value==='CWB')unit.value=''}
+domain.addEventListener('change',suggest);suggest();
 if(show){show.addEventListener('click',()=>{senha.type=senha.type==='password'?'text':'password';show.textContent=senha.type==='password'?'Mostrar':'Ocultar'});}
 form.addEventListener('submit',e=>{if(cpf){const digits=cpf.value.replace(/\D/g,'');if(digits.length!==11){e.preventDefault();cpf.setCustomValidity('Informe um CPF com 11 dígitos.');cpf.reportValidity();return}cpf.setCustomValidity('');cpf.value=digits;}btn.disabled=true;btn.textContent='Aguardando autenticação no Chromium...'});
 })();

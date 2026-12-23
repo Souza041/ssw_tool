@@ -190,14 +190,20 @@ def test_upload_follows_the_session_domain_and_shows_what_was_ignored(tmp_path, 
 
     def access(request, scope=TASK):
         domain = session["domain"]
-        client = SimpleNamespace(dominio=domain, agent_id=f"agent-{domain}", session_binding="z" * 32,
+        client = SimpleNamespace(dominio=domain, agent_id=f"agent-{domain.lower()}", session_binding="z" * 32,
                                  identity_payload=lambda: dict(dominio=domain, usuario="ana", unidade="CWB",
                                                                session_binding="z" * 32))
         return client, f"{domain.lower()}/ana", runs
 
     sent = []
     monkeypatch.setattr(op380, "access", access)
-    monkeypatch.setattr(op380, "enqueue_ssw_task", lambda task, payload, **kwargs: sent.append(payload) or f"j{len(sent)}")
+
+    def enqueue(task, payload, *, idempotency_key, target_agent_id, **_):
+        sent.append(payload)
+        return runs.repo.enqueue(task=task, payload=payload, max_attempts=1,
+                                 idempotency_key=idempotency_key, target_agent_id=target_agent_id)
+
+    monkeypatch.setattr(op380, "enqueue_ssw_task", enqueue)
     raw = domain_workbook(*BTR_SHEETS)
     with TestClient(app) as client:
         client.get("/fixture-session")
@@ -905,6 +911,82 @@ def test_agent_dispatch_uses_bound_transport_and_only_read(monkeypatch):
     acquire.assert_called_once_with(domain="ROD", user="operador", session_binding="y" * 32)
     assert read.call_args.args[0].session is transport
     transport.acquire_operation.return_value.release.assert_called_once()
+
+
+@pytest.mark.parametrize("domain,typed,opened,target", [
+    ("BTR", "CWB", "MTZ", "GRU"),  # O formulário do Nexus sugere CWB; o SSW da BTR abre em MTZ.
+    ("BTR", "MTZ", "MTZ", "MTZ"),
+    ("ROD", "CWB", "CWB", "MDZ"),
+])
+def test_job_carries_the_unit_opened_by_ssw_and_agent_check_still_guards(
+        tmp_path, monkeypatch, domain, typed, opened, target):
+    from modules.local_agent import ssw_tasks
+    from operations import op380 as protocol
+    from ssw import browser_transport
+    from ssw.browser_transport import SSWBrowserAuthenticationError
+    from unittest.mock import Mock
+    from web.session_store import RemoteAuthenticatedClient
+
+    repo = LocalAgentRepository(tmp_path / "agent.db")
+    monkeypatch.setattr(op380, "load_server_settings", lambda: SimpleNamespace(agent_offline_seconds=90))
+    client = RemoteAuthenticatedClient(domain, "ana", typed, "z" * 48, "agent-1")
+    other = RemoteAuthenticatedClient(domain, "ana", typed, "w" * 48, "agent-1")
+    stranger = RemoteAuthenticatedClient(domain, "ana", typed, "z" * 48, "agent-2")
+
+    def report(state):
+        for agent, sessions in (("agent-1", [{"session_binding": "z" * 48, "state": state,
+                                              "operation": "", "observed_unit": opened}]), ("agent-2", [])):
+            repo.claim(agent_id=agent, capabilities={TASK}, lease_seconds=60, sessions=sessions)
+
+    assert op380.session_identity(client, repo) == client.identity_payload()  # Agente ainda não reportou.
+    report("authenticated")
+    identity = op380.session_identity(client, repo)
+    assert identity == {**client.identity_payload(), "unidade": opened}
+    # Outro vínculo ou outro agente nunca herda a unidade desta sessão.
+    assert op380.session_identity(other, repo)["unidade"] == typed
+    assert op380.session_identity(stranger, repo)["unidade"] == typed
+
+    transport = Mock(observed_unit=opened)
+    acquire = Mock(return_value=transport)
+    read = Mock(return_value=grid())
+    monkeypatch.setattr(browser_transport, "require_browser_session", acquire)
+    monkeypatch.setattr(protocol, "consult", read)
+    payload = {**identity, "unidade_relatorio": target, "ano": "2027"}
+    assert ssw_tasks._run_manual_ssw(TASK, payload, Mock()) == {"op380_grid": grid()}
+    acquire.assert_called_once_with(domain=domain, user="ana", session_binding="z" * 48)
+    assert read.call_args.args[1:] == (target, 2027)
+    # A conferência do agente segue ativa: unidade divergente é recusada sem tocar no SSW.
+    transport.observed_unit = "XYZ"
+    with pytest.raises(SSWBrowserAuthenticationError):
+        ssw_tasks._run_manual_ssw(TASK, payload, Mock())
+    assert read.call_count == 1 and not transport.request.called
+    report("reauthentication_required")
+    assert op380.session_identity(client, repo) == client.identity_payload()
+
+
+def test_query_and_write_dispatch_use_the_opened_unit(monkeypatch):
+    from unittest.mock import Mock
+
+    sent = []
+    monkeypatch.setattr(op380, "load_server_settings", lambda: SimpleNamespace(
+        agent_offline_seconds=90, max_payload_bytes=1, max_result_bytes=1))
+    monkeypatch.setattr(op380, "enqueue_ssw_task", lambda task, payload, **kwargs: sent.append((task, payload)) or "job")
+    identity = dict(dominio="BTR", usuario="ana", unidade="CWB", session_binding="z" * 48)
+    client = SimpleNamespace(agent_id="a", session_binding="z" * 48, identity_payload=lambda: dict(identity))
+    runs = Mock()
+    runs.repo.session_status.return_value = {"state": "authenticated", "observed_unit": "MTZ"}
+    runs.queue.side_effect = lambda run, code, owner, agent, enqueue: enqueue(2027, "k")
+    runs.queue_write.side_effect = lambda run, unit, owner, agent, preview, enqueue, **limits: enqueue(
+        {"unidade_relatorio": unit}, "w")
+    record = {"id": "r", "units": [{"unit": "GRU", "state": "IMPORTADA", "job": None}]}
+    assert op380.queue_units(client, "btr/ana", runs, record) == {}
+    monkeypatch.setattr(op380, "access", lambda request, scope=TASK: (client, "btr/ana", runs))
+    monkeypatch.setattr(op380, "validate_csrf", lambda *args: None)
+    request = SimpleNamespace(state=SimpleNamespace(op380_agent_version="0.2.24"))
+    op380.authorize_write(request, "r", "c", "GRU", "p", "GRAVAR GRU")
+    assert [task for task, _ in sent] == [OP380_TASK, OP380_WRITE]
+    assert all((item["dominio"], item["unidade"], item["unidade_relatorio"]) == ("BTR", "MTZ", "GRU")
+               for _, item in sent)
 
 
 def long_grid(count=150):

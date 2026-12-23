@@ -25,6 +25,8 @@ from ssw.browser_transport import LOGIN_PATH, _browser_launch_options, _load_pla
 HOST = 'tms.ssw.inf.br'
 ORIGIN = f'https://{HOST}'
 ENDPOINTS = {'/bin/ssw1155', '/bin/menu01'}
+# Página vazia que o SSW abre no popup da grade; só estado HTTP e tempo são registrados.
+POPUP_PATH = '/blank.html'
 SCRIPT_NAMES = ('ssw1155', 'srcore', 'ssw', 'lookup')
 STATIC_SCRIPT_PATH = re.compile(r'/scripts/(ssw1155|srcore|ssw|lookup)(?:_[0-9]{1,12})?\.js')
 MAX_SCRIPT_BYTES = 2 * 1024 * 1024
@@ -107,7 +109,7 @@ class Capture:
                 return
             path = url.path
         else:
-            path = url.path if url.path in ENDPOINTS else '/[oculto]'
+            path = url.path if url.path in ENDPOINTS or url.path == POPUP_PATH else '/[oculto]'
         method = request.method if request.method in {'GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'} else 'OTHER'
         entry = {
             '_id': len(self.entries) + 1, 'startedDateTime': utc_now(), 'time': 0,

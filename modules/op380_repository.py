@@ -131,11 +131,21 @@ class BudgetRuns:
             if row is None or row["state"] not in ("IMPORTADA", "ERRO_CONSULTA", "DIVERGENCIAS",
                                                     "SIMULACAO_EXPIRADA", "AGUARDANDO_AGENTE"):
                 raise ValueError("A unidade já tem uma execução ou não pode ser simulada.")
-            if row["agent"] and row["agent"] != agent and row["state"] == "AGUARDANDO_AGENTE":
-                raise ValueError("Retome a consulta no agente original.")
-            if row["state"] == "AGUARDANDO_AGENTE" and row["job"]:
+            pending = row["state"] == "AGUARDANDO_AGENTE"
+            if pending and row["job"]:
+                if row["agent"] != agent:
+                    raise ValueError("Retome a consulta no agente original.")
                 return
-            generation = row["generation"] + (row["state"] != "AGUARDANDO_AGENTE")
+            generation = row["generation"] + (not pending)
+            if pending:
+                # Lacuna entre a unidade e a fila: retoma o mesmo job, exceto se ele já terminou sem grade.
+                job = db.execute("SELECT status,target_agent_id FROM local_agent_jobs WHERE idempotency_key=?",
+                                 (f"op380:{run}:{unit}:{generation}",)).fetchone()
+                same_agent = job is None or job["target_agent_id"] == agent
+                if not same_agent and job["status"] in {"QUEUED", "LEASED"}:
+                    raise ValueError("Retome a consulta no agente original.")
+                if job is not None and not (same_agent and job["status"] in {"QUEUED", "LEASED", "SUCCEEDED"}):
+                    generation += 1
             db.execute("""UPDATE op380_units SET state='AGUARDANDO_AGENTE', generation=?, job=NULL, agent=?,
                           snapshot=NULL, preview=NULL, budget=NULL WHERE run=? AND unit=?""",
                        (generation, agent, run, unit))
@@ -143,11 +153,17 @@ class BudgetRuns:
         key = f"op380:{run}:{unit}:{generation}"
         try:
             job = enqueue(record["year"], key)
-        except (ValueError, RuntimeError):
-            with self.repo._connect() as db:
+        except (ValueError, RuntimeError) as exc:
+            with self.repo._transaction(immediate=True) as db:
                 existing = db.execute("""SELECT id FROM local_agent_jobs
                                          WHERE idempotency_key=? AND target_agent_id=? AND task='ssw.manual.op380'""",
                                       (key, agent)).fetchone()
+                # Sem job, a unidade volta a aceitar nova consulta e guarda o motivo da recusa.
+                if existing is None and db.execute(
+                        """UPDATE op380_units SET state='ERRO_CONSULTA',snapshot=? WHERE run=? AND unit=?
+                           AND generation=? AND state='AGUARDANDO_AGENTE' AND job IS NULL""",
+                        (dump({"changes": [], "errors": [str(exc)]}), run, unit, generation)).rowcount:
+                    self.audit(db, run, unit, owner, "ERRO_CONSULTA")
             if existing is None:
                 raise
             job = existing["id"]
@@ -163,7 +179,8 @@ class BudgetRuns:
                 continue
             remote = lookup(unit)
             grid = None
-            issue = "Consulta não confirmada. Verifique a conexão do agente."
+            # A rota informa a causa identificada; sem ela, não se supõe falha de conexão.
+            issue = (remote or {}).get("issue") or "Consulta não confirmada pelo agente. Consulte novamente."
             if remote and remote["status"] == "SUCCEEDED":
                 result = remote["result"]
                 try:
@@ -175,7 +192,8 @@ class BudgetRuns:
                     if isinstance(result, dict) and result.get("op380_error") == "unidade_divergente":
                         issue = "A abertura ou a grade não confirmou a unidade solicitada. Nenhum outro orçamento foi selecionado."
                     else:
-                        issue = "Grade ou exercício não confirmado pelo formulário SSW."
+                        issue = ("O SSW respondeu, mas a grade não veio no formato ou exercício esperado. "
+                                 "A sessão está válida.")
             elif remote and remote["status"] in {"QUEUED", "LEASED"}:
                 continue
             if grid:

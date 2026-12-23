@@ -1311,9 +1311,12 @@ class LocalAgentRepository:
                 UPDATE local_agent_jobs
                 SET status=?, result_json=?, error_message=?, finished_at=?, updated_at=?,
                     lease_token=?, lease_expires_at=NULL,
-                    payload_json=CASE WHEN ? THEN '{}' ELSE payload_json END
+                    payload_json=CASE WHEN ? THEN json_object('unidade', json_extract(payload_json, '$.unidade'))
+                                      WHEN ? THEN '{}' ELSE payload_json END
                 WHERE id=?
-            """, (status, result_json, safe_error, timestamp, timestamp, receipt, row["task"] in MANUAL_SSW_TASKS, job_id))
+            """, (status, result_json, safe_error, timestamp, timestamp, receipt,
+                  # Consulta OP380 malsucedida guarda só a unidade da sessão, para o diagnóstico.
+                  row["task"] == OP380_TASK and status == "FAILED", row["task"] in MANUAL_SSW_TASKS, job_id))
             db.execute(
                 "UPDATE local_agent_agents SET current_job_id=NULL, last_seen_at=? WHERE agent_id=?",
                 (timestamp, agent_id),

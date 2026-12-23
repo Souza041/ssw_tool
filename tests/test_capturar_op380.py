@@ -126,7 +126,11 @@ def test_ignores_other_origins_and_does_not_store_sensitive_url_parts(tmp_path):
         method = 'GET'
 
     capture.request(Request())
-    assert 'private-session' not in (capture.folder / 'eventos.jsonl').read_text()
+    popup = Request()
+    popup.url = 'https://tms.ssw.inf.br/blank.html?v=private-session'
+    capture.request(popup)
+    events = (capture.folder / 'eventos.jsonl').read_text()
+    assert 'private-session' not in events and 'https://tms.ssw.inf.br/blank.html"' in events
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Requer Windows DPAPI.')

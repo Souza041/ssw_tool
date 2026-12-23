@@ -348,9 +348,21 @@
       data.units.filter(unit => unit.rows.length).length + ' de ' + data.units.length + ' unidades com consulta concluída.';
     retry.hidden = !data.units.some(unit => eligible.has(unit.state) && !unit.running);
     retry.querySelector('button').disabled = Boolean(active);
-    listUnits(); indicators(scope()); detail(scope()); approval(data.units);
+    listUnits(); indicators(scope()); detail(scope()); approval(data.units); showFailures();
   }
   function showError(message) { error.hidden = !message; error.textContent = message; }
+  let reported = '';
+  function showFailures() {
+    const reasons = new Map();
+    data.units.filter(unit => unit.state === 'ERRO_CONSULTA').forEach(unit => {
+      const reason = unit.errors.join(' ') || 'Consulta não concluída.';
+      reasons.set(reason, [...(reasons.get(reason) || []), unit.unit]);
+    });
+    const message = [...reasons].map(([reason, units]) => units.join(', ') + ' · ' + reason).join(' ');
+    // Sem falha de consulta, só remove o aviso que esta função exibiu.
+    if (message || reported) showError(message);
+    reported = message;
+  }
   async function poll(force = false) {
     if (polling) return;
     polling = true;

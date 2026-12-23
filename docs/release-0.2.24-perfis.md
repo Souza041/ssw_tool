@@ -91,6 +91,29 @@ O domínio de cada aba vem do nome (`BTR GRU Orç 2027`) ou do título na linha 
 
 O XLSX é lido em memória e nunca é alterado.
 
+## OP380: consultas que falhavam em BTR
+
+Eram duas causas, ambas no backend:
+
+1. **Unidade da sessão.** O agente só executa a tarefa se a unidade recebida for a mesma em que o SSW abriu. O login sugeria `CWB`, e na BTR o SSW abre em `MTZ`. O agente recusava antes de acessar o SSW e registrava `session_expired`.
+2. **Nova tentativa.** Importar de novo a mesma planilha reabria a execução antiga e ignorava as unidades com falha: nenhum job era criado, mesmo depois de um novo login.
+
+O que mudou:
+
+- A OP380 envia a unidade informada pelo agente para aquela sessão. A filial orçada segue em campo próprio. O agente continua conferindo domínio, usuário, vínculo e unidade.
+- **Simular unidades pendentes** e a reimportação da mesma planilha criam jobs novos para as consultas com falha, na sessão atual. Prévias, autorizações e gravações nunca são refeitas por esse caminho.
+- Se a tarefa não puder ser enfileirada, a unidade mostra o motivo e aceita outra tentativa.
+- A tela informa a causa: unidade divergente, identidade recusada, nova autenticação, prazo, proxy, rede, agente sem resposta ou formato da grade.
+- O login só sugere `CWB` em ROD. Nos outros domínios, informe a unidade em que o SSW abre: as demais automações ainda usam a unidade digitada.
+
+| Unidades | Situação |
+| --- | --- |
+| BTR: GRU, MDZ e MTZ | Testadas com o SSW simulado; falta a consulta real |
+| ROD: MTZ, CWB, JOI, GRU, POA e FRT | Fluxo homologado mantido; coberto por teste |
+| ROD: MDZ | Coberta por teste |
+
+**Popup em `about:blank`:** não participa dos jobs, que consultam o SSW sem abrir janela. O SSW abre `/blank.html` e só depois escreve a grade; enquanto essa página não carrega, o popup fica em branco. Isso foi reproduzido em laboratório no Chromium do agente. A demora no ambiente real ainda não foi medida. `scripts/capturar_op380.py` agora registra o estado HTTP e o tempo dessa página.
+
 ## Artefatos
 
 | Arquivo | SHA256 | Bytes |
@@ -125,9 +148,9 @@ assert active == 0, f"{active} gravação(ões) OP380 ativas; aguarde antes do d
 print("sem gravações OP380 ativas")
 PY
 sudo install -d -m 0700 "$BK"
-echo "$OLD" | sudo tee "$BK/commit.pre-0224-op380"
-sudo cp -a "$ENV" "$BK/local-agent.env.pre-0224-op380"
-sudo "$PY" - "$DB" "$BK/local-agent.pre-0224-op380.sqlite3" <<'PY'
+echo "$OLD" | sudo tee "$BK/commit.pre-0224-op380-btr"
+sudo cp -a "$ENV" "$BK/local-agent.env.pre-0224-op380-btr"
+sudo "$PY" - "$DB" "$BK/local-agent.pre-0224-op380-btr.sqlite3" <<'PY'
 import sqlite3, sys
 src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 dst = sqlite3.connect(sys.argv[2])
@@ -136,7 +159,7 @@ assert dst.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 dst.close(); src.close()
 print("backup íntegro:", sys.argv[2])
 PY
-sudo chmod 0600 "$BK/local-agent.pre-0224-op380.sqlite3"
+sudo chmod 0600 "$BK/local-agent.pre-0224-op380-btr.sqlite3"
 sudo supervisorctl stop ssw_web
 git switch --detach "$REL"
 sudo "$PY" - "$ENV" <<'PY'
@@ -171,6 +194,26 @@ curl -sS http://127.0.0.1:8000/login | grep -o '<option value="[A-Z]*"'
 
 O último comando deve listar `ROD` e `BTR`. Agentes anteriores continuam funcionando.
 
+### Conferência depois do deploy
+
+1. Entre no Nexus com BTR, seu usuário e a unidade `MTZ`. Conclua o login no Chromium.
+2. Abra a importação da BTR e clique em **Simular unidades pendentes**. Não é preciso importar de novo.
+3. Na VPS, confira que há três jobs com UUID e horário novos. O comando só consulta:
+
+```bash
+sudo /home/automacao/venv/bin/python - /var/lib/nexus/local-agent.sqlite3 <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+for row in db.execute("""SELECT u.unit, u.state, u.generation, j.id, j.status, j.created_at, j.progress_total, j.error_message
+                         FROM op380_units u JOIN op380_imports i ON i.id=u.run
+                         LEFT JOIN local_agent_jobs j ON j.id=u.job
+                         WHERE i.company='BTR' ORDER BY j.created_at DESC LIMIT 12"""):
+    print(row)
+PY
+```
+
+`progress_total` igual a 0 em um job com falha indica recusa antes de acessar o SSW; 1 indica falha durante a consulta. Não grave nada antes de conferir orçamento, filial e prévia de cada unidade.
+
 ## Publicação do agente
 
 Transfira `NexusAgentSetup-0.2.24.exe` e `CHANGELOG-0.2.24.md` para `/home/automacao/nexus-release-0224/` e rode na VPS:
@@ -195,8 +238,8 @@ set -euo pipefail
 cd /home/automacao/bots/ssw_tool
 BK=/var/backups/nexus
 sudo supervisorctl stop ssw_web
-git switch --detach "$(sudo cat "$BK/commit.pre-0224-op380")"
-sudo cp -a "$BK/local-agent.env.pre-0224-op380" /etc/nexus/local-agent.env
+git switch --detach "$(sudo cat "$BK/commit.pre-0224-op380-btr")"
+sudo cp -a "$BK/local-agent.env.pre-0224-op380-btr" /etc/nexus/local-agent.env
 sudo supervisorctl start ssw_web
 sleep 5
 sudo supervisorctl status ssw_web

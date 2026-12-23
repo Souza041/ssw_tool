@@ -3,6 +3,8 @@
 import csv
 from datetime import date, timedelta
 from io import StringIO
+import logging
+import re
 import secrets
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
@@ -19,6 +21,7 @@ from ssw.domains import client_domain
 from web.session_store import RemoteAuthenticatedClient, obter_client
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/op380")
 templates = Jinja2Templates(directory="web/templates")
 PRIVATE = {"Cache-Control": "private, no-store"}
@@ -57,17 +60,62 @@ def owned(runs, run, owner):
         raise HTTPException(404, "Execução OP380 não encontrada.") from None
 
 
+# Categorias que o agente registra em error_message: "Exceção: falha no handler (categoria)".
+FAILURES = {
+    "timeout": "O SSW não respondeu no prazo.",
+    "connection": "A conexão com o SSW foi interrompida durante a consulta.",
+    "dns": "O agente não localizou o endereço do SSW na rede.",
+    "proxy": "O proxy recusou ou interrompeu o acesso ao SSW. Confira Configurar proxy no agente.",
+    "tls": "O certificado da conexão com o SSW não foi aceito.",
+    "http": "O SSW devolveu um erro HTTP.",
+    "transport": "O Chromium do agente não concluiu a requisição ao SSW.",
+}
+
+
+AGENT_LOST = "O agente deixou de responder durante a consulta."
+NOT_CLAIMED = f"O agente não buscou a tarefa em {OP380_QUEUE_SECONDS // 60} minutos."
+
+
+def failure_issue(job, repo):
+    """Causa de uma consulta malsucedida. O agente 0.2.24 chama toda recusa de sessão de session_expired."""
+    message = job["error_message"] or ""
+    if job["status"] == "CANCELLED":
+        return NOT_CLAIMED if "expirou na fila" in message else "A consulta foi cancelada antes de terminar."
+    if message.startswith("Lease expirado"):
+        return AGENT_LOST
+    found = re.search(r"\(([a-z_]+)\)\s*\Z", message)
+    category = found[1] if found else ""
+    if category != "session_expired":
+        return FAILURES.get(category, "O agente encontrou um erro interno na consulta. Confira o log do agente.")
+    if job["progress_total"]:
+        return "O SSW pediu nova autenticação durante a consulta. Entre no Nexus novamente e repita a consulta."
+    # O agente só informa progresso depois de conferir domínio, usuário, vínculo e unidade.
+    sent = job["payload"].get("unidade")
+    binding = (job["concurrency_key"] or "").removeprefix("ssw.session:")
+    opened = repo.session_status(
+        agent_id=job["target_agent_id"], session_binding=binding,
+        offline_seconds=load_server_settings().agent_offline_seconds)["observed_unit"] if binding else ""
+    if sent and opened and sent != opened:
+        return (f"Unidade divergente: o SSW abriu em {opened}, mas a tarefa foi enviada com {sent}. "
+                "O agente recusou antes de acessar o SSW. Repita a consulta.")
+    return ("O agente recusou a identidade da tarefa antes de acessar o SSW: a sessão deste login não está mais "
+            "aberta ou difere em domínio, usuário ou unidade. Faça novo login no Nexus e repita a consulta.")
+
+
 def sync(record, runs):
     def lookup(unit):
         job = runs.repo.get_job(unit["job"], log_limit=0)
         if not job or job["target_agent_id"] != unit["agent"] or job["task"] != TASK:
-            return None
-        now = utc_text(utc_now())
-        if job["status"] == "LEASED" and job["lease_expires_at"] < now:
-            return None
+            return {"status": "LOST", "issue": "A tarefa desta consulta não foi localizada na fila do agente."}
+        if job["status"] == "LEASED" and job["lease_expires_at"] < utc_text(utc_now()):
+            return {"status": "LOST", "issue": AGENT_LOST}
         if job["status"] == "QUEUED" and job["created_at"] < utc_text(utc_now() - timedelta(seconds=OP380_QUEUE_SECONDS)):
             runs.repo.request_cancel(unit["job"])
-            return None
+            return {"status": "LOST", "issue": NOT_CLAIMED}
+        if job["status"] in {"FAILED", "CANCELLED"}:
+            job["issue"] = failure_issue(job, runs.repo)
+            logger.warning("OP380 consulta falhou job=%s filial=%s unidade_sessao=%s progresso=%s causa=%s",
+                           job["id"], unit["unit"], job["payload"].get("unidade"), job["progress_total"], job["issue"])
         return job
     runs.sync(record, lookup)
     record = owned(runs, record["id"], record["owner"])
@@ -78,6 +126,20 @@ def sync(record, runs):
         return job
     runs.sync_writes(record, write_lookup)
     return owned(runs, record["id"], record["owner"])
+
+
+def session_identity(client, repo):
+    """Identidade do job com a unidade em que o SSW abriu, e não a digitada no login do Nexus.
+
+    A filial orçada segue à parte, em unidade_relatorio. O agente continua conferindo
+    domínio, usuário, vínculo e unidade antes de qualquer requisição ao SSW.
+    """
+    identity = client.identity_payload()
+    session = repo.session_status(agent_id=client.agent_id, session_binding=client.session_binding,
+                                  offline_seconds=load_server_settings().agent_offline_seconds)
+    if session["state"] in {"authenticated", "busy"} and session["observed_unit"]:
+        identity["unidade"] = session["observed_unit"]
+    return identity
 
 
 def queue_units(client, owner, runs, record, selected=None):
@@ -91,7 +153,7 @@ def queue_units(client, owner, runs, record, selected=None):
             continue
         try:
             runs.queue(record["id"], code, owner, client.agent_id, lambda year, key: enqueue_ssw_task(
-                TASK, {**client.identity_payload(), "unidade_relatorio": code, "ano": str(year)},
+                TASK, {**session_identity(client, runs.repo), "unidade_relatorio": code, "ano": str(year)},
                 idempotency_key=key, concurrency_key=f"ssw.session:{client.session_binding}",
                 target_agent_id=client.agent_id, priority=40))
         except (ValueError, RuntimeError) as exc:
@@ -162,9 +224,11 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
         raise HTTPException(422, "Uma das unidades selecionadas está ausente da planilha.")
     run = runs.create(owner, client.dominio.upper(), year, file_hash,
                       {unit: {**data[unit], "ignored": ignored} for unit in units})
-    record = owned(runs, run, owner)
-    # Reopening an identical import resumes units left without a job, without replaying results.
-    record["units"] = [u for u in record["units"] if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE"}]
+    # Importação idêntica reabre a mesma execução: consultas pendentes ou malsucedidas ganham novo job
+    # na sessão atual. Prévias, autorizações e gravações existentes nunca são refeitas aqui.
+    record = await run_in_threadpool(lambda: sync(owned(runs, run, owner), runs))
+    record["units"] = [u for u in record["units"]
+                       if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE", "ERRO_CONSULTA"}]
     errors = await run_in_threadpool(queue_units, client, owner, runs, record)
     if errors:
         # Session storage carries only affected unit codes, never a transport exception.
@@ -176,7 +240,8 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
 def start(request: Request, csrf: str = Form(...), run: str = Form(...), unit: str = Form(default="")):
     client, owner, runs = access(request)
     validate_csrf(request, csrf)
-    record = owned(runs, run, owner)
+    # Sem sincronizar, uma falha ainda não lida seria tratada como consulta em andamento.
+    record = sync(owned(runs, run, owner), runs)
     if unit and unit not in {entry["unit"] for entry in record["units"]}:
         raise HTTPException(404, "Unidade não encontrada nesta importação.")
     errors = queue_units(client, owner, runs, record, unit)
@@ -244,7 +309,7 @@ def authorize_write(request: Request, run: str, csrf: str = Form(...), unit: str
     try:
         runs.queue_write(run, unit, owner, client.agent_id, preview,
                          lambda payload, key: enqueue_ssw_task(
-                             OP380_WRITE, {**client.identity_payload(), **payload},
+                             OP380_WRITE, {**session_identity(client, runs.repo), **payload},
                              idempotency_key=key, concurrency_key=f"ssw.session:{client.session_binding}",
                              target_agent_id=client.agent_id, priority=40),
                          max_payload_bytes=settings.max_payload_bytes, max_result_bytes=settings.max_result_bytes,
