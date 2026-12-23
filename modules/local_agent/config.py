@@ -43,7 +43,7 @@ MANUAL_SSW_QUEUE_SECONDS = 120
 INDIVIDUAL_TASKS = frozenset({
     "system.ping", GCE_QUERY_TASK, "ssw.op001.nfd", "ssw.op001.transporte", "ssw.session.close",
 }) | MANUAL_SSW_TASKS
-INDIVIDUAL_AGENT_VERSION = "0.2.24"
+INDIVIDUAL_AGENT_VERSION = "0.2.25"
 # Publicam ou importam na base central da ROD. Outro domínio nunca as executa.
 CENTRAL_DOMAIN_TASKS = frozenset({
     GCE_PIPELINE_TASK, GCE_QUERY_TASK, MANUAL_SSW_ROUTES["/documentos-lg/executar"],

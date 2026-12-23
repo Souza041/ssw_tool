@@ -103,7 +103,9 @@ def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
                 or [(r[0], r[14]) for r in before["rows"]] != [(r[0], r[14]) for r in expected["rows"]]
                 or same_grid(before, expected)):
             raise ValueError("Grade financeira sem acréscimo válido ou com identidade divergente.")
-        from operations.op380 import amount
+        from operations.op380 import UNCREATED_BUDGET, amount, created_budget
+        if not created_budget(before):
+            raise ValueError(UNCREATED_BUDGET)
         if any(old[1] != new[1] or any(amount(new[i]) < amount(old[i])
                or (amount(new[i]) == amount(old[i]) and new[i] != old[i]) for i in range(2, 14))
                for old, new in zip(before["rows"], expected["rows"], strict=True)):
@@ -617,7 +619,7 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
             context.set_progress(1, 1)
             return result
         if task == "ssw.manual.op380":
-            from operations.op380 import BudgetUnitMismatch, consult
+            from operations.op380 import BudgetRejected, BudgetUnitMismatch, consult
 
             context.raise_if_cancelled()
             context.set_progress(0, 1)
@@ -625,6 +627,9 @@ def _run_manual_ssw(task: str, payload: dict[str, Any], context: ExecutionContex
                 grid = consult(client, params["unidade"], int(params["ano"]))
             except BudgetUnitMismatch:
                 return {"op380_error": "unidade_divergente"}
+            except BudgetRejected as exc:
+                context.log(f"Grade OP380 recusada: {exc.reason} ({exc.detail or '-'}).", "WARNING")
+                return {"op380_error": "grade_invalida", "op380_reason": exc.reason, "op380_detail": exc.detail}
             except ValueError:
                 return {"op380_error": "grade_invalida"}
             context.raise_if_cancelled()

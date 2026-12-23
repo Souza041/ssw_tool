@@ -107,7 +107,8 @@
     DIVERGENTE: 'Conferência divergente', CONFERIR: 'Conferência necessária',
   };
   const identify = unit => data.company + '/' + unit.unit + ' · Exercício ' + data.year;
-  const registered = unit => 'Orçamento ' + unit.budget + ' · Filial ' + unit.branch;
+  const registered = unit => (unit.notice ? 'Orçamento não criado no SSW' : 'Orçamento ' + unit.budget) +
+    ' · Filial ' + unit.branch;
   let selected = '';
   let view = 'changes';
   let page = 0;
@@ -354,8 +355,8 @@
   let reported = '';
   function showFailures() {
     const reasons = new Map();
-    data.units.filter(unit => unit.state === 'ERRO_CONSULTA').forEach(unit => {
-      const reason = unit.errors.join(' ') || 'Consulta não concluída.';
+    data.units.filter(unit => unit.state === 'ERRO_CONSULTA' || unit.notice).forEach(unit => {
+      const reason = unit.notice || unit.errors.join(' ') || 'Consulta não concluída.';
       reasons.set(reason, [...(reasons.get(reason) || []), unit.unit]);
     });
     const message = [...reasons].map(([reason, units]) => units.join(', ') + ' · ' + reason).join(' ');

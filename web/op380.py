@@ -16,7 +16,7 @@ from modules.local_agent.config import OP380_AUTHORIZE, OP380_QUEUE_SECONDS, OP3
 from modules.local_agent.delegation import enqueue_ssw_task, individual_permission_ceiling
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
 from modules.op380_repository import BudgetRuns
-from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNITS, WRITE_BLOCK, amount, read_workbook
+from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNCREATED_BUDGET, UNITS, WRITE_BLOCK, amount, created_budget, read_workbook
 from ssw.domains import client_domain
 from web.session_store import RemoteAuthenticatedClient, obter_client
 
@@ -184,6 +184,7 @@ def dashboard(record):
                        unit["state"] in {"AGUARDANDO_AGENTE", "AGUARDANDO_GRAVACAO"},
                        "write_retry": unit["state"] == "AGUARDANDO_GRAVACAO" and not unit["job"],
                        "budget": before["budget"] if before else None,
+                       "notice": UNCREATED_BUDGET if before and not created_budget(before) else None,
                        "branch": before["branch"] if before else None, "rows": rows,
                        "errors": unit["body"]["errors"] + snapshot.get("errors", []),
                        "warnings": snapshot.get("warnings", []), "exclusive": snapshot.get("exclusive", []),
@@ -228,7 +229,8 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
     # na sessão atual. Prévias, autorizações e gravações existentes nunca são refeitas aqui.
     record = await run_in_threadpool(lambda: sync(owned(runs, run, owner), runs))
     record["units"] = [u for u in record["units"]
-                       if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE", "ERRO_CONSULTA"}]
+                       if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE", "ERRO_CONSULTA"}
+                       or (u["state"] == "DIVERGENCIAS" and u["budget"] == "0")]
     errors = await run_in_threadpool(queue_units, client, owner, runs, record)
     if errors:
         # Session storage carries only affected unit codes, never a transport exception.

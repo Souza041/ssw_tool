@@ -21,11 +21,12 @@ from modules.local_agent.executor import AgentClient, HandlerRegistry, LocalAgen
 from modules.local_agent.op930_workspace import OP930Workspace
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
 from modules.local_agent.ssw_tasks import register_ssw_handlers
-from modules.op380_repository import BudgetRuns
-from operations.op380 import TASK, UNITS
+from modules.op380_repository import BudgetRuns, rejection_issue
+from operations.op380 import TASK, UNCREATED_BUDGET, UNITS
 from scripts import homologar_op380 as lab
 from ssw import browser_transport
 from ssw.browser_transport import SSWBrowserAuthenticationError, SSWUncertainResultError
+from tests.test_diagnosticar_op380 import uncreated
 from tests.test_op380 import BTR_SHEETS, domain_workbook, grid, prepared, workbook, xml
 from web import op380
 from web.session_store import RemoteAuthenticatedClient, criar_sessao
@@ -40,7 +41,7 @@ class FakeSSW:
 
     def __init__(self, opened):
         self.observed_unit, self.unit, self.consulted, self.requests = opened, None, [], 0
-        self.failure, self.year, self.shown = None, "27", None
+        self.failure, self.year, self.shown, self.uncreated, self.change = None, "27", None, set(), None
 
     def acquire_operation(self, _task):
         return SimpleNamespace(release=lambda: None)
@@ -58,6 +59,9 @@ class FakeSSW:
             branch = str(10 + UNITS.index(self.unit))
             body = xml({**grid(), "branch": branch, "budget": "9" + branch}, self.shown or self.unit)
             body = body.replace(b'name="ano" value="27"', f'name="ano" value="{self.year}"'.encode())
+            if self.unit in self.uncreated:
+                body = uncreated(body).replace(f'value="9{branch}"'.encode(), b'value="0"')
+            body = self.change(body) if self.change else body
         else:
             body = (f'<input name="unid_busca" value="{self.unit}"><input name="ano_busca" value="26">'
                     '<input name="unidadeunid_busca" value="UNIDADE"><input name="ano_replica" value="26">').encode()
@@ -291,7 +295,8 @@ def test_closed_session_is_an_identity_refusal_before_ssw(stack):
     (dict(failure=SSWUncertainResultError("x", reason="request_timeout")), "não respondeu no prazo"),
     (dict(failure=SSWUncertainResultError("x", reason="proxy_auth_required")), "proxy"),
     (dict(failure=SSWUncertainResultError("x", reason="connection_interrupted")), "conexão"),
-    (dict(year="28"), "formato ou exercício"),
+    (dict(year="28"), "outro exercício (28)"),
+    (dict(change=lambda body: body.replace(b"10,00", b"10.0")), "campo fora do formato (linha 1, JAN: 99.9)"),
     (dict(shown="MTZ"), "não confirmou a unidade"),
 ])
 def test_each_failure_reports_its_own_cause(stack, change, expected):
@@ -320,6 +325,39 @@ def test_lost_lease_and_unclaimed_job_have_distinct_messages(stack, swept):
         assert {job["status"] for job in stack.jobs()} == {"FAILED", "CANCELLED"}
     assert "deixou de responder" in only_error(stack, run)
     assert "não buscou a tarefa" in only_error(stack, run, "MDZ")
+
+
+def test_uncreated_btr_budgets_are_simulated_blocked_and_reread_after_creation(stack):
+    """Caso real: MTZ com orçamento criado; GRU e MDZ ainda sem orçamento em 2027."""
+    ssw, _ = stack.login("BTR", "MTZ", "MTZ")
+    ssw.uncreated = {"GRU", "MDZ"}
+    run = stack.upload(BTR_FILE, BTR_UNITS)
+    assert stack.work("BTR") == 3
+    units = stack.units(run)
+    assert {name: unit["state"] for name, unit in units.items()} == {
+        "GRU": "DIVERGENCIAS", "MDZ": "DIVERGENCIAS", "MTZ": "SIMULADA"}
+    assert units["GRU"]["notice"] == UNCREATED_BUDGET and units["MTZ"]["notice"] is None
+    assert units["GRU"]["rows"][0]["after"][0] == "30.30"
+    denied = stack.web.post(f"{stack.address}/op380/{run}/autorizar", data={
+        "csrf": stack.csrf(), "unit": "GRU", "preview": units["GRU"]["preview"]},
+        headers={"Accept": "application/json"})
+    assert denied.status_code == 409
+    # Depois de criado no SSW, tanto o botão quanto a reimportação consultam outra vez, sem repetir a MTZ.
+    ssw.uncreated = {"MDZ"}
+    assert stack.retry(run).json() == {"errors": {}}
+    assert stack.work("BTR") == 2
+    ssw.uncreated = set()
+    assert stack.upload(BTR_FILE, BTR_UNITS) == run
+    assert stack.work("BTR") == 1
+    units = stack.units(run)
+    assert {unit["state"] for unit in units.values()} == {"SIMULADA"}
+    assert ssw.consulted.count("MTZ") == 1 and units["GRU"]["notice"] is None
+
+
+def test_agent_0224_result_without_reason_does_not_blame_the_session():
+    text = rejection_issue({"op380_error": "grade_invalida"})
+    assert "0.2.25" in text and "A sessão está válida" in text
+    assert "op380" not in rejection_issue({"op380_error": "grade_invalida", "op380_reason": "<b>x"})
 
 
 def test_refused_dispatch_shows_the_reason_and_recovers(stack):

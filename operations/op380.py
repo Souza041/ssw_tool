@@ -28,10 +28,25 @@ SSW_MONEY = re.compile(r"-?(?:[0-9]{0,12}|[0-9]{1,3}(?:\.[0-9]{3}){1,3}),[0-9]{2
 NUMBER_ID = re.compile(r"[0-9]{1,15}\Z")
 WRITE_BLOCK = "A gravação exige permissão financeira e autorização separada da confirmação da prévia."
 FORM_PAGE_SIZE = 100
+UNCREATED_BUDGET = ("O orçamento deste exercício ainda não foi criado no SSW para esta unidade. A simulação considera "
+                    "saldo zero, e a gravação fica bloqueada. Crie o orçamento no SSW e consulte de novo.")
 
 
 class BudgetUnitMismatch(ValueError):
     """O portal não confirmou a unidade solicitada."""
+
+
+class BudgetRejected(ValueError):
+    """Resposta recusada, com o motivo exato e sem reproduzir valores do orçamento."""
+
+    def __init__(self, reason, message, detail=""):
+        super().__init__(message)
+        self.reason, self.detail = reason, str(detail)[:80]
+
+
+def shape(value):
+    """Formato de um campo: dígitos viram 9 e letras viram A."""
+    return re.sub(r"[^\W\d_]", "A", re.sub(r"\d", "9", str(value)))[:30] or "vazio"
 
 
 def digest(value):
@@ -174,34 +189,49 @@ class BudgetFields(HTMLParser):
         self.names, self.values = names, {}
         self.feed(html)
         if set(self.values) != names:
-            raise ValueError("Campos orçamentários esperados ausentes no SSW.")
+            raise BudgetRejected("campos_ausentes", "Campos orçamentários esperados ausentes no SSW.",
+                                 ", ".join(sorted(names - set(self.values))))
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
         name = fields.get("name")
         if tag == "input" and name in self.names:
             if name in self.values:
-                raise ValueError("Campo orçamentário duplicado no SSW.")
+                raise BudgetRejected("campo_duplicado", "Campo orçamentário duplicado no SSW.", name)
             self.values[name] = fields.get("value", "")
+
+
+def bad_cell(row):
+    if not isinstance(row, list) or len(row) != 15 or not all(isinstance(value, str) for value in row):
+        return "colunas"
+    if len(row[1]) > 240:
+        return "descrição longa"
+    index = next(i for i, value in enumerate(row) if i != 1 and (
+        not NUMBER_ID.fullmatch(value) if i in (0, 14) else value and not SSW_MONEY.fullmatch(value)))
+    return f"{'evento' if index == 0 else 'SEQ' if index == 14 else MONTHS[index - 2]}: {shape(row[index])}"
 
 
 def checked_grid(grid):
     if not isinstance(grid, dict) or set(grid) != {"budget", "year", "branch", "rows"}:
         raise ValueError("Grade OP380 inválida.")
-    if any(not isinstance(grid[key], str) or not NUMBER_ID.fullmatch(grid[key]) for key in ("budget", "year", "branch")):
-        raise ValueError("Identidade orçamentária inválida.")
+    for key, label in (("budget", "orçamento"), ("year", "exercício"), ("branch", "filial")):
+        if not isinstance(grid[key], str) or not NUMBER_ID.fullmatch(grid[key]):
+            raise BudgetRejected("identidade_invalida", "Identidade orçamentária inválida.",
+                                 f"{label}: {shape(grid[key])}")
     rows = grid["rows"]
     if not isinstance(rows, list) or not 1 <= len(rows) <= 2000:
-        raise ValueError("Quantidade de eventos inválida.")
+        raise BudgetRejected("quantidade_eventos", "Quantidade de eventos inválida.",
+                             len(rows) if isinstance(rows, list) else "")
     ids, sequences = set(), set()
-    for row in rows:
+    for index, row in enumerate(rows, 1):
         if (not isinstance(row, list) or len(row) != 15
                 or not all(isinstance(value, str) for value in row)
                 or not NUMBER_ID.fullmatch(row[0]) or not NUMBER_ID.fullmatch(row[14])
                 or len(row[1]) > 240 or any(v and not SSW_MONEY.fullmatch(v) for v in row[2:14])):
-            raise ValueError("Linha orçamentária inválida.")
+            raise BudgetRejected("linha_invalida", "Linha orçamentária inválida.", f"linha {index}, {bad_cell(row)}")
         if row[0] in ids or row[14] in sequences:
-            raise ValueError("Evento ou SEQ ambíguo na grade do SSW.")
+            raise BudgetRejected("evento_repetido", "Evento ou SEQ ambíguo na grade do SSW.",
+                                 f"linha {index}, evento {row[0]}")
         ids.add(row[0])
         sequences.add(row[14])
     return grid
@@ -210,19 +240,31 @@ def checked_grid(grid):
 def parse_grid(html, year):
     fields = BudgetFields(html, {"seq_orcamento", "ano", "cod_fil_pgto"}).values
     blocks = re.findall(r'<xml\s+id=["\']xmlsr["\']\s*>(.*?)</xml\s*>', html, re.I | re.S)
-    if (len(blocks) != 1 or fields["ano"] != f"{year % 100:02d}"
-            or "<!" in blocks[0]):
-        raise ValueError("A grade não corresponde ao exercício solicitado.")
+    if fields["ano"] != f"{year % 100:02d}":
+        raise BudgetRejected("exercicio_divergente", "A grade não corresponde ao exercício solicitado.",
+                             fields["ano"] if fields["ano"].isdigit() else shape(fields["ano"]))
+    if len(blocks) != 1 or "<!" in blocks[0]:
+        raise BudgetRejected("grade_ausente", "A resposta não traz uma única grade orçamentária.", len(blocks))
     try:
         root = ET.fromstring(blocks[0])
-    except ET.ParseError:
-        raise ValueError("XML orçamentário inválido.") from None
+    except ET.ParseError as exc:
+        raise BudgetRejected("xml_invalido", "XML orçamentário inválido.",
+                             "linha {}, coluna {}".format(*exc.position)) from None
     tags = [f"f{i}" for i in range(15)]
     if root.tag != "rs" or any(row.tag != "r" or [c.tag for c in row] != tags or any(len(c) for c in row) for row in root):
-        raise ValueError("Estrutura inesperada na grade orçamentária.")
+        raise BudgetRejected("estrutura_inesperada", "Estrutura inesperada na grade orçamentária.",
+                             f"{shape(root.tag)}, {len(root)} linhas")
+    rows = [[cell.text or "" for cell in row] for row in root]
+    if fields["seq_orcamento"] == "0" and all(value == "0" for row in rows for value in row[2:14]):
+        # Orçamento ainda não criado: o SSW devolve sequência 0 e "0" sem decimais em todos os meses.
+        # Somente esse conjunto exato é lido como zero; qualquer mistura segue recusada em checked_grid.
+        rows = [[*row[:2], *([",00"] * 12), row[14]] for row in rows]
     return checked_grid({"budget": fields["seq_orcamento"], "year": fields["ano"],
-                         "branch": fields["cod_fil_pgto"],
-                         "rows": [[cell.text or "" for cell in row] for row in root]})
+                         "branch": fields["cod_fil_pgto"], "rows": rows})
+
+
+def created_budget(grid):
+    return int(grid["budget"]) > 0
 
 
 def consult(client, unit, year, *, include_totals=False, without_replica=False):
@@ -235,7 +277,7 @@ def consult(client, unit, year, *, include_totals=False, without_replica=False):
     if form["unid_busca"] != unit or not form["unidadeunid_busca"].strip():
         raise BudgetUnitMismatch("A abertura não confirmou a unidade solicitada no SSW.")
     if not form["unidadeunid_busca"].isascii():
-        raise ValueError("Encoding do rótulo da unidade ainda não homologado.")
+        raise BudgetRejected("rotulo_com_acento", "Encoding do rótulo da unidade ainda não homologado.")
     query = {"act": "ENV", "ano_busca": f"{year % 100:02d}", "unid_busca": form["unid_busca"],
              "unidadeunid_busca": form["unidadeunid_busca"]}
     if not without_replica:
@@ -286,6 +328,8 @@ def simulation(records, grid):
     expected = {**grid, "rows": [row.copy() for row in grid["rows"]]}
     by_code = {row[0]: row for row in expected["rows"]}
     details, errors, warnings, exclusive = [], [], [], []
+    if not created_budget(grid):
+        errors.append(UNCREATED_BUDGET)
     for code, (description, *values) in records.items():
         row = by_code.get(code)
         if row is None:
@@ -438,6 +482,8 @@ def prepare_write(before, expected, totals, nonce):
     """
     checked_grid(before)
     checked_grid(expected)
+    if not created_budget(before):
+        raise ValueError(UNCREATED_BUDGET)
     if (before["budget"], before["year"], before["branch"]) != (expected["budget"], expected["year"], expected["branch"]):
         raise ValueError("Identidade orçamentária divergente na prévia financeira.")
     if [(row[0], row[14]) for row in before["rows"]] != [(row[0], row[14]) for row in expected["rows"]]:
@@ -481,6 +527,8 @@ def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda
     """Reconsulta e envia uma única vez; resultado incerto nunca repete o POST."""
     checked_grid(before)
     checked_grid(expected)
+    if not created_budget(before):
+        raise ValueError(UNCREATED_BUDGET)
     current, totals = consult(client, unit, year, include_totals=True, without_replica=True)
     if not same_grid(current, before) or any(
         not total or amount(total) != sum(amount(row[index]) for row in current["rows"])

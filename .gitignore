@@ -87,3 +87,4 @@ data/nexus_local_agent.sqlite3-wal
 /build/
 /dist/
 .pytest-tmp*/
+/diagnostics/

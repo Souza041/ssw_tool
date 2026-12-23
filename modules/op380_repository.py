@@ -45,6 +45,37 @@ OP380_RESULT_MARGIN = 2048
 MULTIPAGE_AGENT_VERSION = (0, 2, 21)
 
 
+# Motivos informados pelo agente 0.2.25 ou superior (operations.op380.BudgetRejected).
+REJECTIONS = {
+    "campos_ausentes": "a página do SSW não trouxe todos os campos esperados",
+    "campo_duplicado": "a página do SSW repetiu um campo",
+    "rotulo_com_acento": "o nome da filial tem um caractere ainda não homologado; a grade não chegou a ser consultada",
+    "exercicio_divergente": "o SSW devolveu outro exercício",
+    "grade_ausente": "a resposta não trouxe uma única grade",
+    "xml_invalido": "a grade veio com XML inválido",
+    "estrutura_inesperada": "as colunas da grade mudaram",
+    "identidade_invalida": "o número do orçamento, exercício ou filial é inválido",
+    "quantidade_eventos": "a quantidade de eventos está fora do permitido",
+    "linha_invalida": "há um campo fora do formato",
+    "evento_repetido": "há evento ou SEQ repetido",
+}
+
+
+def rejection_issue(result):
+    if not isinstance(result, dict):
+        return "O agente não devolveu a grade desta consulta."
+    if result.get("op380_error") == "unidade_divergente":
+        return "A abertura ou a grade não confirmou a unidade solicitada. Nenhum outro orçamento foi selecionado."
+    reason = REJECTIONS.get(str(result.get("op380_reason")))
+    if reason:
+        detail = "".join(c for c in str(result.get("op380_detail") or "")[:80] if c.isprintable())
+        return f"O SSW respondeu, mas {reason}{f' ({detail})' if detail else ''}. A sessão está válida."
+    if result.get("op380_error"):
+        return ("O SSW respondeu, mas o agente recusou o conteúdo. O orçamento pode ainda não ter sido criado neste "
+                "exercício. O agente 0.2.25 ou superior mostra o motivo exato. A sessão está válida.")
+    return "O SSW respondeu, mas a grade não veio no formato ou exercício esperado. A sessão está válida."
+
+
 def dump(value):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
 
@@ -189,11 +220,7 @@ class BudgetRuns:
                         raise ValueError
                 except (KeyError, TypeError, ValueError):
                     grid = None
-                    if isinstance(result, dict) and result.get("op380_error") == "unidade_divergente":
-                        issue = "A abertura ou a grade não confirmou a unidade solicitada. Nenhum outro orçamento foi selecionado."
-                    else:
-                        issue = ("O SSW respondeu, mas a grade não veio no formato ou exercício esperado. "
-                                 "A sessão está válida.")
+                    issue = rejection_issue(result)
             elif remote and remote["status"] in {"QUEUED", "LEASED"}:
                 continue
             if grid:
