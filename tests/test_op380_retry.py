@@ -327,31 +327,97 @@ def test_lost_lease_and_unclaimed_job_have_distinct_messages(stack, swept):
     assert "não buscou a tarefa" in only_error(stack, run, "MDZ")
 
 
-def test_uncreated_btr_budgets_are_simulated_blocked_and_reread_after_creation(stack):
-    """Caso real: MTZ com orçamento criado; GRU e MDZ ainda sem orçamento em 2027."""
+def test_uncreated_budget_can_be_confirmed_except_with_a_missing_event(stack):
+    """Caso real: MTZ criada; MDZ sem número; GRU sem número e com o evento 5506 fora da grade."""
     ssw, _ = stack.login("BTR", "MTZ", "MTZ")
     ssw.uncreated = {"GRU", "MDZ"}
+    ssw.change = lambda body: body.replace(b"<f0>5701", b"<f0>5700") if ssw.unit == "GRU" else body
     run = stack.upload(BTR_FILE, BTR_UNITS)
     assert stack.work("BTR") == 3
     units = stack.units(run)
     assert {name: unit["state"] for name, unit in units.items()} == {
-        "GRU": "DIVERGENCIAS", "MDZ": "DIVERGENCIAS", "MTZ": "SIMULADA"}
-    assert units["GRU"]["notice"] == UNCREATED_BUDGET and units["MTZ"]["notice"] is None
-    assert units["GRU"]["rows"][0]["after"][0] == "30.30"
-    denied = stack.web.post(f"{stack.address}/op380/{run}/autorizar", data={
-        "csrf": stack.csrf(), "unit": "GRU", "preview": units["GRU"]["preview"]},
-        headers={"Accept": "application/json"})
-    assert denied.status_code == 409
-    # Depois de criado no SSW, tanto o botão quanto a reimportação consultam outra vez, sem repetir a MTZ.
-    ssw.uncreated = {"MDZ"}
-    assert stack.retry(run).json() == {"errors": {}}
-    assert stack.work("BTR") == 2
-    ssw.uncreated = set()
-    assert stack.upload(BTR_FILE, BTR_UNITS) == run
-    assert stack.work("BTR") == 1
-    units = stack.units(run)
-    assert {unit["state"] for unit in units.values()} == {"SIMULADA"}
-    assert ssw.consulted.count("MTZ") == 1 and units["GRU"]["notice"] is None
+        "GRU": "DIVERGENCIAS", "MDZ": "SIMULADA", "MTZ": "SIMULADA"}
+    assert units["GRU"]["errors"] == ["Evento 5701 ausente no SSW com acréscimo previsto."]
+    assert units["MDZ"]["notice"] == UNCREATED_BUDGET and units["MTZ"]["notice"] is None
+
+    def confirm(unit):
+        return stack.web.post(f"{stack.address}/op380/{run}/autorizar", data={
+            "csrf": stack.csrf(), "unit": unit, "preview": units[unit]["preview"]},
+            headers={"Accept": "application/json"}).status_code
+    assert (confirm("GRU"), confirm("MDZ")) == (409, 200)
+    with pytest.raises(ValueError, match="prévia íntegra"):
+        BudgetRuns(stack.repo).queue_write(run, "GRU", "btr/ana", stack.agents[("BTR", "ana")][0],
+                                           units["GRU"]["preview"], lambda *_: pytest.fail("Gravação da GRU"))
+
+
+def first_write_run(runs, owner, value, unit="MDZ", before=None, agent="agent"):
+    records = {"5701": ["Evento", value, *(["0.00"] * 11)]}
+    run = runs.create(owner, "BTR", 2027, "h", {unit: {"records": records, "errors": []}})
+    runs.queue(run, unit, owner, agent, lambda year, key: f"read-{run}")
+    before = before or {**grid(), "budget": "0", "rows": [[*r[:2], *([",00"] * 12), r[14]] for r in grid()["rows"]]}
+    runs.sync(runs.get(run, owner), lambda _: {"status": "SUCCEEDED", "result": {"op380_grid": before}})
+    step = runs.get(run, owner)["units"][0]
+    runs.authorize(run, unit, owner, step["preview"])
+    return run, step
+
+
+def created(step, budget="752"):
+    rows = [row if any(v != ",00" for v in row[2:14]) else [*row[:2], *([""] * 12), row[14]]
+            for row in step["snapshot"]["expected"]["rows"]]
+    return {**step["snapshot"]["expected"], "budget": budget, "rows": rows}
+
+
+def test_first_write_confirms_new_number_and_blocks_the_same_import(tmp_path):
+    runs = BudgetRuns(LocalAgentRepository(tmp_path / "agent.db"))
+    run, step = first_write_run(runs, "btr/ana", "0.01")
+    with pytest.raises(ValueError, match="0.2.26"):  # Antes de qualquer reserva.
+        runs.queue_write(run, "MDZ", "btr/ana", "agent", step["preview"], lambda *_: pytest.fail("Enviado"),
+                         agent_version="0.2.25")
+    runs.queue_write(run, "MDZ", "btr/ana", "agent", step["preview"], lambda payload, key: "w", agent_version="0.2.26")
+    runs.sync_writes(runs.get(run, "btr/ana"), lambda _: {"status": "SUCCEEDED", "result": {
+        "op380_write_state": "CONFIRMADA", "op380_grid": created(step)}})
+    record = runs.get(run, "btr/ana")
+    assert record["units"][0]["state"] == "CONFIRMADA"
+    shown = op380.dashboard(record)[0]
+    assert shown["budget"] == "752" and shown["notice"] is None
+    # Os mesmos valores são recusados tanto no número 0 quanto no número criado.
+    for before in (None, created(step)):
+        other, again = first_write_run(runs, f"btr/outro{before is None}", "0.01", before=before)
+        with pytest.raises(ValueError, match="já foi confirmada"):
+            runs.queue_write(other, "MDZ", f"btr/outro{before is None}", "agent", again["preview"],
+                             lambda *_: pytest.fail("Duplicada"))
+
+
+@pytest.mark.parametrize("result", [
+    {"status": "FAILED"},  # O agente parou depois do envio: resultado desconhecido.
+    {"status": "SUCCEEDED", "result": {"op380_write_state": "CONFERIR"}},
+    {"status": "SUCCEEDED", "result": {"op380_write_state": "NAO_CONFIRMADA"}},
+])
+def test_lost_first_write_blocks_the_unit_even_under_the_new_number(tmp_path, result):
+    runs = BudgetRuns(LocalAgentRepository(tmp_path / "agent.db"))
+    run, step = first_write_run(runs, "btr/ana", "0.01")
+    runs.queue_write(run, "MDZ", "btr/ana", "agent", step["preview"], lambda payload, key: "w")
+    runs.sync_writes(runs.get(run, "btr/ana"), lambda _: result)
+    assert runs.get(run, "btr/ana")["units"][0]["state"] in {"CONFERIR", "NAO_CONFIRMADA"}
+    # O SSW pode ter criado o orçamento 752: nem os mesmos valores nem outros podem ser enviados.
+    for owner, value in (("btr/mesmo", "0.01"), ("btr/outro", "5.00")):
+        other, again = first_write_run(runs, owner, value, before=created(step))
+        with pytest.raises(ValueError, match="pendente de conferência"):
+            runs.queue_write(other, "MDZ", owner, "agent", again["preview"], lambda *_: pytest.fail("Duplicada"))
+    # Outra unidade e outro domínio continuam livres.
+    free, ready = first_write_run(runs, "btr/ana", "0.01", unit="GRU")
+    assert runs.queue_write(free, "GRU", "btr/ana", "agent", ready["preview"], lambda payload, key: "w2") == "w2"
+
+
+def test_confirmed_state_from_agent_is_rechecked_by_the_backend(tmp_path):
+    runs = BudgetRuns(LocalAgentRepository(tmp_path / "agent.db"))
+    run, step = first_write_run(runs, "btr/ana", "0.01")
+    runs.queue_write(run, "MDZ", "btr/ana", "agent", step["preview"], lambda payload, key: "w")
+    wrong = created(step)
+    wrong["rows"][0][2] = "0,02"
+    runs.sync_writes(runs.get(run, "btr/ana"), lambda _: {"status": "SUCCEEDED", "result": {
+        "op380_write_state": "CONFIRMADA", "op380_grid": wrong}})
+    assert runs.get(run, "btr/ana")["units"][0]["state"] == "DIVERGENTE"
 
 
 def test_agent_0224_result_without_reason_does_not_blame_the_session():

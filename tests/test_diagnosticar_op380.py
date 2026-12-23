@@ -1,12 +1,13 @@
 import re
 from types import SimpleNamespace
+from urllib.parse import parse_qsl
 
 import pytest
 
 from modules.local_agent.config import OP380_WRITE
 from modules.local_agent.ssw_tasks import validate_ssw_payload
 from operations.op380 import (
-    BudgetRejected, BudgetUnitMismatch, UNCREATED_BUDGET, checked_grid, consult, parse_grid, prepare_write, simulation,
+    MONTHS, amount, expected_after_save, BudgetRejected, BudgetUnitMismatch, checked_grid, consult, parse_grid, prepare_write, saved_as_proposed, simulation,
     write_unit_once,
 )
 from scripts.diagnosticar_op380 import ReadOnlyClient, diagnose
@@ -89,20 +90,105 @@ def test_uncreated_budget_is_read_as_zero_only_in_its_exact_form():
         consult(Portal(change=lambda b: uncreated(b).replace(b">GRU<", b">MTZ<")), "GRU", 2027)
 
 
-def test_uncreated_budget_can_be_simulated_but_never_written():
-    before = consult(Portal(change=uncreated), "GRU", 2027)
-    preview = simulation({"5701": ["Evento", "1.01", *(["0.00"] * 11)]}, before)
-    assert preview["errors"] == [UNCREATED_BUDGET] and preview["changes"][0]["expected"] == "1.01"
-    session = SimpleNamespace(post=lambda *a, **k: pytest.fail("POST financeiro"))
-    client = SimpleNamespace(session=session, post=lambda *a, **k: pytest.fail("Consulta"))
-    with pytest.raises(ValueError, match="ainda não foi criado"):
-        write_unit_once(client, "GRU", 2027, before, preview["expected"])
-    with pytest.raises(ValueError, match="ainda não foi criado"):
-        prepare_write(before, preview["expected"], ["0,00"] * 12, "1")
-    payload = dict(dominio="BTR", usuario="ana", unidade="MTZ", session_binding="z" * 48, unidade_relatorio="GRU",
+TOTALS = "".join(f'<input name="tot_{m.lower()}" value="{{{i}}}">' for i, m in enumerate(MONTHS))
+
+
+class FirstWritePortal(Portal):
+    """SSW simulado: o primeiro SRENV cria o orçamento, como a BTR/MTZ mostra depois de criada."""
+
+    def __init__(self, outcome="cria"):
+        super().__init__(change=self.render)
+        self.outcome, self.saved, self.payloads = outcome, None, []
+        self.base_url, self.timeout, self.session = "https://exemplo.invalid", 5, SimpleNamespace(post=self.save)
+
+    def render(self, _):
+        body, totals = uncreated(xml(grid(), self.unit)), ["0,00"] * 12
+        if self.saved:
+            rows = [[r[0], r[1], *self.saved[r[14]], r[14]] for r in grid()["rows"]]
+            if self.outcome == "altera_filial":
+                body = body.replace(b'name="cod_fil_pgto" value="2"', b'name="cod_fil_pgto" value="3"')
+            for row in rows:
+                old = f"<r><f0>{row[0]}</f0>".encode()
+                start = body.index(old)
+                end = body.index(b"</r>", start) + 4
+                body = body[:start] + b"<r>" + "".join(f"<f{i}>{v}</f{i}>" for i, v in enumerate(row)).encode() + b"</r>" + body[end:]
+            body = body.replace(b'name="seq_orcamento" value="0"', b'name="seq_orcamento" value="752"')
+            totals = [f"{sum(amount(r[i]) for r in rows):.2f}".replace(".", ",") for i in range(2, 14)]
+        return body + TOTALS.format(*totals).encode()
+
+    def save(self, url, data, timeout, allow_redirects):
+        self.payloads.append(data)
+        fields = dict(parse_qsl(data.decode("ascii"), keep_blank_values=True))
+        assert (fields["seq_orcamento"], fields["ano"], fields["cod_fil_pgto"]) == ("0", "27", "2")
+        if self.outcome != "ignora":
+            self.saved = {}
+            for line in fields["act"].split("|")[1:]:
+                seq, *cells = line.split("@")
+                touched = any(cell != "0" for cell in cells)
+                self.saved[seq] = [(",00" if cell == "0" else cell) if touched else "" for cell in cells]
+            if self.outcome == "valor_errado":
+                self.saved["5701"][0] = "9,99"
+            if self.outcome == "valor_extra":
+                self.saved["6000"][5] = "0,01"
+        if self.outcome == "resposta_perdida":
+            raise TimeoutError
+        return SimpleNamespace(status_code=200)
+
+
+def first_preview():
+    before = consult(Portal(change=uncreated), "MDZ", 2027)
+    return before, simulation({"5701": ["Evento", "0.01", *(["0.00"] * 11)]}, before)
+
+
+@pytest.mark.parametrize("outcome,state", [
+    ("cria", "CONFIRMADA"), ("resposta_perdida", "CONFIRMADA"), ("ignora", "NAO_CONFIRMADA"),
+    ("valor_errado", "DIVERGENTE"), ("valor_extra", "DIVERGENTE"), ("altera_filial", "DIVERGENTE"),
+])
+def test_first_write_posts_once_and_reconciles_the_new_budget(outcome, state):
+    before, preview = first_preview()
+    assert preview["errors"] == []
+    portal = FirstWritePortal(outcome)
+    result = write_unit_once(portal, "MDZ", 2027, before, preview["expected"])
+    assert result["op380_write_state"] == state and len(portal.payloads) == 1
+    act = parse_qsl(portal.payloads[0].decode("ascii"))[0][1]
+    # Célula intocada volta exatamente como veio ("0"); só a editada muda.
+    assert act == "SRENV|5701@0,01" + "@0" * 11 + "|6000" + "@0" * 12
+    assert result["op380_grid"]["budget"] == ("0" if outcome == "ignora" else "752")
+    if state == "CONFIRMADA":
+        # A prévia sem número expira se o orçamento já existir: nenhum segundo POST.
+        again = write_unit_once(portal, "MDZ", 2027, before, preview["expected"])
+        assert again["op380_write_state"] == "SIMULACAO_EXPIRADA" and len(portal.payloads) == 1
+
+
+def test_first_write_never_accepts_missing_event_or_changed_identity():
+    before, preview = first_preview()
+    saved = {**preview["expected"], "budget": "752"}
+    assert saved_as_proposed(before, preview["expected"], saved)
+    for change in ({"budget": "0"}, {"year": "28"}, {"branch": "9"}, {"rows": saved["rows"][:1]},
+                   {"rows": [saved["rows"][0], [*saved["rows"][1][:14], "6001"]]},
+                   {"rows": [saved["rows"][0], ["6000", "Outra descrição", *saved["rows"][1][2:]]]}):
+        assert not saved_as_proposed(before, preview["expected"], {**saved, **change})
+    missing = simulation({"5506": ["CBS", "40500.00", *(["0.00"] * 11)]}, before)
+    assert missing["errors"] == ["Evento 5506 ausente no SSW com acréscimo previsto."]
+    payload = dict(dominio="BTR", usuario="ana", unidade="MTZ", session_binding="z" * 48, unidade_relatorio="MDZ",
                    ano="2027", run="a" * 32, preview="b" * 64, before=before, expected=preview["expected"])
-    with pytest.raises(ValueError, match="ainda não foi criado"):
-        validate_ssw_payload(OP380_WRITE, payload)
+    assert validate_ssw_payload(OP380_WRITE, payload)["before"]["budget"] == "0"
+    with pytest.raises(ValueError):  # Sem acréscimo nenhum, como na GRU só com o evento ausente.
+        prepare_write(before, missing["expected"], ["0,00"] * 12, "1")
+
+
+def test_existing_budget_bytes_and_comparison_do_not_change():
+    before = grid()
+    expected = simulation({"5701": ["Evento", "1.01", *(["0.00"] * 11)]}, before)["expected"]
+    _, payload, _ = prepare_write(before, expected, ["10,00", *(["0,00"] * 11)], "1")
+    act = parse_qsl(payload.decode("ascii"))[0][1]
+    assert act == "SRENV|5701@11,01" + "@" * 11 + "|6000@@0,00" + "@" * 10
+    # Em orçamento existente, número novo ou zero no lugar de vazio continuam divergentes.
+    saved = expected_after_save(before, expected)
+    assert saved_as_proposed(before, expected, saved)
+    assert not saved_as_proposed(before, expected, {**saved, "budget": "45"})
+    zeroed = {**saved, "rows": [[v or ",00" for v in row] for row in saved["rows"]]}
+    assert not saved_as_proposed(before, expected, zeroed)
 
 
 def test_rejection_is_still_a_value_error():

@@ -5,7 +5,9 @@ from uuid import uuid4
 
 from modules.local_agent.config import OP380_WRITE, OP380_WRITE_MAX_PAYLOAD_BYTES
 from modules.local_agent.repository import agent_version_at_least, utc_now, utc_text
-from operations.op380 import FORM_PAGE_SIZE, checked_grid, digest, expected_after_save, same_grid, simulation
+from operations.op380 import (
+    FORM_PAGE_SIZE, checked_grid, created_budget, digest, same_grid, saved_as_proposed, simulation,
+)
 
 
 SCHEMA = """
@@ -43,6 +45,7 @@ OP380_RESULT_MARGIN = 2048
 
 
 MULTIPAGE_AGENT_VERSION = (0, 2, 21)
+FIRST_WRITE_AGENT_VERSION = (0, 2, 26)
 
 
 # Motivos informados pelo agente 0.2.25 ou superior (operations.op380.BudgetRejected).
@@ -71,7 +74,7 @@ def rejection_issue(result):
         detail = "".join(c for c in str(result.get("op380_detail") or "")[:80] if c.isprintable())
         return f"O SSW respondeu, mas {reason}{f' ({detail})' if detail else ''}. A sessão está válida."
     if result.get("op380_error"):
-        return ("O SSW respondeu, mas o agente recusou o conteúdo. O orçamento pode ainda não ter sido criado neste "
+        return ("O SSW respondeu, mas o agente recusou o conteúdo. O orçamento pode ainda não ter número neste "
                 "exercício. O agente 0.2.25 ou superior mostra o motivo exato. A sessão está válida.")
     return "O SSW respondeu, mas a grade não veio no formato ou exercício esperado. A sessão está válida."
 
@@ -263,6 +266,9 @@ class BudgetRuns:
                  if change["event"] in positions}
         if len(pages) > 1 and agent_version is not None and not agent_version_at_least(agent_version, MULTIPAGE_AGENT_VERSION):
             raise ValueError("Acréscimos em mais de uma página exigem o agente 0.2.21 ou superior.")
+        if (not created_budget(snapshot["before"]) and agent_version is not None
+                and not agent_version_at_least(agent_version, FIRST_WRITE_AGENT_VERSION)):
+            raise ValueError("A primeira gravação de um orçamento exige o agente 0.2.26 ou superior.")
         key = record["company"], record["year"], unit, step["budget"]
         identity = self.unit_identity(step["body"]["records"])
         payload = {"unidade_relatorio": unit, "ano": str(record["year"]), "run": run, "preview": preview,
@@ -295,6 +301,11 @@ class BudgetRuns:
                     if any((code, month) in targets for code, fields in json.loads(other["body"])["records"].items()
                            for month, value in enumerate(fields[1:]) if value != "0.00"):
                         raise ValueError("Acréscimo sobreposto a uma importação já confirmada.")
+                # O número muda na primeira gravação. Uma reserva com número 0 continua valendo para o
+                # orçamento criado por ela, e vice-versa, mesmo que a resposta tenha se perdido.
+                if db.execute("""SELECT 1 FROM op380_reservations WHERE (company,year,unit)=(?,?,?)
+                                 AND budget<>? AND (budget='0' OR ?='0')""", (*key, step["budget"])).fetchone():
+                    raise ValueError("Há uma gravação em andamento ou pendente de conferência nesta unidade.")
                 if db.execute("INSERT OR IGNORE INTO op380_reservations VALUES (?,?,?,?,?,?)",
                               (*key, run, identity)).rowcount != 1:
                     raise ValueError("Há uma gravação em andamento ou pendente de conferência neste orçamento.")
@@ -333,8 +344,7 @@ class BudgetRuns:
             if state == "CONFIRMADA":
                 try:
                     observed = checked_grid(observed)
-                    if not same_grid(observed, expected_after_save(step["snapshot"]["before"],
-                                                             step["snapshot"]["expected"])):
+                    if not saved_as_proposed(step["snapshot"]["before"], step["snapshot"]["expected"], observed):
                         state = "DIVERGENTE"
                 except (TypeError, ValueError, KeyError):
                     state = "CONFERIR"
@@ -347,8 +357,12 @@ class BudgetRuns:
                               (state, dump(observed) if observed else None, record["id"], step["unit"],
                                step["job"])).rowcount:
                     if state == "CONFIRMADA":
-                        db.execute("INSERT INTO op380_confirmed VALUES (?,?,?,?,?)",
-                                   (*key, self.unit_identity(step["body"]["records"])))
+                        identity = self.unit_identity(step["body"]["records"])
+                        db.execute("INSERT INTO op380_confirmed VALUES (?,?,?,?,?)", (*key, identity))
+                        if observed["budget"] != step["budget"]:
+                            # Reimportar os mesmos valores também é recusado no número atribuído pelo SSW.
+                            db.execute("INSERT INTO op380_confirmed VALUES (?,?,?,?,?)",
+                                       (*key[:3], observed["budget"], identity))
                     if state in {"CONFIRMADA", "SIMULACAO_EXPIRADA"}:
                         db.execute("DELETE FROM op380_reservations WHERE (company,year,unit,budget)=(?,?,?,?)", key)
                     self.audit(db, record["id"], step["unit"], record["owner"], state)
@@ -385,7 +399,7 @@ class BudgetRuns:
                     # A próxima operação só consulta. A tentativa de escrita é única.
                     pass
                 observed = checked_grid(read())
-                if same_grid(observed, expected_after_save(snapshot["before"], snapshot["expected"])):
+                if saved_as_proposed(snapshot["before"], snapshot["expected"], observed):
                     state = "CONFIRMADA"
                 elif same_grid(observed, snapshot["before"]):
                     state = "NAO_CONFIRMADA"

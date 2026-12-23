@@ -13,7 +13,8 @@ from playwright.sync_api import sync_playwright
 
 from modules.local_agent.windows_credentials import unprotect_token
 from operations.op380 import (
-    BudgetFields, MONTHS, amount, captured_form, controlled_preview, encode_captured_form, form_totals, parse_grid,
+    BudgetFields, MONTHS, amount, captured_form, controlled_preview, created_budget, encode_captured_form, form_totals, parse_grid,
+    prepare_write, simulation,
 )
 
 
@@ -21,6 +22,7 @@ ORIGIN = "http://op380.invalid"
 FORM_PATH = "/bin/ssw1155"
 SCRIPTS = ("lookup_251126.js", "srcore_180923.js", "ssw_020926.js", "ssw1155_310113.js")
 REPLAYS = ((32, 41), (42, 51))
+PAGE_SETTLE_MS = 400  # O SSW move o foco pouco depois de trocar de página; editar antes perde o valor.
 CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
        "connect-src 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'")
 
@@ -151,6 +153,7 @@ def synthetic_cases(context, page, raw, scripts):
     if not page.evaluate("() => srxml.getElementsByTagName('r')[0].childNodes[2].firstChild.nodeType === Node.TEXT_NODE"):
         raise OfflineValidationError("Materialização não criou um nó de texto.")
     page.evaluate("() => movenext()")
+    page.wait_for_timeout(PAGE_SETTLE_MS)
     edit(page, 100, 2, "0,00")
     grid["rows"][100][2] = "0,00"
     page_two = captured_form(grid, nonce, initial_totals=totals, recalculated=("JAN",), page=1)
@@ -178,9 +181,51 @@ def synthetic_cases(context, page, raw, scripts):
     print("Totais com múltiplos separadores: divergência nativa reproduzida e corrigida com Decimal.")
 
 
+def read_diagnosis(folder, unit):
+    found = []
+    with (folder / "corpos-privados.dpapi.jsonl").open(encoding="ascii") as stream:
+        for line in stream:
+            record = json.loads(line)
+            if (record["unidade"], record["etapa"]) == (unit, "grade"):
+                found.append(base64.b64decode(unprotect_token(record["dpapi"]), validate=True))
+    if len(found) != 1:
+        raise OfflineValidationError("O diagnóstico não tem uma única grade desta unidade.")
+    return found[0]
+
+
+def first_write(context, page, raw, scripts, event, month, increment):
+    """Compara o primeiro SRENV de um orçamento sem número com o JavaScript original."""
+    grid, totals = parse_historical(raw)
+    if created_budget(grid):
+        raise OfflineValidationError("Este orçamento já tem número no SSW.")
+    position = next((i for i, row in enumerate(grid["rows"]) if row[0] == event), None)
+    if position is None:
+        raise OfflineValidationError("O evento não existe na grade.")
+    column, nonce = MONTHS.index(month) + 2, "1760000000000"
+    increments = ["0.00"] * 12
+    increments[column - 2] = increment
+    preview = simulation({event: ["", *increments]}, grid)
+    _, payload, layout = prepare_write(grid, preview["expected"], totals, nonce)
+    load_page(context, page, raw, scripts)
+    page.wait_for_timeout(400)  # O SSW posiciona o foco inicial depois da carga.
+    if position >= 100:
+        page.evaluate("(position) => moveto(Math.floor(position / rpp) + 1)", position)
+        page.wait_for_timeout(PAGE_SETTLE_MS)
+    edit(page, position, column, increment.replace(".", ","))
+    page.wait_for_timeout(200)
+    untouched = native_body(page, nonce)
+    # Na página sem número, fl() falha antes de calcula(), e o SSW não atualiza o total mensal.
+    page.evaluate("(column) => totaliza(column)", column)
+    identical(native_body(page, nonce), payload, "Primeira gravação")
+    different = [name for (name, a), (_, b) in zip(fields(untouched), fields(payload), strict=True) if a != b]
+    print(f"Primeira gravação: {len(payload)} bytes idênticos ao JavaScript, {len(grid['rows'])} eventos, "
+          f"página {layout['op380_rendered_page']}. Sem o recálculo, só difere: {different or 'nada'}.")
+    print(f"SHA-256 {sha256(payload).hexdigest()}. Nenhum envio foi executado.")
+
+
 def validate(args):
     scripts = {"/scripts/" + name: (args.scripts / name).read_bytes() for name in SCRIPTS}
-    captured = read_capture(args.captura)
+    captured = read_diagnosis(args.diagnostico, args.unidade) if args.diagnostico else read_capture(args.captura)
     for key in ("DEBUG", "PWDEBUG", "NODE_DEBUG", "NODE_DEBUG_NATIVE", "SSLKEYLOGFILE"):
         os.environ.pop(key, None)
     with sync_playwright() as playwright:
@@ -203,6 +248,9 @@ def validate(args):
             }""")
             page = context.new_page()
             page.on("dialog", lambda dialog: dialog.dismiss())
+            if args.diagnostico:
+                first_write(context, page, captured, scripts, args.evento, args.mes, args.acrescimo)
+                return
             replay(context, page, captured, scripts)
             synthetic_cases(context, page, captured[32], scripts)
             if args.evento:
@@ -220,6 +268,7 @@ def validate(args):
                 load_page(context, page, captured[32], scripts)
                 if row >= 100:
                     page.evaluate("(position) => moveto(Math.floor(position / rpp) + 1)", row)
+                    page.wait_for_timeout(PAGE_SETTLE_MS)
                 edit(page, row, MONTHS.index(args.mes) + 2, change["expected"].replace(".", ","))
                 if row >= 100:
                     page.evaluate("(column) => totaliza(column)", MONTHS.index(args.mes) + 2)
@@ -233,7 +282,10 @@ def validate(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scripts", type=Path, required=True)
-    parser.add_argument("--captura", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--captura", type=Path)
+    source.add_argument("--diagnostico", type=Path, help="Pasta de diagnosticar_op380, para a primeira gravação.")
+    parser.add_argument("--unidade")
     parser.add_argument("--evento")
     parser.add_argument("--mes", choices=MONTHS)
     parser.add_argument("--acrescimo")
@@ -241,6 +293,8 @@ if __name__ == "__main__":
     choices = (arguments.evento, arguments.mes, arguments.acrescimo)
     if any(choices) and not all(choices):
         parser.error("--evento, --mes e --acrescimo são obrigatórios em conjunto.")
+    if arguments.diagnostico and not (all(choices) and arguments.unidade):
+        parser.error("--diagnostico exige --unidade, --evento, --mes e --acrescimo.")
     try:
         validate(arguments)
     except OfflineValidationError as error:

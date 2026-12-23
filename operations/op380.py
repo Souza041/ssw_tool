@@ -28,8 +28,8 @@ SSW_MONEY = re.compile(r"-?(?:[0-9]{0,12}|[0-9]{1,3}(?:\.[0-9]{3}){1,3}),[0-9]{2
 NUMBER_ID = re.compile(r"[0-9]{1,15}\Z")
 WRITE_BLOCK = "A gravação exige permissão financeira e autorização separada da confirmação da prévia."
 FORM_PAGE_SIZE = 100
-UNCREATED_BUDGET = ("O orçamento deste exercício ainda não foi criado no SSW para esta unidade. A simulação considera "
-                    "saldo zero, e a gravação fica bloqueada. Crie o orçamento no SSW e consulte de novo.")
+UNCREATED_BUDGET = ("Primeira gravação: o orçamento ainda não tem número no SSW. O Nexus confere o número atribuído "
+                    "e todos os valores depois do envio.")
 
 
 class BudgetUnitMismatch(ValueError):
@@ -267,6 +267,11 @@ def created_budget(grid):
     return int(grid["budget"]) > 0
 
 
+def wire(grid, value):
+    """Texto da célula como o SSW a devolveu: sem orçamento criado, zero volta como "0", e não ",00"."""
+    return "0" if value == ",00" and not created_budget(grid) else value
+
+
 def consult(client, unit, year, *, include_totals=False, without_replica=False):
     if unit not in UNITS:
         raise ValueError("Unidade OP380 inválida.")
@@ -323,13 +328,30 @@ def expected_after_save(before, proposed):
     return {**proposed, "rows": rows}
 
 
+def saved_as_proposed(before, proposed, observed):
+    """Confere a grade relida depois do envio contra a prévia inteira.
+
+    Orçamento existente: igualdade estrita, inclusive do número. Primeira gravação: o SSW atribui
+    um número novo e pode devolver vazias as células zeradas; filial, exercício, eventos, SEQ,
+    descrições e os valores de todas as células precisam coincidir.
+    """
+    if created_budget(before):
+        return same_grid(observed, expected_after_save(before, proposed))
+
+    def cells(grid):
+        return {(row[0], row[14]): (row[1], tuple(amount(value) for value in row[2:14]))
+                for row in checked_grid(grid)["rows"]}
+    return (created_budget(checked_grid(observed)) and not created_budget(proposed)
+            and (observed["year"], observed["branch"]) == (before["year"], before["branch"])
+            and (proposed["year"], proposed["branch"]) == (before["year"], before["branch"])
+            and cells(observed) == cells(proposed))
+
+
 def simulation(records, grid):
     checked_grid(grid)
     expected = {**grid, "rows": [row.copy() for row in grid["rows"]]}
     by_code = {row[0]: row for row in expected["rows"]}
     details, errors, warnings, exclusive = [], [], [], []
-    if not created_budget(grid):
-        errors.append(UNCREATED_BUDGET)
     for code, (description, *values) in records.items():
         row = by_code.get(code)
         if row is None:
@@ -428,7 +450,7 @@ def captured_form(grid, nonce, *, initial_totals=None, recalculated=(), page=0):
             original = format(sum(amount(row[index]) for row in rows), ".2f").replace(".", ",")
         if original:
             totals.append(("tot_" + month.lower(), original))
-    action = "SRENV|" + "|".join("@".join([row[14], *row[2:14]]) for row in rows)
+    action = "SRENV|" + "|".join("@".join([row[14], *(wire(grid, value) for value in row[2:14])]) for row in rows)
     visible = rows[page * FORM_PAGE_SIZE:(page + 1) * FORM_PAGE_SIZE]
     return [("act", action), *totals,
             *(("", _group_money(amount(value))) for row in visible for value in row[2:14] if value),
@@ -455,7 +477,8 @@ def verify_financial_payload(grid, payload, page):
             or fields[-1][0] != "dummy" or not fields[-1][1].isdigit()):
         raise ValueError("Identidade ou estrutura do formulário OP380 divergente.")
     heading, *sent = fields[0][1].split("|")
-    if heading != "SRENV" or [row.split("@") for row in sent] != [[r[14], *r[2:14]] for r in grid["rows"]]:
+    if heading != "SRENV" or [row.split("@") for row in sent] != [
+            [r[14], *(wire(grid, value) for value in r[2:14])] for r in grid["rows"]]:
         raise ValueError("Grade completa divergente no formulário OP380.")
     for idx, ((name, value), expected_name) in enumerate(zip(fields[1:13], names, strict=True), 2):
         if (name != expected_name or not SSW_MONEY.fullmatch(value)
@@ -482,8 +505,6 @@ def prepare_write(before, expected, totals, nonce):
     """
     checked_grid(before)
     checked_grid(expected)
-    if not created_budget(before):
-        raise ValueError(UNCREATED_BUDGET)
     if (before["budget"], before["year"], before["branch"]) != (expected["budget"], expected["year"], expected["branch"]):
         raise ValueError("Identidade orçamentária divergente na prévia financeira.")
     if [(row[0], row[14]) for row in before["rows"]] != [(row[0], row[14]) for row in expected["rows"]]:
@@ -515,7 +536,7 @@ def prepare_write(before, expected, totals, nonce):
     for old, new, line in zip(before["rows"], expected["rows"], sent, strict=True):
         cells = line.split("@")
         if cells[0] != old[14] or any(
-            (cells[i - 1] != old[i]) if amount(old[i]) == amount(new[i]) else amount(cells[i - 1]) != amount(new[i])
+            (cells[i - 1] != wire(before, old[i])) if amount(old[i]) == amount(new[i]) else amount(cells[i - 1]) != amount(new[i])
             for i in range(2, 14)
         ):
             raise ValueError("Grade serializada diverge da prévia autorizada.")
@@ -527,8 +548,6 @@ def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda
     """Reconsulta e envia uma única vez; resultado incerto nunca repete o POST."""
     checked_grid(before)
     checked_grid(expected)
-    if not created_budget(before):
-        raise ValueError(UNCREATED_BUDGET)
     current, totals = consult(client, unit, year, include_totals=True, without_replica=True)
     if not same_grid(current, before) or any(
         not total or amount(total) != sum(amount(row[index]) for row in current["rows"])
@@ -554,8 +573,7 @@ def write_unit_once(client, unit, year, before, expected, *, check_cancel=lambda
         if any(not total or amount(total) != sum(amount(row[index]) for row in observed["rows"])
                for index, total in enumerate(observed_totals, 2)):
             return {**proof, "op380_write_state": "CONFERIR"}
-        materialized = expected_after_save(before, proposed)
-        if same_grid(observed, materialized):
+        if saved_as_proposed(before, proposed, observed):
             state = "CONFIRMADA"
         elif same_grid(observed, before):
             state = "NAO_CONFIRMADA"

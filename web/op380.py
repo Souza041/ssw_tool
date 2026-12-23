@@ -183,8 +183,9 @@ def dashboard(record):
                        "running": bool(unit["job"]) and
                        unit["state"] in {"AGUARDANDO_AGENTE", "AGUARDANDO_GRAVACAO"},
                        "write_retry": unit["state"] == "AGUARDANDO_GRAVACAO" and not unit["job"],
-                       "budget": before["budget"] if before else None,
-                       "notice": UNCREATED_BUDGET if before and not created_budget(before) else None,
+                       # Depois da primeira gravação conferida, vale o número atribuído pelo SSW.
+                       "budget": (unit["confirmed"] or before)["budget"] if before else None,
+                       "notice": UNCREATED_BUDGET if before and not created_budget(unit["confirmed"] or before) else None,
                        "branch": before["branch"] if before else None, "rows": rows,
                        "errors": unit["body"]["errors"] + snapshot.get("errors", []),
                        "warnings": snapshot.get("warnings", []), "exclusive": snapshot.get("exclusive", []),

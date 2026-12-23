@@ -107,7 +107,7 @@
     DIVERGENTE: 'Conferência divergente', CONFERIR: 'Conferência necessária',
   };
   const identify = unit => data.company + '/' + unit.unit + ' · Exercício ' + data.year;
-  const registered = unit => (unit.notice ? 'Orçamento não criado no SSW' : 'Orçamento ' + unit.budget) +
+  const registered = unit => (unit.notice ? 'Orçamento sem número (primeira gravação)' : 'Orçamento ' + unit.budget) +
     ' · Filial ' + unit.branch;
   let selected = '';
   let view = 'changes';
@@ -200,6 +200,9 @@
       heading.append(make('strong', identify(unit)), make('span', label(unit.phase || unit.state), 'budget-confirm-status'));
       card.append(heading, make('p', integer.format(unit.changes.length) +
         (unit.changes.length === 1 ? ' acréscimo' : ' acréscimos') + (unit.budget ? ' · ' + registered(unit) : ''), 'budget-confirm-count'));
+      if (unit.notice) card.append(make('p', unit.notice, 'budget-confirm-count'));
+      // Sem isto, um evento ausente na grade só apareceria na aba Divergências.
+      if (unit.state === 'DIVERGENCIAS') card.append(make('p', 'Bloqueada: ' + unit.errors.join(' '), 'budget-confirm-count'));
       if (data.canAuthorize && unit.state === 'SIMULADA' && unit.changes.length && unit.preview) {
         const form = make('form');
         form.method = 'post';
@@ -355,8 +358,8 @@
   let reported = '';
   function showFailures() {
     const reasons = new Map();
-    data.units.filter(unit => unit.state === 'ERRO_CONSULTA' || unit.notice).forEach(unit => {
-      const reason = unit.notice || unit.errors.join(' ') || 'Consulta não concluída.';
+    data.units.filter(unit => unit.state === 'ERRO_CONSULTA').forEach(unit => {
+      const reason = unit.errors.join(' ') || 'Consulta não concluída.';
       reasons.set(reason, [...(reasons.get(reason) || []), unit.unit]);
     });
     const message = [...reasons].map(([reason, units]) => units.join(', ') + ' · ' + reason).join(' ');

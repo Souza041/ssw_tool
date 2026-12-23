@@ -119,7 +119,8 @@ def test_browser_import_selection_divergences_and_history(tmp_path, monkeypatch)
                         page.wait_for_timeout(120)
                 page.locator("#budget-after").get_by_text("R$ 11,01", exact=True).wait_for()
                 page.get_by_role("button", name="Divergências", exact=True).click()
-                page.get_by_text("Evento 5701 ausente no SSW com acréscimo previsto.").wait_for()
+                page.get_by_role("cell", name="Evento 5701 ausente no SSW com acréscimo previsto.").wait_for()
+                page.get_by_text("Bloqueada: Evento 5701 ausente no SSW com acréscimo previsto.").wait_for()
                 assert page.get_by_text("A gravação exige permissão financeira", exact=False).count() == 1
                 assert [call.args[1] for call in query.call_args_list] == ["CWB", "GRU"]
                 page.get_by_role("button", name="Matriz mensal").click()

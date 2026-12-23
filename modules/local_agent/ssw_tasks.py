@@ -103,9 +103,7 @@ def validate_ssw_payload(task: str, payload: dict[str, Any]) -> dict[str, Any]:
                 or [(r[0], r[14]) for r in before["rows"]] != [(r[0], r[14]) for r in expected["rows"]]
                 or same_grid(before, expected)):
             raise ValueError("Grade financeira sem acréscimo válido ou com identidade divergente.")
-        from operations.op380 import UNCREATED_BUDGET, amount, created_budget
-        if not created_budget(before):
-            raise ValueError(UNCREATED_BUDGET)
+        from operations.op380 import amount
         if any(old[1] != new[1] or any(amount(new[i]) < amount(old[i])
                or (amount(new[i]) == amount(old[i]) and new[i] != old[i]) for i in range(2, 14))
                for old, new in zip(before["rows"], expected["rows"], strict=True)):
