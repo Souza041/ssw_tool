@@ -1,6 +1,6 @@
 # Nexus 0.2.24 · vários perfis SSW no mesmo computador
 
-Branch `fix/op930-resiliencia`. Backend: commit `fa47afda63cf6f2300985fe20d9ec40d1eba970c`. Agente 0.2.24: gerado do commit `456818e91970ebaeb86d139e26b304916269d969`; os ajustes posteriores são só do backend e não exigem outro instalador. Deploy, publicação e lançamentos reais são manuais. Não há migration de schema.
+Branch `fix/op930-resiliencia`. Backend: commit `46bb2c8a8d9b2245470a54c4001bdf567adbaa41`. Agente 0.2.24: gerado do commit `456818e91970ebaeb86d139e26b304916269d969`; os ajustes posteriores são só do backend e não exigem outro instalador. Deploy, publicação e lançamentos reais são manuais. Não há migration de schema.
 
 ## Como funciona
 
@@ -130,7 +130,7 @@ Primeiro o backend, depois o agente. Também serve se a 0.2.23 ainda não foi im
 ```bash
 set -euo pipefail
 cd /home/automacao/bots/ssw_tool
-REL=fa47afda63cf6f2300985fe20d9ec40d1eba970c
+REL=46bb2c8a8d9b2245470a54c4001bdf567adbaa41
 PY=/home/automacao/venv/bin/python
 DB=/var/lib/nexus/local-agent.sqlite3
 ENV=/etc/nexus/local-agent.env
