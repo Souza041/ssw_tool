@@ -30,11 +30,13 @@
     const drop = file.closest('.budget-drop');
     const choices = [...importForm.querySelectorAll('[name=units]')];
     const submit = importForm.querySelector('[type=submit]');
+    const ignored = byId('budget-ignored');
     let controller;
     const inspect = async () => {
       controller?.abort();
       choices.forEach(choice => { choice.checked = false; choice.disabled = true; });
       submit.disabled = true;
+      ignored.hidden = true;
       if (!file.files.length || !year.validity.valid) {
         message.textContent = 'Selecione o arquivo e informe o exercício.';
         return;
@@ -48,7 +50,9 @@
         const data = await reply(await fetch(importForm.action, {method:'POST', body, signal:request.signal}));
         if (request.signal.aborted) return;
         choices.forEach(choice => { choice.disabled = !data.units.includes(choice.value); });
-        message.textContent = [file.files[0].name, data.year, data.units.join(', ')].join(' · ');
+        message.textContent = [file.files[0].name, data.year, data.domain + ': ' + data.units.join(', ')].join(' · ');
+        ignored.replaceChildren(...data.ignored.map(text => make('li', text)));
+        ignored.hidden = !data.ignored.length;
         submit.disabled = !data.units.length;
       } catch (error) {
         if (!request.signal.aborted) message.textContent = error.message;
@@ -102,6 +106,8 @@
     EM_GRAVACAO: 'Gravando', CONFIRMADA: 'Gravação conferida', NAO_CONFIRMADA: 'Gravação não confirmada',
     DIVERGENTE: 'Conferência divergente', CONFERIR: 'Conferência necessária',
   };
+  const identify = unit => data.company + '/' + unit.unit + ' · Exercício ' + data.year;
+  const registered = unit => 'Orçamento ' + unit.budget + ' · Filial ' + unit.branch;
   let selected = '';
   let view = 'changes';
   let page = 0;
@@ -142,9 +148,10 @@
     const modes = ['before', 'addition', 'after'];
     const totals = Object.fromEntries(modes.map(mode => [mode, data.months.map((_, index) =>
       summed(rows.map(row => cents(row[mode][index]))))]));
-    byId('budget-indicators-title').textContent = selected ? 'Orçamento · ' + selected : 'Orçamento consolidado';
+    byId('budget-indicators-title').textContent = selected
+      ? 'Orçamento · ' + identify(units[0]) : 'Orçamento consolidado · ' + data.company + ' · Exercício ' + data.year;
     byId('budget-coverage').textContent = selected && units[0].budget
-      ? 'Orçamento ' + units[0].budget + ' · Filial ' + units[0].branch
+      ? registered(units[0])
       : covered.length + ' de ' + units.length + ' unidades com grade consultada';
     if (units.some(unit => unit.errors.length)) {
       byId('budget-coverage').textContent += ' · Há divergências fora ou dentro da grade';
@@ -189,9 +196,9 @@
     for (const unit of units) {
       const card = make('article', undefined, 'budget-confirm-card');
       const heading = make('div', undefined, 'budget-confirm-card-head');
-      heading.append(make('strong', unit.unit), make('span', label(unit.phase || unit.state), 'budget-confirm-status'));
+      heading.append(make('strong', identify(unit)), make('span', label(unit.phase || unit.state), 'budget-confirm-status'));
       card.append(heading, make('p', integer.format(unit.changes.length) +
-        (unit.changes.length === 1 ? ' acréscimo' : ' acréscimos'), 'budget-confirm-count'));
+        (unit.changes.length === 1 ? ' acréscimo' : ' acréscimos') + (unit.budget ? ' · ' + registered(unit) : ''), 'budget-confirm-count'));
       if (data.canAuthorize && unit.state === 'SIMULADA' && unit.changes.length && unit.preview) {
         const form = make('form');
         form.method = 'post';
@@ -216,7 +223,7 @@
           input.type = 'hidden'; input.name = name; input.value = value;
           form.append(input);
         }
-        const instruction = make('label', 'Para gravar no SSW, digite GRAVAR ' + unit.unit);
+        const instruction = make('label', 'Gravação em ' + identify(unit) + '. Para gravar no SSW, digite GRAVAR ' + unit.unit);
         const confirmation = make('input');
         confirmation.name = 'confirmacao'; confirmation.required = true;
         confirmation.autocomplete = 'off'; confirmation.pattern = 'GRAVAR ' + unit.unit;

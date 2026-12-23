@@ -14,7 +14,7 @@ from modules.local_agent.config import OP380_AUTHORIZE, OP380_QUEUE_SECONDS, OP3
 from modules.local_agent.delegation import enqueue_ssw_task, individual_permission_ceiling
 from modules.local_agent.repository import LocalAgentRepository, utc_now, utc_text
 from modules.op380_repository import BudgetRuns
-from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNITS, WRITE_BLOCK, amount, import_workbook
+from operations.op380 import MAX_UPLOAD, MONTHS, TASK, UNITS, WRITE_BLOCK, amount, read_workbook
 from ssw.domains import client_domain
 from web.session_store import RemoteAuthenticatedClient, obter_client
 
@@ -131,10 +131,10 @@ def dashboard(record):
 
 @router.get("")
 def index(request: Request):
-    _, owner, runs = access(request)
+    client, owner, runs = access(request)
     return templates.TemplateResponse(request, "op380.html", {
         "csrf": request.session.setdefault("op380_csrf", secrets.token_urlsafe(32)),
-        "units": UNITS, "year": date.today().year + 1, "history": runs.list(owner),
+        "units": UNITS, "domain": client_domain(client), "year": date.today().year + 1, "history": runs.list(owner),
     }, headers=PRIVATE)
 
 
@@ -151,15 +151,17 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
     if not (workbook.filename or "").lower().endswith(".xlsx"):
         raise HTTPException(422, "Selecione a planilha original XLSX.")
     try:
-        file_hash, data = await run_in_threadpool(import_workbook, await workbook.read(MAX_UPLOAD + 1), year,
-                                                  client_domain(client))
+        file_hash, data, ignored = await run_in_threadpool(
+            read_workbook, await workbook.read(MAX_UPLOAD + 1), year, client_domain(client))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     if action == "inspect":
-        return JSONResponse({"year": year, "units": list(data)}, headers=PRIVATE)
+        return JSONResponse({"year": year, "domain": client_domain(client), "units": list(data),
+                             "ignored": ignored}, headers=PRIVATE)
     if any(unit not in data for unit in units):
         raise HTTPException(422, "Uma das unidades selecionadas está ausente da planilha.")
-    run = runs.create(owner, client.dominio.upper(), year, file_hash, {unit: data[unit] for unit in units})
+    run = runs.create(owner, client.dominio.upper(), year, file_hash,
+                      {unit: {**data[unit], "ignored": ignored} for unit in units})
     record = owned(runs, run, owner)
     # Reopening an identical import resumes units left without a job, without replaying results.
     record["units"] = [u for u in record["units"] if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE"}]
@@ -196,6 +198,7 @@ def view(request: Request, run: str):
         "csrf": request.session.setdefault("op380_csrf", secrets.token_urlsafe(32)),
         "run": record, "overlaps": runs.overlaps(record), "write_block": WRITE_BLOCK, "months": MONTHS,
         "dashboard": dashboard(record), "audit": runs.history(run),
+        "ignored": next((unit["body"].get("ignored", []) for unit in record["units"]), []),
         "can_authorize": getattr(request.state, "op380_can_authorize", False),
         "can_write": getattr(request.state, "op380_can_write", False),
         "dispatch": dispatch.get("units", []) if dispatch.get("run") == run else [],

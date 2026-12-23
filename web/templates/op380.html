@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-<link rel="stylesheet" href="/static/op380.css">
+<link rel="stylesheet" href="/static/op380.css?v=2">
 <div class="budget" id="budget-center">
   <header class="budget-header">
     <div><p class="budget-section">Budget Center</p><h1>OP380 · Orçamento</h1>
@@ -20,8 +20,9 @@
         </div>
         <div><label for="op380-year">Exercício</label><input id="op380-year" name="year" type="number" min="2000" max="2099" value="{{ year }}" required></div>
       </div>
-      <p id="budget-file-status" role="status" aria-live="polite">Selecione um arquivo para identificar as unidades.</p>
-      <fieldset class="budget-select"><legend>Unidades</legend>
+      <p id="budget-file-status" role="status" aria-live="polite">Selecione um arquivo para identificar as unidades de {{ domain }}.</p>
+      <ul id="budget-ignored" class="budget-note budget-ignored" aria-label="Abas ignoradas" hidden></ul>
+      <fieldset class="budget-select"><legend>Unidades de {{ domain }}</legend>
         <div class="budget-actions"><button type="button" data-select="all">Selecionar todas</button><button type="button" data-select="none">Limpar seleção</button></div>
         <div class="budget-unit-grid">
         {% for unit in units %}<label class="budget-unit"><input type="checkbox" name="units" value="{{ unit }}"> <span>{{ unit }}</span></label>{% endfor %}
@@ -32,14 +33,15 @@
   </section>
   <section class="card budget-card"><h2>Histórico de importações</h2>
     {% if history %}<ul class="budget-list">
-    {% for item in history %}<li><a href="/op380/{{ item.id }}">Exercício {{ item.year }} <time datetime="{{ item.created }}">{{ item.created }}</time></a></li>{% endfor %}
+    {% for item in history %}<li><a href="/op380/{{ item.id }}">{{ item.company }} · Exercício {{ item.year }} <time datetime="{{ item.created }}">{{ item.created }}</time></a></li>{% endfor %}
     </ul>{% else %}<p>Nenhuma importação registrada para sua identidade.</p>{% endif %}
   </section>
   {% else %}
   <p class="budget-note">{{ write_block }}</p>
+  {% if ignored %}<ul class="budget-note budget-ignored" aria-label="Abas ignoradas">{% for notice in ignored %}<li>{{ notice }}</li>{% endfor %}</ul>{% endif %}
   {% if overlaps %}<p class="budget-note">Possível sobreposição com outra importação em {{ overlaps|join(', ') }}. Confira os valores antes de autorizar.</p>{% endif %}
   <section class="card budget-card">
-    <div class="budget-heading"><div><h2>Exercício {{ run.year }}</h2><p id="budget-progress" role="status" aria-live="polite"></p></div>
+    <div class="budget-heading"><div><h2>{{ run.company }} · Exercício {{ run.year }}</h2><p id="budget-progress" role="status" aria-live="polite"></p></div>
       <form action="/op380/simular" method="post" id="budget-retry" hidden>
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="run" value="{{ run.id }}">
         <button type="submit">Simular unidades pendentes</button>
@@ -88,8 +90,8 @@
     <div id="budget-approval-grid" class="budget-approval-grid"></div>
     <p id="budget-approval-status" role="status" aria-live="polite"></p>
   </section>
-  <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize, "canWrite": can_write}|tojson }}</script>
+  <script id="budget-data" type="application/json">{{ {"units": dashboard, "audit": audit, "months": months, "company": run.company, "year": run.year, "url": "/op380/" ~ run.id, "csrf": csrf, "canAuthorize": can_authorize, "canWrite": can_write}|tojson }}</script>
   {% endif %}
 </div>
-<script src="/static/op380.js" defer></script>
+<script src="/static/op380.js?v=2" defer></script>
 {% endblock %}

@@ -17,7 +17,7 @@ from modules.local_agent.ssw_tasks import validate_ssw_payload
 from modules.op380_repository import BudgetRuns
 from operations.op380 import (
     MONTHS, TASK, UNITS, captured_form, consult, controlled_preview, encode_captured_form,
-    expected_after_save, import_workbook, same_grid, simulation,
+    expected_after_save, import_workbook, read_workbook, same_grid, simulation,
 )
 from web import op380
 
@@ -97,12 +97,131 @@ def test_mdz_only_workbook_maps_event_column_and_prev_months():
         _, units = import_workbook(mdz_workbook(title), 2027)
         assert units == {"MDZ": {"errors": [], "records": {
             "5701": ["Despesas", *(f"{100 + i}.00" for i in range(12))]}}}
-    with pytest.raises(ValueError, match="não pertence ao domínio BTR"):
+    with pytest.raises(ValueError, match="de BTR do exercício.*pertence a ROD/MDZ"):
         import_workbook(mdz_workbook(), 2027, "BTR")
     with pytest.raises(ValueError, match="Nenhuma aba"):
         import_workbook(mdz_workbook(), 2028)
-    with pytest.raises(ValueError, match="inválido"):
+    with pytest.raises(ValueError, match="diverge do cabeçalho"):
         import_workbook(mdz_workbook("ROD XYZ Orç 2027"), 2027)
+    with pytest.raises(ValueError, match="inválido"):
+        import_workbook(domain_workbook(("XYZ Orç 2027", "XYZ – Orçamento 2027", "XYZ", 1)), 2027)
+
+
+def domain_workbook(*sheets, hidden=()):
+    """Abas no modelo da BTR: título do domínio em B1, filial em J1 e eventos a partir da coluna E."""
+    book = Workbook()
+    book.remove(book.active)
+    for title, heading, branch, value in sheets:
+        sheet = book.create_sheet(title)
+        sheet["B1"], sheet["J1"] = heading, branch
+        sheet["E5"], sheet["G5"] = "EVENTO", "DESCRIÇÃO DO EVENTO"
+        sheet["E6"], sheet["G6"] = 5701, "Despesas"
+        for index, month in enumerate(MONTHS):
+            sheet.cell(5, 16 + index, f"{month}/27 PREV.")
+            sheet.cell(6, 16 + index, value if index == 0 else 0)
+        if title in hidden:
+            sheet.sheet_state = "hidden"
+    out = BytesIO()
+    book.save(out)
+    return out.getvalue()
+
+
+BTR_SHEETS = (
+    ("Consolidado 2027", "BTR – Consolidado", None, 900), ("BTR Orç 2027", "BTR – Orçamento 2027", None, 900),
+    ("MDZ Orç 2027", "BTR – Orçamento 2027 por evento (R$)", "<>GRU", 10.10),
+    ("BTR GRU Base 2026", "BTR GRU – Base 2026", None, 900), ("MDZ Orç 2026", "BTR – Orçamento 2026", None, 900),
+    ("MTZ Orç 2027", "BTR – Orçamento 2027 por evento (R$)", "<>GRU", 20.20),
+    ("BTR GRU Orç 2027", "BTR GRU – Orçamento 2027 por evento (R$)", "GRU", 30.30),
+    ("ROD MDZ Orç 2027", "ROD MDZ – Orçamento 2027 por evento (R$)", None, 40.40),
+)
+
+
+def test_multi_domain_workbook_imports_only_the_authenticated_domain():
+    raw = domain_workbook(*BTR_SHEETS, hidden={"ROD MDZ Orç 2027"})
+    january = lambda units: {unit: data["records"]["5701"][1] for unit, data in units.items()}
+    _, units, ignored = read_workbook(raw, 2027, "BTR")
+    assert january(units) == {"MDZ": "10.10", "MTZ": "20.20", "GRU": "30.30"}
+    assert len(ignored) == 2 and "consolidado de BTR" in ignored[0] and "pertence a ROD/MDZ" in ignored[1]
+    _, units, ignored = read_workbook(raw, 2027, "ROD")
+    assert january(units) == {"MDZ": "40.40"}
+    assert [unit for unit in ("MDZ", "MTZ", "GRU") if any(f"pertence a BTR/{unit}" in text for text in ignored)
+            ] == ["MDZ", "MTZ", "GRU"]
+
+
+def test_sheet_without_domain_stays_rod_and_never_feeds_btr():
+    _, units, ignored = read_workbook(workbook(), 2027, "ROD")
+    assert tuple(units) == UNITS and ignored == []
+    with pytest.raises(ValueError, match="Nenhuma aba operacional de BTR.*pertence a ROD/CWB"):
+        read_workbook(workbook(), 2027, "BTR")
+
+
+@pytest.mark.parametrize("title,heading,branch,issue", [
+    ("ROD MDZ Orç 2027", "BTR – Orçamento 2027", None, "domínio"),
+    ("BTR GRU Orç 2027", "ROD GRU – Orçamento 2027", "GRU", "domínio"),
+    ("BTR GRU Orç 2027", "BTR – Orçamento 2027", "ROD", "domínio"),
+    ("MDZ Orç 2027", "BTR GRU – Orçamento 2027", None, "unidade"),
+    ("MDZ Orç 2027", "BTR – Orçamento 2027", "GRU", "unidade"),
+    ("GRU Orç 2027", "BTR – Orçamento 2027", "<>GRU", "unidade"),
+])
+def test_real_domain_or_unit_mismatch_blocks_the_workbook(title, heading, branch, issue):
+    for domain in ("ROD", "BTR"):
+        with pytest.raises(ValueError, match=f"{issue} da aba .* diverge do cabeçalho"):
+            read_workbook(domain_workbook((title, heading, branch, 1)), 2027, domain)
+
+
+def test_duplicate_unit_in_the_same_domain_is_refused():
+    raw = domain_workbook(("MDZ Orç 2027", "BTR – Orçamento 2027", None, 1),
+                          ("BTR MDZ Orç 2027", "BTR MDZ – Orçamento 2027", None, 2))
+    with pytest.raises(ValueError, match="duplicado"):
+        read_workbook(raw, 2027, "BTR")
+
+
+def test_upload_follows_the_session_domain_and_shows_what_was_ignored(tmp_path, monkeypatch):
+    runs = BudgetRuns(LocalAgentRepository(tmp_path / "agent.db"))
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="example")
+    app.include_router(op380.router)
+    session = {}
+
+    @app.get("/fixture-session")
+    def fixture_session(request: Request):
+        request.session["op380_csrf"] = "safe"
+        return {"ok": True}
+
+    def access(request, scope=TASK):
+        domain = session["domain"]
+        client = SimpleNamespace(dominio=domain, agent_id=f"agent-{domain}", session_binding="z" * 32,
+                                 identity_payload=lambda: dict(dominio=domain, usuario="ana", unidade="CWB",
+                                                               session_binding="z" * 32))
+        return client, f"{domain.lower()}/ana", runs
+
+    sent = []
+    monkeypatch.setattr(op380, "access", access)
+    monkeypatch.setattr(op380, "enqueue_ssw_task", lambda task, payload, **kwargs: sent.append(payload) or f"j{len(sent)}")
+    raw = domain_workbook(*BTR_SHEETS)
+    with TestClient(app) as client:
+        client.get("/fixture-session")
+
+        def post(action, units=()):
+            return client.post("/op380/importar", data={"csrf": "safe", "year": 2027, "units": list(units), "action": action},
+                               files={"workbook": ("BTR.xlsx", raw)}, follow_redirects=False)
+
+        session["domain"] = "BTR"
+        seen = post("inspect").json()
+        assert (seen["domain"], seen["units"]) == ("BTR", ["MDZ", "MTZ", "GRU"]) and len(seen["ignored"]) == 2
+        location = post("import", seen["units"]).headers["location"]
+        assert post("import", seen["units"]).headers["location"] == location  # Mesma importação, sem duplicar.
+        assert len(sent) == 3 and {item["dominio"] for item in sent} == {"BTR"}
+        page = client.get(location).text
+        assert "BTR · Exercício 2027" in page and "pertence a ROD/MDZ" in page and "40.40" not in page
+        session["domain"] = "ROD"
+        assert client.get(location).status_code == 404
+        assert post("import", ["MTZ"]).status_code == 422
+        other = post("import", ["MDZ"]).headers["location"]
+        assert other != location and sent[-1]["dominio"] == "ROD"
+        record = runs.get(other.rsplit("/", 1)[1], "rod/ana")
+        assert record["company"] == "ROD"
+        assert record["units"][0]["body"]["records"]["5701"][1] == "40.40"
 
 
 def test_simulation_keeps_other_cells_and_distinct_seq_and_blocks_missing():

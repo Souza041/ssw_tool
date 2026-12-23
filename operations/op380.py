@@ -19,6 +19,8 @@ from ssw.utils import dummy
 
 
 UNITS = ("MTZ", "CWB", "JOI", "GRU", "POA", "FRT", "MDZ")
+# Prefixos aceitos nas abas. Uma aba sem domínio no nome nem no título segue o modelo original da ROD.
+WORKBOOK_DOMAINS = ("ROD", "BTR")
 MONTHS = "JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".split()
 MAX_UPLOAD = 12 * 1024 * 1024
 CENT = Decimal("0.01")
@@ -66,8 +68,6 @@ def read_unit(sheet, cached, year, unit):
     for index, (formula_row, value_row) in enumerate(zip(sheet.iter_rows(max_col=110), cached.iter_rows(max_col=110), strict=True), 1):
         labels = [normalized(c.value) for c in value_row]
         if header is None:
-            if index == 1 and labels[9] and labels[9] != unit:
-                raise ValueError("Unidade da aba diverge do cabeçalho.")
             if index <= 12 and "EVENTO" in labels and "DESCRICAO DO EVENTO" in labels:
                 wanted = ["EVENTO", "DESCRICAO DO EVENTO", *(f"{m}/{year % 100:02d} PREV." for m in MONTHS)]
                 if any(labels.count(label) != 1 for label in wanted):
@@ -98,7 +98,31 @@ def read_unit(sheet, cached, year, unit):
     return {"records": records, "errors": errors}
 
 
+def sheet_domain(title, prefix, unit, labels):
+    """Confere o nome da aba com a primeira linha e devolve o domínio da aba."""
+    heading = next((label for label in labels if "ORCAMENTO" in label), "")
+    named = re.findall(r"[A-Z0-9]+", heading.split("ORCAMENTO")[0])
+    domains = {token for token in named if token in WORKBOOK_DOMAINS} | ({prefix} if prefix else set())
+    # J1 traz a unidade ou, em abas de domínio, o filtro da filial: "<>GRU" exclui a GRU.
+    branch = labels[9] if len(labels) > 9 else ""
+    excluded = branch[2:].strip() if branch.startswith("<>") else ""
+    if branch in WORKBOOK_DOMAINS:
+        domains.add(branch)
+        branch = ""
+    if len(domains) > 1:
+        raise ValueError(f'O domínio da aba "{title}" diverge do cabeçalho.')
+    units = {token for token in named if len(token) == 3 and token not in WORKBOOK_DOMAINS}
+    if excluded == unit or (branch and not excluded and branch != unit) or units - {unit}:
+        raise ValueError(f'A unidade da aba "{title}" diverge do cabeçalho.')
+    return domains.pop() if domains else WORKBOOK_DOMAINS[0]
+
+
 def import_workbook(raw, year, domain="ROD"):
+    return read_workbook(raw, year, domain)[:2]
+
+
+def read_workbook(raw, year, domain="ROD"):
+    """Lê as abas do domínio autenticado. Devolve hash, unidades e avisos das abas ignoradas."""
     if not raw or len(raw) > MAX_UPLOAD or not 2000 <= year <= 2099:
         raise ValueError("Envie um XLSX de até 12 MiB e um exercício válido.")
     try:
@@ -110,7 +134,7 @@ def import_workbook(raw, year, domain="ROD"):
         try:
             values = load_workbook(BytesIO(raw), read_only=True, data_only=True, keep_links=False)
             try:
-                units = {}
+                units, ignored = {}, []
                 for sheet in formulas:
                     match = re.fullmatch(r"(?:(ROD|BTR) )?([A-Z0-9]{3}) ORC ([0-9]{4})", normalized(sheet.title))
                     if not match:
@@ -119,8 +143,15 @@ def import_workbook(raw, year, domain="ROD"):
                     if int(declared) != year:
                         # Somente a aba do exercício selecionado alimenta a unidade.
                         continue
-                    if prefix and prefix != domain:
-                        raise ValueError(f"A aba {prefix} {unit} não pertence ao domínio {domain} desta sessão.")
+                    if unit in WORKBOOK_DOMAINS:
+                        ignored.append(f'Aba "{sheet.title}" ignorada: consolidado de {unit}, sem unidade.')
+                        continue
+                    first = next(values[sheet.title].iter_rows(max_row=1, max_col=20), ())
+                    owner = sheet_domain(sheet.title, prefix, unit, [normalized(cell.value) for cell in first])
+                    if owner != domain:
+                        ignored.append(f'Aba "{sheet.title}" ignorada: pertence a {owner}/{unit}, '
+                                       f'e a sessão atual é {domain}.')
+                        continue
                     if unit not in UNITS or unit in units:
                         raise ValueError("Aba operacional com unidade, exercício ou nome duplicado inválido.")
                     if (sheet.max_row or 0) > 5000 or (sheet.max_column or 0) > 256:
@@ -133,8 +164,8 @@ def import_workbook(raw, year, domain="ROD"):
     except (BadZipFile, KeyError, OSError, ET.ParseError, InvalidFileException, IndexError):
         raise ValueError("Não foi possível ler a estrutura XLSX.") from None
     if not units:
-        raise ValueError("Nenhuma aba operacional do exercício foi encontrada.")
-    return sha256(raw).hexdigest(), units
+        raise ValueError(" ".join([f"Nenhuma aba operacional de {domain} do exercício foi encontrada.", *ignored]))
+    return sha256(raw).hexdigest(), units, ignored
 
 
 class BudgetFields(HTMLParser):
