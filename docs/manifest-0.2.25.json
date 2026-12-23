@@ -1,0 +1,11 @@
+{
+  "version": "0.2.25",
+  "sha256": "2ecba607c767243b97eea005db5c57003dadbe192f00a15af3f7e3fd5395e7f5",
+  "size": 270218977,
+  "published_at": null,
+  "changelog": "# Nexus Local Agent 0.2.25\n\n- OP380: lê a grade de uma unidade cujo orçamento ainda não foi criado no SSW, como BTR/GRU e BTR/MDZ em 2027. A simulação considera saldo zero.\n- Sem orçamento criado, a gravação fica bloqueada no Nexus e no agente. Crie o orçamento no SSW e consulte de novo.\n- Quando uma grade é recusada, o agente informa o motivo exato, sem reproduzir valores.\n- A conferência de domínio, filial e exercício não mudou.\n- Mantém os perfis SSW, a OP930 e o encerramento seguro da 0.2.24.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}
