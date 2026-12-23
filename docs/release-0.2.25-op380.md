@@ -1,5 +1,7 @@
 # Nexus 0.2.25 · OP380 em unidades sem orçamento criado
 
+> Substituída pela [0.2.26](release-0.2.26-op380.md), que libera a primeira gravação. Use o guia novo.
+
 Branch `fix/op930-resiliencia`. Backend e agente: commit `dea825eb2749b2453a8f525854ba8953f34c9385`. Deploy, publicação e lançamentos reais são manuais. Não há migration de schema.
 
 ## O que foi encontrado

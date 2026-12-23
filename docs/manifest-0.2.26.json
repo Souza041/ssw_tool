@@ -1,0 +1,11 @@
+{
+  "version": "0.2.26",
+  "sha256": "e744c2bcdb0edb2ac969e0721a38474ddabc92a6665dba710a326019a583810a",
+  "size": 270224449,
+  "published_at": null,
+  "changelog": "# Nexus Local Agent 0.2.26\n\n- OP380: permite confirmar e gravar uma unidade cujo orçamento ainda não tem número no SSW, como BTR/MDZ em 2027.\n- Depois do envio, confere o número atribuído pelo SSW, a filial, o exercício e o valor de todos os eventos e meses.\n- Um único envio por autorização. Se a resposta se perder, a unidade fica bloqueada para nova gravação até a conferência.\n- Um evento da planilha que não existe na grade continua bloqueando a unidade inteira.\n- Orçamentos já existentes seguem com o mesmo envio e a mesma conferência das versões anteriores.",
+  "policy": "optional",
+  "minimum_version": "0.2.7",
+  "platform": "Windows 10/11 x64",
+  "published_by": null
+}
