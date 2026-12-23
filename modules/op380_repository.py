@@ -162,8 +162,10 @@ class BudgetRuns:
         record = self.get(run, owner)
         with self.repo._transaction(immediate=True) as db:
             row = db.execute("SELECT * FROM op380_units WHERE run=? AND unit=?", (run, unit)).fetchone()
-            if row is None or row["state"] not in ("IMPORTADA", "ERRO_CONSULTA", "DIVERGENCIAS",
-                                                    "SIMULACAO_EXPIRADA", "AGUARDANDO_AGENTE"):
+            # Prévia sem número pode ser relida: o orçamento pode ter sido criado depois dela.
+            if row is None or not (row["state"] in ("IMPORTADA", "ERRO_CONSULTA", "DIVERGENCIAS",
+                                                     "SIMULACAO_EXPIRADA", "AGUARDANDO_AGENTE")
+                                   or (row["state"] == "SIMULADA" and row["budget"] == "0")):
                 raise ValueError("A unidade já tem uma execução ou não pode ser simulada.")
             pending = row["state"] == "AGUARDANDO_AGENTE"
             if pending and row["job"]:

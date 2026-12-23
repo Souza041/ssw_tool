@@ -149,7 +149,8 @@ def queue_units(client, owner, runs, record, selected=None):
         code = unit["unit"]
         if selected and code != selected:
             continue
-        if unit["state"] not in candidates and not (unit["state"] == "AGUARDANDO_AGENTE" and not unit["job"]):
+        reread = unit["state"] == "SIMULADA" and unit["budget"] == "0"
+        if unit["state"] not in candidates and not reread and not (unit["state"] == "AGUARDANDO_AGENTE" and not unit["job"]):
             continue
         try:
             runs.queue(record["id"], code, owner, client.agent_id, lambda year, key: enqueue_ssw_task(
@@ -231,7 +232,7 @@ async def upload(request: Request, csrf: str = Form(...), year: int = Form(...),
     record = await run_in_threadpool(lambda: sync(owned(runs, run, owner), runs))
     record["units"] = [u for u in record["units"]
                        if u["state"] in {"IMPORTADA", "AGUARDANDO_AGENTE", "ERRO_CONSULTA"}
-                       or (u["state"] == "DIVERGENCIAS" and u["budget"] == "0")]
+                       or (u["state"] in {"DIVERGENCIAS", "SIMULADA"} and u["budget"] == "0")]
     errors = await run_in_threadpool(queue_units, client, owner, runs, record)
     if errors:
         # Session storage carries only affected unit codes, never a transport exception.

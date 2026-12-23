@@ -350,7 +350,8 @@
     const active = data.units.filter(unit => unit.running).length;
     byId('budget-progress').textContent = active ? active + ' de ' + data.units.length + ' unidades em processamento.' :
       data.units.filter(unit => unit.rows.length).length + ' de ' + data.units.length + ' unidades com consulta concluída.';
-    retry.hidden = !data.units.some(unit => eligible.has(unit.state) && !unit.running);
+    retry.hidden = !data.units.some(unit =>
+      (eligible.has(unit.state) || (unit.state === 'SIMULADA' && unit.notice)) && !unit.running);
     retry.querySelector('button').disabled = Boolean(active);
     listUnits(); indicators(scope()); detail(scope()); approval(data.units); showFailures();
   }

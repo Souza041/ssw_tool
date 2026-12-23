@@ -340,6 +340,16 @@ def test_uncreated_budget_can_be_confirmed_except_with_a_missing_event(stack):
     assert units["GRU"]["errors"] == ["Evento 5701 ausente no SSW com acréscimo previsto."]
     assert units["MDZ"]["notice"] == UNCREATED_BUDGET and units["MTZ"]["notice"] is None
 
+    # O orçamento da MDZ passa a existir: a prévia sem número é relida, sem autorizar nada e sem repetir a MTZ.
+    ssw.uncreated = {"GRU"}
+    assert stack.retry(run).json() == {"errors": {}}
+    assert stack.work("BTR") == 2 and ssw.consulted.count("MTZ") == 1
+    old, units = units["MDZ"]["preview"], stack.units(run)
+    assert units["MDZ"]["notice"] is None and units["MDZ"]["preview"] != old
+    assert stack.retry(run).json() == {"errors": {}}  # Com número, só a GRU bloqueada volta a ser consultada.
+    assert stack.work("BTR") == 1
+    units = stack.units(run)
+
     def confirm(unit):
         return stack.web.post(f"{stack.address}/op380/{run}/autorizar", data={
             "csrf": stack.csrf(), "unit": unit, "preview": units[unit]["preview"]},
